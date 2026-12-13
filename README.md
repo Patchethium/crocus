@@ -1,6 +1,6 @@
 # Crocus
 
-Crocus is a simple, lightweight non-linear video editor. It is written in Rust and ffmpeg, aiming to replace AviUtl in a modern environment.
+Crocus is a simple, lightweight non-linear video editor. It uses Rust, [Rune](https://github.com/anomalyco/rune) and FFmpeg to bring frame-based editing in the style of AviUtl to a modern desktop.
 
 > [!WARNING]  
 > :construction: **WIP, DO NOT USE IN PRODUCTION** :construction:
@@ -11,9 +11,12 @@ Wanna check where we are? Please refer to [ROADMAP.md](docs/ROADMAP.md).
 
 ## Features
 
-Some features that AviUtl lacks and Crocus has or will have:
+The Rune editor previews a single video source on two tracks. Move clips
+between tracks, drag their edges to trim, or split them at the playhead.
+The upper track takes priority where clips overlap. Gaps display black.
+Edits last for the session. Audio, saving and export are still in development.
 
-- [ ] Modern UI
+- [x] Rune timeline with zoom, snapping and frame stepping
 - [ ] Cross-platform (Windows, macOS, Linux)
 - [ ] I18N support
 - [ ] Rhai/JavaScript scripting support
@@ -28,24 +31,68 @@ Some features that AviUtl lacks and Crocus has or will have:
 - A C++17 compiler, libclang, pkg-config and xxHash development files
 - BestSource and its pixel packing dependency libp2p, built by `bestsource-sys` from the pinned submodules
 - mold & clang if you're using Linux
+- `curl` and `unzip` on PATH for the first debug sample download only
 
 ### Build
 
 ```bash
 # after cloning or changing submodule revisions
 git submodule update --init --recursive
-# development build
-cargo run
-# tests
-cargo test
-# release build
-cargo build --release
+# Open your own video
+cargo run --locked -- /path/to/video.mp4
+# Open the debug sample
+cargo run --locked
+# Tests and release build
+cargo test --locked
+cargo build --release --locked
 ```
+
+A video path on the command line takes precedence over `CROCUS_VIDEO`.
+When neither is set, release builds open an empty viewer. Drop a video
+onto it to start editing.
+
+### Debug sample
+
+With no input, a debug run opens [Big Buck Bunny](https://www.bigbuckbunny.org/).
+The worker downloads Blender’s [1080p, 30 fps archive](https://download.blender.org/demo/movies/BBB/bbb_sunflower_1080p_30fps_normal.mp4.zip)
+on first use (about 276 MB) and caches the extracted movie in
+`target/debug/samples/Big Buck Bunny.mp4`. Building and running the test suite
+do not download the movie. Release builds exclude the sample loader.
+
+© 2008 Blender Foundation / [www.bigbuckbunny.org](https://www.bigbuckbunny.org/).
+[Creative Commons Attribution 3.0](https://peach.blender.org/about/).
+
+### Timeline controls
+
+| Action | Control |
+| --- | --- |
+| Seek | Click or drag the ruler |
+| Play or pause | Space |
+| Step one frame | Left or Right |
+| Split the top clip | X |
+| Move or trim | Drag a clip or its edge |
+| Zoom | +, − or Ctrl + wheel |
+| Fit the sequence | 0 |
+
+### Headless verification
+
+The standalone Rune script exercises splitting, dragging a clip between
+tracks, scrubbing and stepping. Run it from the repository root with the
+default window size and no input override.
+
+```sh
+cargo run --locked -- --script docs/rune-demo.json --at 0.5 --scale 1 \
+    --snap target/crocus-demo.png --tree target/crocus-demo.json
+```
+
+Headless snapshots wait for the requested frame. Interactive playback uses
+the source's average frame rate, so variable-rate playback timing is approximate.
 
 ### Frame preview
 
-The slider selects zero-based frames on the first video track of
-`vendor/vids/ETS2-record.mp4`. Indexing and decoding run on a worker thread.
+Indexing and decoding run on a worker thread. The playhead maps to a zero-based
+source frame on the first video stream of the input file.
+
 For H.264, HEVC, MPEG-4 Part 2 and MPEG-2 video, Crocus tries these paths in order.
 
 1. Read MP4/MOV sample timing, composition offsets and sync samples directly.

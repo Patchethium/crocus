@@ -5,9 +5,25 @@ edition = "2021"
 
 [dependencies]
 bestsource-sys = { path = "bestsource-sys" }
-eframe = "0.29.1"
-env_logger = "0.11.5"
 ffmpeg-next = "9.1.0"
 mp4parse = "0.17"
-lru = "0.12.4"
-rayon = "1.10.0"
+rune = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136", default-features = false, features = ["embedded-fonts", "media", "png", "x11", "wayland-csd-frame", "wayland-csd-title"] }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136", default-features = false, features = ["timeline"] }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136" }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.crocus]
+opt-level = 2
+
+[profile.release]
+strip = true
+lto = true
+opt-level = "z"

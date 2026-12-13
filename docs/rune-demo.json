@@ -1,0 +1,7 @@
+[
+  {"t":0.02,"type":"tap","key":"sequence:ruler"},
+  {"t":0.10,"type":"tap","key":"split"},
+  {"t":0.18,"type":"drag","x":780,"y":700,"dx":32,"dy":-58,"dur":0.1},
+  {"t":0.34,"type":"tap","x":545,"y":597},
+  {"t":0.42,"type":"key","name":"Right"}
+]

@@ -2,19 +2,19 @@
 
 ### General
 
-- [ ] Timeline
-    - [ ] Zoom in/out
-    - [ ] Scroll
-    - [ ] Playhead
+- [x] Rune timeline
+    - [x] Zoom in/out
+    - [x] Scroll
+    - [x] Playhead
 - [ ] Editing
     - [ ] Objects (Video/Audio/Picture/Text/Smart Object)
         - [ ] Cut
         - [ ] Copy
         - [ ] Paste
         - [ ] Delete
-        - [ ] Move
-        - [ ] Trim
-        - [ ] Split
+        - [x] Move
+        - [x] Trim
+        - [x] Split
         - [ ] Group / Ungroup
     - [ ] Keyframes
         - [ ] Effects(Filters/Transitions)
@@ -30,7 +30,8 @@
 ### Video
 
 - [x] Frame-accurate seeking / Preview
-- [ ] Multiple tracks
+- [x] Two video tracks from one source
+- [ ] Multi-source editing and compositing
 - [ ] Import and export video files
 - [ ] Keyframes
 - [ ] Effects(Filters/Transitions)
@@ -69,4 +70,5 @@
 
 ## Known Issues
 
-- [ ] Indexing on large video files is extremely slow (1h 1080p video takes 2 minutes to index)
+- [ ] Reduce first-open latency when a video needs full BestSource indexing.
+- [ ] Use source timestamps for variable-frame-rate playback.
