@@ -1,74 +1,153 @@
-## ROADMAP
+# Crocus roadmap
 
-### General
+The first release should let someone cut a short video from several recordings,
+add a still image and a soundtrack, save the edit, reopen it, and export a movie
+that matches the preview.
 
-- [x] Rune timeline
-    - [x] Zoom in/out
-    - [x] Scroll
-    - [x] Playhead
-- [ ] Editing
-    - [ ] Objects (Video/Audio/Picture/Text/Smart Object)
-        - [ ] Cut
-        - [ ] Copy
-        - [ ] Paste
-        - [ ] Delete
-        - [x] Move
-        - [x] Trim
-        - [x] Split
-        - [ ] Group / Ungroup
-    - [ ] Keyframes
-        - [ ] Effects(Filters/Transitions)
-- [ ] Project
-    - [ ] Save/load
-    - [ ] Export
-- [ ] Preferences
-    - [ ] Theme
-    - [ ] Language
-    - [ ] Keybindings
-- [ ] Help
+Checked items work in the current editor. Open items are proposed work, grouped
+in suggested delivery order. Each milestone ends with a way to verify it.
 
-### Video
+## What works today
 
-- [x] Frame-accurate seeking / Preview
-- [x] Two video tracks from one source
-- [ ] Multi-source editing and compositing
-- [ ] Import and export video files
-- [ ] Keyframes
-- [ ] Effects(Filters/Transitions)
-- [ ] Lua scripting support
+- [x] Open one video per session and preview individual source frames.
+- [x] Play, pause, step by frame and scrub with the Rune timeline.
+- [x] Zoom, scroll, fit the sequence and toggle snapping.
+- [x] Move and trim clips across two video tracks. Split the top clip at the playhead.
+- [x] Show the upper video where clips overlap and black where both tracks are empty.
 
-### Audio
+Edits currently last for one session. See the [README](../README.md) for
+controls and the [agent guide](../AGENTS.md) for implementation details.
 
-- [ ] Audio playback
-- [ ] Audio objects
-- [ ] Audio effects
-    - [ ] Volume
-    - [ ] Pan
-    - [ ] Speed change
-    - [ ] Fade in/out
+## 1. Project setup and media import
 
-### Picture
+- [ ] Create a project with a resolution, frame rate and audio sample rate.
+      Offer to match the first video and let the user override those settings.
+- [ ] Import multiple files through a file picker or drag and drop without
+      replacing the current edit.
+- [ ] List sources in a media bin with names, thumbnails, duration and format.
+      Preview a source and mark an in-point and out-point before adding it.
+- [ ] Give sources, tracks and clips stable IDs. Multiple clips can reference
+      the same file with independent timing and properties.
+- [ ] Add, rename, reorder, lock, hide and remove tracks. Confirm removal of
+      a populated track.
+- [ ] Map project time to source timestamps for mixed frame rates and
+      variable-frame-rate footage. Keep source frame stepping available.
+- [ ] Show indexing progress and allow cancellation during slow BestSource opens.
 
-- [ ] Picture objects
-- [ ] PSD support
-  - [ ] Import
-  - [ ] Layer visibility
-  - [ ] Layer blending
-  - [ ] Scripted layer manipulation
+**Verify** by importing two recordings with different frame rates, placing
+three excerpts on two tracks and seeking across their boundaries. Trimming
+one excerpt must leave the other references to its source unchanged.
 
-### Text
+## 2. Timeline object editing
 
-- [ ] Text objects
-- [ ] Font selection
-- [ ] Subtitle support
-  - [ ] Auto subtitle generation
+Apply the same editing commands to video, audio and still-image clips as
+each media type becomes available. Keep source files unchanged.
 
+- [ ] Add a clip at the playhead or drop it at a chosen track and frame.
+      Provide insert and overwrite modes with a preview of affected clips.
+- [ ] Select one clip, extend a selection, select a range with a marquee,
+      select all and clear the selection.
+- [ ] Move a selection across tracks while preserving relative timing.
+      Snap to cuts, markers and the playhead.
+- [ ] Copy, cut, paste and duplicate clips. Paste at the playhead with
+      fresh IDs while preserving track offsets, source ranges and properties.
+- [ ] Delete a selection and leave a gap. Offer a separate ripple delete
+      that closes the gap on affected tracks.
+- [ ] Extend split and trim to selected clips and linked audio. Reject
+      zero-length clips and edits outside the available source range.
+- [ ] Group and ungroup clips. Support linked and independent edits.
+- [ ] Undo and redo each completed gesture or command as one action.
+      Cancel a drag without changing the project. Respect locked tracks.
+- [ ] Expose commands in menus and keyboard shortcuts. Disable unavailable
+      actions and explain conflicts before overwriting material.
 
-### Scripting
+**Verify** by cutting a group across two tracks, pasting it twice, splitting
+one copy and ripple-deleting part of it. Undo back to the original sequence
+and redo to the final state. Check clip IDs, timing and locked tracks.
 
-- [ ] Lua or Rhai?
+## 3. Save, reopen and recover projects
 
-## Known Issues
+- [ ] Add New, Open, Save and Save As. Track unsaved changes and prompt
+      before closing or replacing a modified project.
+- [ ] Store a versioned project document with settings, media references,
+      track order, clip IDs, source ranges, groups and per-clip properties.
+      Keep decoder indexes, thumbnails and playback buffers out of the file.
+- [ ] Resolve relative media paths when possible. Show missing media as
+      offline clips and allow relinking without losing edits.
+- [ ] Write saves atomically. Preserve the last good project on failure.
+      Add autosave and offer recovery after an interrupted session.
+- [ ] Validate files on open and give actionable errors for damaged or
+      unsupported versions. Add migration tests as the format evolves.
 
-- [ ] Reduce first-open latency when a video needs full BestSource indexing.
-- [ ] Use source timestamps for variable-frame-rate playback.
+**Verify** by reopening a saved sequence in a fresh process, moving its
+media folder and relinking it. Compare preview frames at cuts and gaps.
+Simulate a failed save and confirm the previous file still opens.
+
+## 4. Still images and compositing
+
+- [ ] Import PNG and JPEG images, including PNG transparency. Give stills
+      an editable default duration and allow stretching either edge.
+- [ ] Add position, scale, rotation, opacity and fit or fill controls.
+      Preserve aspect ratio by default.
+- [ ] Composite visible layers in track order, including transparent image
+      overlays, against the project background.
+- [ ] Save image timing, transforms and opacity. Use the same compositing
+      rules in preview and export.
+
+**Verify** by placing a transparent logo over a video cut and a full-frame
+photo in a gap. Reopen the project and check the first and last visible
+frame of each image.
+
+## 5. Audio playback and mixing
+
+- [ ] Import standalone audio and embedded video audio. Start with WAV,
+      MP3 and AAC. Link embedded audio to its video by default.
+- [ ] Show waveforms and support audio-only tracks, clip trimming, splitting,
+      moving, unlinking and relinking.
+- [ ] Decode and resample to the project rate. Keep audio and video in sync
+      across playback, seeks, pauses, cuts and gaps.
+- [ ] Mix overlapping clips with volume, pan, mute, solo, fades and level meters.
+      Output silence in audio gaps and warn about clipping.
+- [ ] Save mix settings and links. Use the same mix for playback and export.
+
+**Verify** with a clip containing synchronized flashes and clicks. Check
+alignment after a split, a seek and several minutes of playback. Reopen the
+project and confirm fades, muted tracks and silence in gaps are preserved.
+
+## 6. Video export
+
+- [ ] Render the edited sequence from a snapshot of the project. Share frame
+      selection, layer composition and audio mixing with preview.
+- [ ] Export the whole timeline or a marked range. Start with an MP4 preset
+      using H.264 video and AAC audio where available. Support silent exports.
+- [ ] Choose the destination, resolution, frame rate and quality. Check
+      encoder availability, missing media and overwrite conflicts before starting.
+- [ ] Encode and mux with FFmpeg on a worker thread. Report progress, allow
+      cancellation and clean up partial files without replacing existing output.
+- [ ] Preserve exact range boundaries, flush delayed frames and keep audio
+      aligned through the last frame. Report errors with a useful recovery step.
+
+**Verify** by exporting the project below and checking its streams, frame
+count and duration with `ffprobe`. Decode frames around cuts and compare them
+with the preview using a tolerance for lossy encoding. Check audio timing,
+then cancel a second export and confirm the first file is intact.
+
+## First release acceptance project
+
+Build a 30-second sequence at 30 fps using two videos, a transparent PNG,
+a still photo and a separate music track. Include a split, a pasted excerpt,
+an intentional gap and an audio fade. Save, quit, reopen and export.
+
+- [ ] The reopened project preserves all edits and media links.
+- [ ] The full movie contains 900 video frames, numbered 0 through 899.
+- [ ] Exporting the half-open range `[150, 450)` produces 300 frames and
+      10 seconds of the corresponding mix.
+- [ ] Preview and export agree on cuts, layers, gaps and audio timing.
+
+## Later work
+
+- [ ] Keyframes, effects, transitions, speed changes and additional blend modes.
+- [ ] Text objects, fonts, subtitles and automatic subtitle generation.
+- [ ] Layered PSD import, visibility controls and scripted layer manipulation.
+- [ ] Nested sequences or smart objects and a scripting API. Evaluate Lua and Rhai.
+- [ ] Themes, localization, customizable keybindings and in-app help.
