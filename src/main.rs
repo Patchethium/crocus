@@ -4,7 +4,6 @@ mod preview;
 mod project;
 #[cfg(debug_assertions)]
 mod sample;
-mod transcode;
 mod ui;
 mod video;
 

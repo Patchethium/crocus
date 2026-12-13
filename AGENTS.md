@@ -74,7 +74,6 @@ submodules, and the parent repository records their commit IDs.
 | [src/ui.rs](src/ui.rs) | View construction, NativeSurface viewer, transport, file drop and Rune Kit Timeline callbacks |
 | [src/preview.rs](src/preview.rs) | Input selection, worker thread, request and result channels, BGRA conversion and surface uploads |
 | [src/video.rs](src/video.rs) | Frame API, backend selection and fallback, reference decoding tests |
-| [src/transcode.rs](src/transcode.rs) | Standalone example logic compiled as a module. Its inner main is unused and produces dead-code warnings. The editor has no export command yet. |
 
 - The project owns tracks in front-to-back order. Each track owns objects.
   Keep Rune's flat clips in sync with the document. Only committed drag
@@ -137,7 +136,7 @@ pass its raw pointer across threads or retain it after a seek.
 ## Verification
 
 - Run `cargo test --locked` and `git diff --check`. Format touched Rust files
-  with rustfmt. Avoid broad formatting changes in the legacy transcoder.
+  with rustfmt.
 - `timeline_controls` drives Rune's runtime. Advance a frame after queued key
   events. Preserve element keys used by tests and [docs/rune-demo.json](docs/rune-demo.json).
 - `random_seeks_match_sequential_decode` generates small videos with FFmpeg
