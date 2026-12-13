@@ -82,7 +82,7 @@ do not download the movie. Release builds exclude the sample loader.
   The top visible clip wins. Each copy has independent trim and split points.
 - The preview fits footage to the project aspect ratio. The project rate
   drives playback using source presentation timestamps. The audio rate is
-  stored for future audio support. See the [project format proposal](docs/PROJECT.md).
+  stored for future audio support. See the [project schema](docs/PROJECT.md).
 
 ### Timeline controls
 

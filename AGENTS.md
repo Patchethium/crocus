@@ -68,20 +68,22 @@ submodules, and the parent repository records their commit IDs.
 
 | File | Responsibility |
 | --- | --- |
-| [src/project.rs](src/project.rs) | Project settings, source metadata, timestamp mapping and clip bindings. See [proposed schema](docs/PROJECT.md) |
+| [src/project.rs](src/project.rs) | Versioned document, nested tracks, typed objects, rational playback and effects. See [schema](docs/PROJECT.md) |
+| [src/media.rs](src/media.rs) | Runtime bin metadata, presentation timestamps and settings fields |
 | [src/main.rs](src/main.rs) | Rune AppSpec, Editor, playback clock, clip selection, splits, keyboard commands and UI tests |
 | [src/ui.rs](src/ui.rs) | View construction, NativeSurface viewer, transport, file drop and Rune Kit Timeline callbacks |
 | [src/preview.rs](src/preview.rs) | Input selection, worker thread, request and result channels, BGRA conversion and surface uploads |
 | [src/video.rs](src/video.rs) | Frame API, backend selection and fallback, reference decoding tests |
 | [src/transcode.rs](src/transcode.rs) | Standalone example logic compiled as a module. Its inner main is unused and produces dead-code warnings. The editor has no export command yet. |
 
-- Timeline and source indices are zero-based integers. A clip covers
-  `[start, start + duration)`. Use the stable clip ID to look
-  up its binding. Map the project frame offset through the source timestamp
-  index. Search tracks top to bottom, skipping muted (hidden) tracks.
-- Preserve the binding on both halves of a split. Rune's `source_in` and
-  `source_length` count project frames. The binding's anchor is a source
-  frame index. Allocate IDs with `Editor::id` and clean up bindings on removal.
+- The project owns tracks in front-to-back order. Each track owns objects.
+  Keep Rune's flat clips in sync with the document. Only committed drag
+  transactions change the model. Preview and rejected drags leave it alone.
+- Timeline and source indices start at zero. Objects cover
+  `[start, start + duration)`. Rune trim limits use project frames. The
+  document uses rational seconds for sourceStart. Preserve this phase through
+  trims and splits. Allocate IDs with `Editor::id`. Keep effects on their
+  owners and decoder state outside the document.
 - Selecting a bin item switches the monitor to source time. I and O set
   inclusive source marks. Placing the excerpt or scrubbing the sequence
   returns to timeline time. Tracks controls choose the destination for edits.

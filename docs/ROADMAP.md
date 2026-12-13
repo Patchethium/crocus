@@ -69,8 +69,8 @@ and redo to the final state. Check clip IDs, timing and locked tracks.
 
 - [ ] Add Open, Save and Save As to New project. Track unsaved changes and prompt
       before closing or replacing a modified project.
-- [ ] Store a [versioned project document](PROJECT.md) with settings, media references,
-      track order, clip IDs, source ranges, groups and per-clip properties.
+- [ ] Save and reopen the [versioned project document](PROJECT.md) with its
+      ordered tracks, typed objects, media references and effect stacks.
       Keep decoder indexes, thumbnails and playback buffers out of the file.
 - [ ] Resolve relative media paths when possible. Show missing media as
       offline clips and allow relinking without losing edits.
@@ -102,7 +102,7 @@ frame of each image.
 
 - [ ] Import standalone audio and embedded video audio. Start with WAV,
       MP3 and AAC. Link embedded audio to its video by default.
-- [ ] Show waveforms and support audio-only tracks, clip trimming, splitting,
+- [ ] Show waveforms and support audio objects on any track, trimming, splitting,
       moving, unlinking and relinking.
 - [ ] Decode and resample to the project rate. Keep audio and video in sync
       across playback, seeks, pauses, cuts and gaps.

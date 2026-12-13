@@ -1,17 +1,244 @@
-//! Project time is measured in whole frames. Source time stays in presentation ticks.
-use rune::TextEdit;
-use std::path::PathBuf;
+//! Version 1 project document. Only this model crosses the JSON boundary.
+use num_rational::Ratio;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::PathBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub type Rational = Ratio<i128>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub version: u32,
+    pub settings: Settings,
+    pub sources: BTreeMap<SourceId, Source>,
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            settings: Settings::default(),
+            sources: BTreeMap::new(),
+            tracks: vec![
+                Track::new("upper", "Track 2"),
+                Track::new("base", "Track 1"),
+            ],
+            effects: vec![],
+        }
+    }
+}
+impl Project {
+    pub fn track(&self, id: &str) -> &Track {
+        self.tracks
+            .iter()
+            .find(|t| t.id == id)
+            .expect("unknown track")
+    }
+    pub fn track_mut(&mut self, id: &str) -> &mut Track {
+        self.tracks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .expect("unknown track")
+    }
+    pub fn visible(&self, frame: i64) -> Option<(&Track, &Object)> {
+        self.tracks.iter().filter(|t| !t.hidden).find_map(|t| {
+            t.objects
+                .iter()
+                .find(|o| {
+                    o.start <= frame && frame < o.end() && !matches!(o.kind, ObjectKind::Audio(_))
+                })
+                .map(|o| (t, o))
+        })
+    }
+    pub fn move_object(
+        &mut self,
+        from: &str,
+        to: &str,
+        id: &str,
+        start: i64,
+        duration: i64,
+        trim: i64,
+    ) {
+        let rate = self.settings.rate;
+        let objects = &mut self.track_mut(from).objects;
+        let index = objects
+            .iter()
+            .position(|o| o.id == id)
+            .expect("unknown timeline object");
+        let object = &mut objects[index];
+        object.start = start;
+        object.duration = duration;
+        object.advance(trim, rate);
+        if from != to {
+            let object = objects.remove(index);
+            self.track_mut(to).objects.push(object);
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct SourceId(pub u64);
+impl From<SourceId> for String {
+    fn from(id: SourceId) -> String {
+        format!("s{}", id.0)
+    }
+}
+impl TryFrom<String> for SourceId {
+    type Error = &'static str;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        let id = Self(
+            s.strip_prefix('s')
+                .and_then(|n| n.parse().ok())
+                .ok_or("invalid source ID")?,
+        );
+        if String::from(id) != s {
+            return Err("noncanonical source ID");
+        }
+        Ok(id)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Track {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    pub objects: Vec<Object>,
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+}
+impl Track {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Object {
+    pub id: String,
+    pub start: i64,
+    pub duration: i64,
+    #[serde(flatten)]
+    pub kind: ObjectKind,
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+}
+impl Object {
+    pub fn end(&self) -> i64 {
+        self.start + self.duration
+    }
+    pub fn advance(&mut self, frames: i64, rate: (i32, i32)) {
+        if let ObjectKind::Video(playback) | ObjectKind::Audio(playback) = &mut self.kind {
+            playback.source_start = playback.time(frames, rate);
+        }
+    }
+    pub fn split(&mut self, at: i64, id: String, rate: (i32, i32)) -> Self {
+        let mut right = self.clone();
+        right.id = id;
+        right.start = at;
+        right.duration = self.end() - at;
+        self.duration = at - self.start;
+        right.advance(self.duration, rate);
+        right
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ObjectKind {
+    Video(Playback),
+    Audio(Playback),
+    Image {
+        source: SourceId,
+    },
+    Text {
+        content: String,
+    },
+    Shape {
+        geometry: String,
+        fill: String,
+        stroke: Option<String>,
+    },
+    Adjustment,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Playback {
+    pub source: SourceId,
+    pub stream: usize,
+    #[serde(with = "fraction")]
+    pub source_start: Rational,
+    #[serde(with = "fraction")]
+    pub speed: Rational,
+}
+// Serde buffers tagged objects using 64-bit JSON integers. Keep the
+// additional precision for arithmetic and reject out-of-range output.
+mod fraction {
+    use super::Rational;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(value: &Rational, s: S) -> Result<S::Ok, S::Error> {
+        let pair = [*value.numer(), *value.denom()];
+        let [n, d] = pair.map(i64::try_from);
+        [
+            n.map_err(serde::ser::Error::custom)?,
+            d.map_err(serde::ser::Error::custom)?,
+        ]
+        .serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Rational, D::Error> {
+        let [n, d] = <[i64; 2]>::deserialize(d)?;
+        if d <= 0 {
+            return Err(serde::de::Error::custom("expected positive denominator"));
+        }
+        Ok(Rational::new(n.into(), d.into()))
+    }
+}
+impl Playback {
+    pub fn time(&self, frames: i64, rate: (i32, i32)) -> Rational {
+        self.source_start + frame_time(frames, rate) * self.speed
+    }
+}
+pub fn frame_time(frames: i64, rate: (i32, i32)) -> Rational {
+    Rational::new(frames as i128 * rate.1 as i128, rate.0 as i128)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Effect {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub enabled: bool,
+    pub params: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
-    pub size: (u32, u32),
+    pub width: u32,
+    pub height: u32,
+    #[serde(rename = "frameRate")]
     pub rate: (i32, i32),
+    #[serde(rename = "sampleRate")]
     pub audio: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            size: (1920, 1080),
+            width: 1920,
+            height: 1080,
             rate: (30, 1),
             audio: 48000,
         }
@@ -21,124 +248,109 @@ impl Settings {
     pub fn fps(self) -> f64 {
         self.rate.0 as f64 / self.rate.1 as f64
     }
-    pub fn fields(self) -> [TextEdit; 4] {
-        let (n, d) = self.rate;
-        [
-            self.size.0.to_string(),
-            self.size.1.to_string(),
-            if d == 1 {
-                n.to_string()
-            } else {
-                format!("{n}/{d}")
-            },
-            self.audio.to_string(),
-        ]
-        .map(TextEdit::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn examples() -> impl Iterator<Item = &'static str> {
+        include_str!("../docs/PROJECT.md")
+            .split("```json")
+            .skip(1)
+            .map(|s| s.split_once("```").unwrap().0)
     }
-    pub fn parse(fields: &[TextEdit; 4]) -> Option<Self> {
-        let [w, h, f, a] = fields.each_ref().map(|v| v.text.trim());
-        let (n, d) = f.split_once('/').unwrap_or((f, "1"));
-        let s = Self {
-            size: (w.parse().ok()?, h.parse().ok()?),
-            rate: (n.parse().ok()?, d.parse().ok()?),
-            audio: a.parse().ok()?,
+    #[test]
+    fn documented_project_round_trips_with_all_three_effect_stacks() {
+        let mut examples = examples();
+        let text = examples.next().unwrap();
+        let mut project: Project = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            serde_json::to_value(&project).unwrap(),
+            serde_json::from_str::<serde_json::Value>(text).unwrap()
+        );
+        project
+            .effects
+            .push(serde_json::from_str(examples.next().unwrap()).unwrap());
+        let json = serde_json::to_string(&project).unwrap();
+        assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), project);
+        assert_eq!(
+            project.sources[&SourceId(1)].path,
+            PathBuf::from("media/recording.mp4")
+        );
+        let ObjectKind::Audio(p) = &project.tracks[2].objects[0].kind else {
+            panic!()
         };
-        ((1..=65536).contains(&s.size.0)
-            && (1..=65536).contains(&s.size.1)
-            && s.rate.1 > 0
-            && (1.0..=1000.).contains(&s.fps())
-            && (8000..=384000).contains(&s.audio))
-        .then_some(s)
+        assert_eq!(p.source_start, Rational::new(1024, 48000));
     }
-}
-
-pub struct Media {
-    pub path: PathBuf,
-    pub format: String,
-    pub settings: Settings,
-    pub timing: Timing,
-    pub cursor: i64,
-    pub first: i64,
-    pub end: i64,
-}
-
-impl Media {
-    pub fn name(&self) -> String {
-        self.path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
+    #[test]
+    fn trim_and_split_keep_fractional_source_time_and_independent_effects() {
+        let mut project: Project = serde_json::from_str(examples().next().unwrap()).unwrap();
+        let rate = project.settings.rate;
+        let ObjectKind::Video(p) = &mut project.tracks[1].objects[0].kind else {
+            panic!()
+        };
+        p.speed = Rational::new(3, 2);
+        project.move_object("t2", "t1", "o2", 160, 899, 1);
+        let left = &mut project.tracks[0].objects[1];
+        let right = left.split(161, "o4".into(), rate);
+        let ObjectKind::Video(p) = right.kind else {
+            panic!()
+        };
+        assert_eq!(
+            p.source_start,
+            Rational::from_integer(5) + Rational::new(1001, 10000)
+        );
+        assert!(project.tracks[1].objects.is_empty());
+        let image = &mut project.tracks[0].objects[0];
+        let mut copy = image.split(60, "o5".into(), rate);
+        copy.effects[0].params.insert("scale".into(), json!(2));
+        assert_eq!(image.effects[0].params["scale"], json!(0.5));
+        assert_eq!(copy.kind, image.kind);
+        assert!(serde_json::to_value(copy)
+            .unwrap()
+            .get("sourceStart")
+            .is_none());
     }
-}
 
-// Last entry is the exclusive end. All other entries are relative to frame zero.
-pub struct Timing {
-    ticks: Vec<i64>,
-    base: (i32, i32),
-}
-impl Timing {
-    pub fn new(mut pts: Vec<i64>, base: (i32, i32), duration: i64, rate: (i32, i32)) -> Self {
-        let first = pts[0];
-        if first == i64::MIN
-            || base.0 <= 0
-            || base.1 <= 0
-            || pts.windows(2).any(|w| w[0] >= w[1])
-            || pts.last().unwrap().checked_sub(first).is_none()
-        {
-            // Untimed streams can only be placed at their nominal rate.
-            return Self {
-                ticks: (0..=pts.len() as i64).collect(),
-                base: (rate.1, rate.0),
+    #[test]
+    fn invalid_or_oversized_fractions_fail_without_rounding() {
+        let mut project: Project = serde_json::from_str(examples().next().unwrap()).unwrap();
+        let ObjectKind::Audio(playback) = &mut project.tracks[2].objects[0].kind else {
+            panic!()
+        };
+        let mut invalid = serde_json::to_value(&playback).unwrap();
+        invalid["sourceStart"] = json!([1, 0]);
+        assert!(serde_json::from_value::<Playback>(invalid).is_err());
+        playback.source_start = Rational::new(1, i64::MAX as i128 + 1);
+        assert!(serde_json::to_string(&project).is_err());
+    }
+    #[test]
+    fn generated_objects_need_no_media_or_playback_fields() {
+        for kind in [
+            ObjectKind::Text {
+                content: "Title".into(),
+            },
+            ObjectKind::Shape {
+                geometry: "rectangle".into(),
+                fill: "#ffffff".into(),
+                stroke: None,
+            },
+            ObjectKind::Adjustment,
+        ] {
+            let object = Object {
+                id: "o1".into(),
+                start: 0,
+                duration: 12,
+                kind,
+                effects: vec![],
             };
+            let value = serde_json::to_value(&object).unwrap();
+            for key in ["source", "stream", "sourceStart", "speed"] {
+                assert!(value.get(key).is_none())
+            }
+            assert_eq!(serde_json::from_value::<Object>(value).unwrap(), object);
         }
-        for t in &mut pts {
-            *t -= first;
-        }
-        let last = *pts.last().unwrap();
-        let interval = ((base.1 as i64 * rate.1 as i64) / (base.0 as i64 * rate.0 as i64)).max(1);
-        pts.push(if duration > last {
-            duration
-        } else {
-            last.saturating_add(interval)
-        });
-        Self { ticks: pts, base }
     }
-    pub fn count(&self) -> i64 {
-        self.ticks.len() as i64 - 1
-    }
-    pub fn seconds(&self, frame: i64) -> f64 {
-        self.ticks[frame as usize] as f64 * self.base.0 as f64 / self.base.1 as f64
-    }
-    fn scale(&self, rate: (i32, i32)) -> (i128, i128) {
-        (
-            self.base.0 as i128 * rate.0 as i128,
-            self.base.1 as i128 * rate.1 as i128,
-        )
-    }
-    // Round up to include every project sample strictly before the out point.
-    pub fn length(&self, first: i64, end: i64, rate: (i32, i32)) -> i64 {
-        let (n, d) = self.scale(rate);
-        let dt = self.ticks[end as usize] - self.ticks[first as usize];
-        ((dt as i128 * n + d - 1) / d).max(1) as i64
-    }
-    pub fn preroll(&self, first: i64, rate: (i32, i32)) -> i64 {
-        let (n, d) = self.scale(rate);
-        (self.ticks[first as usize] as i128 * n / d) as i64
-    }
-    pub fn frame(&self, anchor: i64, delta: i64, rate: (i32, i32)) -> i64 {
-        let (n, d) = self.scale(rate);
-        let time = self.ticks[anchor as usize] as i128 * n + delta as i128 * d;
-        self.ticks[..self.count() as usize]
-            .partition_point(|&t| t as i128 * n <= time)
-            .saturating_sub(1) as i64
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct Binding {
-    pub source: u64,
-    pub anchor: i64,
-    // Rune trims source_in in project frames. Keep the original phase across cuts.
-    pub preroll: i64,
 }

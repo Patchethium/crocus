@@ -114,13 +114,13 @@ fn tracks(s: &Editor, h: f32) -> El {
         .h(h - 32.)
         .gap(4.)
         .scroll(ScrollSpec::default());
-    for t in s.timeline.tracks() {
+    for t in &s.project.tracks {
         let id = t.id.clone();
         let title = format!(
             "{}{}{}",
             short(&t.name, 15),
             if t.locked { "  • Locked" } else { "" },
-            if t.muted { "  • Hidden" } else { "" }
+            if t.hidden { "  • Hidden" } else { "" }
         );
         list = list.child(
             el().key(format!("track-{id}"))
@@ -133,7 +133,7 @@ fn tracks(s: &Editor, h: f32) -> El {
                 .child(label(title, 12., 500., 0xeeeeff)),
         );
     }
-    let t = s.timeline.track(&s.track).unwrap();
+    let t = s.project.track(&s.track);
     let actions = col()
         .gap(10.)
         .child(label(
@@ -149,7 +149,8 @@ fn tracks(s: &Editor, h: f32) -> El {
                 .child(button("rename", "Rename", |s| {
                     let name = s.rename.text.trim();
                     if !name.is_empty() {
-                        s.timeline.track_mut(&s.track).unwrap().name = name.into();
+                        s.project.track_mut(&s.track).name = name.into();
+                        s.sync_track();
                     }
                 }))
                 .child(button("add-track", "+ Track", Editor::add_track)),
@@ -163,15 +164,21 @@ fn tracks(s: &Editor, h: f32) -> El {
                     "lock",
                     if t.locked { "Unlock" } else { "Lock" },
                     |s| {
-                        let t = s.timeline.track_mut(&s.track).unwrap();
+                        let t = s.project.track_mut(&s.track);
                         t.locked = !t.locked;
+                        s.sync_track();
                         s.confirm = false;
                     },
                 ))
-                .child(button("hide", if t.muted { "Show" } else { "Hide" }, |s| {
-                    let t = s.timeline.track_mut(&s.track).unwrap();
-                    t.muted = !t.muted;
-                })),
+                .child(button(
+                    "hide",
+                    if t.hidden { "Show" } else { "Hide" },
+                    |s| {
+                        let t = s.project.track_mut(&s.track);
+                        t.hidden = !t.hidden;
+                        s.sync_track();
+                    },
+                )),
         )
         .child(
             row()
@@ -202,8 +209,8 @@ fn bin(s: &Editor, h: f32) -> El {
         }
         let meta = format!(
             "{} × {}   {:.2} fps",
-            m.settings.size.0,
-            m.settings.size.1,
+            m.settings.width,
+            m.settings.height,
             m.settings.fps()
         );
         let desc = format!(
@@ -213,7 +220,7 @@ fn bin(s: &Editor, h: f32) -> El {
         );
         list = list.child(
             row()
-                .key(format!("media-{id}"))
+                .key(format!("media-{}", id.0))
                 .label(m.name())
                 .role("button")
                 .h(70.)
@@ -281,7 +288,7 @@ fn monitor(s: &Editor, w: f32, h: f32) -> El {
             if let Some(e) = &p.error {
                 area = area.child(label(e.clone(), 13., 500., 0xff9999));
             } else if p.shown.is_some() {
-                let (x, y) = s.settings.size;
+                let (x, y) = (s.project.settings.width, s.project.settings.height);
                 let ratio = x as f32 / y as f32;
                 let (vw, vh) = if s.monitor.is_some() {
                     (width, h)
@@ -305,7 +312,7 @@ fn monitor(s: &Editor, w: f32, h: f32) -> El {
     }
     row().h(h).child(bin(s, h)).child(area)
 }
-fn source_controls(s: &Editor, id: u64, w: f32) -> El {
+fn source_controls(s: &Editor, id: crate::SourceId, w: f32) -> El {
     let m = &s.library[&id];
     let count = m.timing.count();
     let width = w - 36.;
@@ -434,12 +441,12 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                 s.start_next();
             }));
     } else {
-        let p = s.settings;
+        let p = s.project.settings;
         header = header.child(label(
             format!(
                 "{} × {}    /    {:.3} fps    /    {} Hz",
-                p.size.0,
-                p.size.1,
+                p.width,
+                p.height,
                 p.fps(),
                 p.audio
             ),
@@ -513,7 +520,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .fill(Color::srgb(0x13141a))
         .child(button("tracks", "Tracks", |s| s.show_panel(Panel::Tracks)))
         .child(label(
-            short(&s.timeline.track(&s.track).unwrap().name, 16),
+            short(&s.project.track(&s.track).name, 16),
             12.,
             500.,
             0xbaa8ff,
@@ -549,7 +556,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .header_width(190.)
         .ruler_height(32.)
         .on_playhead(|s, _, tx| s.edited(tx))
-        .on_transaction(|s, _, tx| s.edited(tx))
+        .on_transaction(Editor::transaction)
         .build(&s.timeline, [w, 148.], &kit);
     let footer=row().h(30.).w_full().px(16.).items_center().fill(dark)
         .child(if s.notice.is_empty(){label("Space   Play / pause      ←  →   Step      X   Split      Ctrl + wheel   Zoom      0   Fit",11.,500.,muted)}else{label(short(&s.notice,92),12.,500.,0xff9999)})

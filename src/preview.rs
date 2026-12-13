@@ -1,5 +1,6 @@
 use crate::{
-    project::{Media, Settings, Timing},
+    media::{Media, Timing},
+    project::Settings,
     video::{Progress, Video},
 };
 use ffmpeg_next as ff;
@@ -133,12 +134,19 @@ fn decode(
     let (pts, base, duration) = video.timing((base.0, base.1), stream.duration());
     let timing = Timing::new(pts, base, duration, rate);
     let format = stream.parameters().id().name().to_owned();
+    let stream = stream.index();
     drop(input);
     send(Event::Opened(
         Media {
             path,
+            stream,
             format,
-            settings: Settings { size, rate, audio },
+            settings: Settings {
+                width: size.0,
+                height: size.1,
+                rate,
+                audio,
+            },
             end: timing.count(),
             timing,
             cursor: 0,

@@ -1,72 +1,147 @@
-# Crocus project format proposal
+# Crocus project document, version 1
 
-Use a UTF-8 JSON document with a `.crocus` extension. Version 1 describes
-one sequence and its media bin. This is a proposal for [milestone 3](ROADMAP.md).
-The editor currently holds the edit in memory and discards it on close.
+[Project](../src/project.rs) is the editor's in-memory document. It has a
+Serde JSON representation for a future UTF-8 `.crocus` file. Save, reopen,
+validation of external files and migration belong to [milestone 3](ROADMAP.md).
+Closing the editor still discards the session.
+
+The editor currently imports and renders video. The model also represents
+audio, images, text, shapes, adjustment objects and effects so they can share
+the same editing operations. Their rendering and controls are future work.
 
 ## Example
 
-A two-second recording plays on the lower track. During the second half,
-the upper track replays the first second of the same file.
+A logo appears over a recording starting five seconds into its source.
+A separate soundtrack starts at sample 1,024 of a 48 kHz stream.
+The schema test reads this example directly.
 
 ```json
 {
   "version": 1,
   "settings": {
     "width": 1920, "height": 1080,
-    "frameRate": { "num": 30000, "den": 1001 },
-    "sampleRateHz": 48000
+    "frameRate": [30000, 1001], "sampleRate": 48000
   },
-  "sources": [
-    {
-      "id": "s1", "kind": "video", "path": "media/park.mp4",
-      "streamIndex": 0, "timeBase": { "num": 1, "den": 90000 }
-    }
-  ],
+  "sources": {
+    "s1": { "path": "media/recording.mp4" },
+    "s2": { "path": "media/logo.png" },
+    "s3": { "path": "media/music.wav" }
+  },
   "tracks": [
-    { "id": "upper", "kind": "video", "name": "Replay", "locked": false, "hidden": false },
-    { "id": "base", "kind": "video", "name": "Main", "locked": false, "hidden": false }
-  ],
-  "clips": [
     {
-      "id": "c1", "trackId": "base", "sourceId": "s1",
-      "startFrame": 0, "durationFrames": 60,
-      "anchorTicks": 0, "offsetFrames": 0
+      "id": "t1", "name": "Overlay", "locked": false, "hidden": false,
+      "objects": [
+        {
+          "id": "o1", "type": "image", "start": 0, "duration": 150,
+          "source": "s2",
+          "effects": [
+            {
+              "id": "e1", "type": "crocus.transform", "enabled": true,
+              "params": { "x": 100, "y": 80, "scale": 0.5, "rotation": 0 }
+            }
+          ]
+        }
+      ],
+      "effects": []
     },
     {
-      "id": "c2", "trackId": "upper", "sourceId": "s1",
-      "startFrame": 30, "durationFrames": 30,
-      "anchorTicks": 0, "offsetFrames": 0
+      "id": "t2", "name": "Recording", "locked": false, "hidden": false,
+      "objects": [
+        {
+          "id": "o2", "type": "video", "start": 0, "duration": 900,
+          "source": "s1", "stream": 0, "sourceStart": [5, 1], "speed": [1, 1],
+          "effects": []
+        }
+      ],
+      "effects": []
+    },
+    {
+      "id": "t3", "name": "Soundtrack", "locked": false, "hidden": false,
+      "objects": [
+        {
+          "id": "o3", "type": "audio", "start": 0, "duration": 900,
+          "source": "s3", "stream": 0, "sourceStart": [8, 375], "speed": [1, 1],
+          "effects": []
+        }
+      ],
+      "effects": [
+        { "id": "e2", "type": "crocus.volume", "enabled": true, "params": { "gainDb": -6 } }
+      ]
     }
-  ]
+  ],
+  "effects": []
 }
 ```
 
-## Rules
+## Ownership and identity
 
-- Keep IDs opaque and stable across saves, moves and renames. Assign fresh
-  IDs to duplicates and the right half of a split. Track order runs from
-  front to back. Hidden tracks still occupy time. Locking prevents edits.
-- Use paths relative to the project folder when possible. Include unused bin
-  items. Preserve offline references during relinking. Store the selected
-  stream and the time base used to interpret the clip anchors.
-- Use whole project frames for positions and durations. A clip owns
-  `[startFrame, startFrame + durationFrames)`. The source monitor shows an
-  inclusive Out frame. Its following timestamp defines the exclusive end.
-- Measure `anchorTicks` from the first presented frame of the source. For
-  local project frame `i`, look up the last presentation timestamp at or
-  before `anchorTicks × timeBase + (offsetFrames + i) / frameRate` seconds.
-  Compare rational numbers exactly. This holds a variable-rate frame until
-  the next one starts. If timing is missing or ambiguous, use a uniform
-  index at the nominal rate and its reciprocal as the time base.
-- A left trim or a split changes the signed offset by the number of project
-  frames removed from the left. Keeping the anchor preserves fractional
-  timing when project and source rates differ. In memory, `Binding.anchor`
-  indexes the timestamp table and `offsetFrames = clip.source_in - preroll`.
-- Validate positive dimensions, rates and durations, nonnegative starts,
-  unique IDs, valid references, available media bounds and same-track
-  collisions. Reject unsupported versions before replacing an active edit.
-- Rebuild thumbnails, timestamp indexes, decoder handles and preview buffers.
-  Keep playhead, selection, pending imports and UI widgets outside the file.
-  Future audio clips can carry sample offsets, stills can omit source timing,
-  and transforms can live on individual clips. Version incompatible changes.
+- The settings define canvas pixels, project frames per second and output
+  samples per second. Rational pairs use `[numerator, denominator]` with a
+  positive denominator. Playback fractions use signed 64-bit integers in JSON\n  and 128-bit integers for arithmetic.
+- The source map contains every bin entry, including unused media. Keys are
+  `s` followed by a canonical unsigned decimal ID. Several objects may
+  reference the same file and select different streams. A future writer
+  should prefer paths relative to the project directory.
+- Tracks run from front to back. Display numbers follow array order.
+  Reordering a track moves its objects with it. Each track accepts any object
+  type. Objects on the same track cannot overlap. Hidden tracks retain their
+  duration. Locked tracks reject timeline edits. Both flags default to false.
+- Track and object IDs are stable strings. Moving an object changes its
+  containing array. A split retains the left ID and allocates a new right ID.
+  The Rune timeline uses flat clips internally and sends committed moves
+  and trims back to the nested model.
+- Source indexes, thumbnails, decoder handles, bin marks, playhead, selection
+  and pending imports are runtime state. Keep them out of the document.
+
+## Objects and timing
+
+All objects have an ID, a type, a nonnegative start, a positive duration
+and an ordered effect stack. Timeline positions count whole project frames
+and cover the half-open interval `[start, start + duration)`.
+
+| Type | Additional fields |
+| --- | --- |
+| `video`, `audio` | Source ID, zero-based container stream index, rational `sourceStart` in seconds and rational playback `speed` |
+| `image` | Source ID only. Timeline duration determines how long the still appears |
+| `text` | String `content` |
+| `shape` | String `geometry` and `fill`, optional string `stroke` |
+| `adjustment` | No extra fields. Its effects will operate on underlying layers |
+
+At local frame `i`, source time is `sourceStart + i × speed / frameRate`.
+The origin is the first presented sample of the chosen stream. Video uses
+the last presentation timestamp at or before this time. Missing or ambiguous
+timestamps use a nominal-rate index. Audio can start at a precise sample even
+when the object starts on a project-frame boundary.
+
+A left trim advances source time by the signed trim duration times speed.
+A split advances the right object's source time by the left duration times
+speed. Moving an object leaves source time unchanged. Keep fractions exact
+until the final frame or sample lookup. The current UI places video at 1×.
+
+## Effects
+
+Each owner has an ordered `effects` array, empty by default. The intended
+render order is object effects, track effects on the combined track output,
+then project effects on the final composition or mix. Each effect has an ID
+local to its owner, a namespaced type, an enabled flag and a JSON parameter
+map. Copying an object gives the copy independent parameter values.
+
+Parameters can preserve literal values or future animation data. For example,
+an object-local fade could use the following representation. The evaluator and
+keyframe editing rules are still to be designed.
+
+```json
+{
+  "id": "fade",
+  "type": "crocus.opacity",
+  "enabled": true,
+  "params": {
+    "opacity": {
+      "keyframes": [
+        { "frame": 0, "value": 0 },
+        { "frame": 30, "value": 1, "easing": "linear" }
+      ]
+    }
+  }
+}
+```
