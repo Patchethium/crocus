@@ -40,25 +40,27 @@ one excerpt must leave the other references to its source unchanged.
 
 ## 2. Timeline object editing
 
-Apply the same editing commands to video, audio and still-image clips as
-each media type becomes available. Keep source files unchanged.
+The editor applies these commands to video today. Tests exercise linked
+audio and still objects in the project model. Import and playback for those
+types follow in milestones 4 and 5. Edits leave the source files unchanged.
+See the [controls](../README.md#timeline-controls).
 
-- [ ] Add a clip at the playhead or drop it at a chosen track and frame.
+- [x] Add a clip at the playhead or drop it at a chosen track and frame.
       Provide insert and overwrite modes with a preview of affected clips.
-- [ ] Select one clip, extend a selection, select a range with a marquee,
+- [x] Select one clip, extend a selection, select a range with a marquee,
       select all and clear the selection.
-- [ ] Move a selection across tracks while preserving relative timing.
+- [x] Move a selection across tracks while preserving relative timing.
       Snap to cuts, markers and the playhead.
-- [ ] Copy, cut, paste and duplicate clips. Paste at the playhead with
+- [x] Copy, cut, paste and duplicate clips. Paste at the playhead with
       fresh IDs while preserving track offsets, source ranges and properties.
-- [ ] Delete a selection and leave a gap. Offer a separate ripple delete
+- [x] Delete a selection and leave a gap. Offer a separate ripple delete
       that closes the gap on affected tracks.
-- [ ] Extend split and trim to selected clips and linked audio. Reject
+- [x] Extend split and trim to selected clips and linked audio. Reject
       zero-length clips and edits outside the available source range.
-- [ ] Group and ungroup clips. Support linked and independent edits.
-- [ ] Undo and redo each completed gesture or command as one action.
+- [x] Group and ungroup clips. Support linked and independent edits.
+- [x] Undo and redo each completed gesture or command as one action.
       Cancel a drag without changing the project. Respect locked tracks.
-- [ ] Expose commands in menus and keyboard shortcuts. Disable unavailable
+- [x] Expose commands in menus and keyboard shortcuts. Disable unavailable
       actions and explain conflicts before overwriting material.
 
 **Verify** by cutting a group across two tracks, pasting it twice, splitting

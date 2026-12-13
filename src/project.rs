@@ -11,6 +11,8 @@ pub struct Project {
     pub settings: Settings,
     pub sources: BTreeMap<SourceId, Source>,
     pub tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<i64>,
     #[serde(default)]
     pub effects: Vec<Effect>,
 }
@@ -19,6 +21,7 @@ impl Default for Project {
     fn default() -> Self {
         Self {
             version: 1,
+            markers: vec![],
             settings: Settings::default(),
             sources: BTreeMap::new(),
             tracks: vec![
@@ -52,6 +55,7 @@ impl Project {
                 .map(|o| (t, o))
         })
     }
+    #[cfg(test)]
     pub fn move_object(
         &mut self,
         from: &str,
@@ -129,6 +133,8 @@ impl Track {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Object {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub id: String,
     pub start: i64,
     pub duration: i64,
@@ -340,6 +346,7 @@ mod tests {
             ObjectKind::Adjustment,
         ] {
             let object = Object {
+                group: None,
                 id: "o1".into(),
                 start: 0,
                 duration: 12,

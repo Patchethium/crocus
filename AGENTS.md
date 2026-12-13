@@ -70,14 +70,20 @@ submodules, and the parent repository records their commit IDs.
 | --- | --- |
 | [src/project.rs](src/project.rs) | Versioned document, nested tracks, typed objects, rational playback and effects. See [schema](docs/PROJECT.md) |
 | [src/media.rs](src/media.rs) | Runtime bin metadata, presentation timestamps and settings fields |
-| [src/main.rs](src/main.rs) | Rune AppSpec, Editor, playback clock, clip selection, splits, keyboard commands and UI tests |
+| [src/main.rs](src/main.rs) | Rune AppSpec, Editor, playback clock, import queue and track management |
+| [src/editing.rs](src/editing.rs) | Edit commands, clipboard, placement review, validation and timeline history |
+| [src/gesture.rs](src/gesture.rs) | Lane hit testing, selection, snapping, drag previews and bin drops |
+| [src/edit_tests.rs](src/edit_tests.rs) | Multi-track workflow, linked edits, history and pointer tests |
 | [src/ui.rs](src/ui.rs) | View construction, NativeSurface viewer, transport, file drop and Rune Kit Timeline callbacks |
 | [src/preview.rs](src/preview.rs) | Input selection, worker thread, request and result channels, BGRA conversion and surface uploads |
 | [src/video.rs](src/video.rs) | Frame API, backend selection and fallback, reference decoding tests |
 
 - The project owns tracks in front-to-back order. Each track owns objects.
-  Keep Rune's flat clips in sync with the document. Only committed drag
-  transactions change the model. Preview and rejected drags leave it alone.
+  Keep Rune's flat clips in sync with the document. Rune renders the
+  sequence and ruler. The edit-lanes overlay handles pointer gestures.
+  Stage edits on a snapshot and validate before committing. A rejected or
+  cancelled drag leaves the project unchanged. Keep each edit to one undo
+  entry. Leave decoder state, bin imports and the clipboard out of history.
 - Timeline and source indices start at zero. Objects cover
   `[start, start + duration)`. Rune trim limits use project frames. The
   document uses rational seconds for sourceStart. Preserve this phase through
@@ -88,7 +94,9 @@ submodules, and the parent repository records their commit IDs.
   returns to timeline time. Tracks controls choose the destination for edits.
 - Space toggles playback, arrows step, X splits, +/− zoom and 0 fits the
   sequence. The ruler scrubs, Ctrl + wheel zooms, clip bodies move and edges
-  trim. Rune Kit handles focused timeline keys, snapping and drag transactions.
+  trim. E opens Edit. See the [controls](README.md#timeline-controls) for
+  commands, placement modes and grouping. Keep toolbar actions and shortcuts
+  on the same command path. Confirm affected ranges before applying changes.
 - Timeline callbacks call `Editor::edited` to pause and request a poll.
   Rune can repaint a live canvas without rebuilding the rest of the view.
   Keep the preview and transport synchronized on that path.

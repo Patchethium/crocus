@@ -1,0 +1,698 @@
+//! Timeline edits are staged against a copy of the track data. Media and decoders
+//! live outside history, so undo never reopens a file or undoes an import.
+use crate::{
+    lane,
+    project::{Object, ObjectKind, Playback, Rational, Track},
+    Editor, Panel, SourceId,
+};
+use rune_kit_core::TimelineMarker;
+use std::collections::{BTreeMap, BTreeSet};
+pub type Selection = BTreeSet<String>;
+type Items = Vec<(usize, Object)>;
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone)]
+pub struct Snapshot {
+    pub tracks: Vec<Track>,
+    markers: Vec<i64>,
+    pub selected: Selection,
+    track: String,
+    pub at: i64,
+}
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub enum Mode {
+    #[default]
+    Protect,
+    Insert,
+    Overwrite,
+}
+impl Mode {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Protect => "Protect",
+            Self::Insert => "Insert",
+            Self::Overwrite => "Overwrite",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Protect => Self::Insert,
+            Self::Insert => Self::Overwrite,
+            Self::Overwrite => Self::Protect,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Action {
+    Undo,
+    Redo,
+    All,
+    Clear,
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+    Delete,
+    Ripple,
+    Group,
+    Ungroup,
+    Independent,
+    Split,
+    TrimStart,
+    TrimEnd,
+    Marker,
+    Mode,
+}
+#[derive(Default)]
+pub struct Editing {
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    clipboard: Items,
+    pub independent: bool,
+    pub mode: Mode,
+    pub pending: Option<Snapshot>,
+    pub gesture: Option<crate::gesture::Gesture>,
+    pub preview: Option<crate::gesture::DragPreview>,
+    pub marquee: Option<[f32; 4]>,
+}
+pub fn members(tracks: &[Track], ids: &Selection) -> Items {
+    tracks
+        .iter()
+        .enumerate()
+        .flat_map(|(i, t)| {
+            t.objects
+                .iter()
+                .filter(|o| ids.contains(&o.id))
+                .map(move |o| (i, o.clone()))
+        })
+        .collect()
+}
+fn span(items: &Items) -> (i64, i64) {
+    (
+        items.iter().map(|(_, o)| o.start).min().unwrap(),
+        items.iter().map(|(_, o)| o.end()).max().unwrap(),
+    )
+}
+impl Editor {
+    pub fn selected(&self) -> Selection {
+        self.timeline
+            .selected_clips()
+            .iter()
+            .map(|id| id.as_str().into())
+            .collect()
+    }
+    pub fn expand(&self, mut ids: Selection) -> Selection {
+        if !self.edit.independent {
+            let objects = self.project.tracks.iter().flat_map(|t| &t.objects);
+            let groups: BTreeSet<_> = objects
+                .clone()
+                .filter(|o| ids.contains(&o.id))
+                .filter_map(|o| o.group.as_ref())
+                .collect();
+            ids.extend(
+                objects
+                    .filter(|o| o.group.as_ref().is_some_and(|g| groups.contains(g)))
+                    .map(|o| o.id.clone()),
+            );
+        }
+        ids
+    }
+    pub fn select(&mut self, ids: Selection) {
+        self.timeline.clear_selection();
+        for id in ids {
+            self.timeline.select_clip(&id.into(), true);
+        }
+    }
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            tracks: self.project.tracks.clone(),
+            markers: self.project.markers.clone(),
+            selected: self.selected(),
+            track: self.track.clone(),
+            at: self.timeline.playhead(),
+        }
+    }
+    pub fn remember(&mut self, before: Snapshot) {
+        if self.project.tracks == before.tracks && self.project.markers == before.markers {
+            return;
+        }
+        self.edit.redo.clear();
+        if self.edit.undo.len() >= 100 {
+            self.edit.undo.remove(0);
+        }
+        self.edit.undo.push(before);
+    }
+    fn restore(&mut self, state: Snapshot) {
+        self.pause();
+        self.monitor = None;
+        self.notice.clear();
+        self.edit.pending = None;
+        self.edit.preview = None;
+        self.panel = Panel::Monitor;
+        // Keep Rune's clip order when a clip changes tracks.
+        if self
+            .project
+            .tracks
+            .iter()
+            .map(|t| &t.id)
+            .ne(state.tracks.iter().map(|t| &t.id))
+        {
+            for t in &self.project.tracks {
+                self.timeline.remove_track(&t.id.clone().into());
+            }
+        }
+        let keep: BTreeSet<_> = state
+            .tracks
+            .iter()
+            .flat_map(|t| t.objects.iter().map(|o| o.id.as_str()))
+            .collect();
+        let removed: Vec<_> = self
+            .timeline
+            .clips()
+            .iter()
+            .filter(|c| !keep.contains(c.id.as_str()))
+            .map(|c| c.id.clone())
+            .collect();
+        for id in removed {
+            self.timeline.remove_clip(&id);
+        }
+        for m in self.timeline.markers().to_vec() {
+            self.timeline.remove_marker(&m.id);
+        }
+        self.project.tracks = state.tracks;
+        self.project.markers = state.markers;
+        for &frame in &self.project.markers {
+            self.timeline.add_marker(
+                TimelineMarker::new(format!("mark-{frame}"), frame).label(format!("{frame}")),
+            );
+        }
+        for index in 0..self.project.tracks.len() {
+            let track = &self.project.tracks[index];
+            self.timeline.add_track(lane(track));
+            let id = track.id.clone();
+            for i in 0..track.objects.len() {
+                self.sync_object(&id, i);
+            }
+        }
+        self.select_track(state.track);
+        self.select(state.selected);
+        self.timeline.set_playhead(state.at);
+        self.edited = true;
+    }
+    pub fn commit(&mut self, state: Snapshot) {
+        let before = self.snapshot();
+        self.restore(state);
+        self.remember(before);
+    }
+    pub fn accept(&mut self) {
+        if let Some(state) = self.edit.pending.take() {
+            self.commit(state);
+            self.timeline.fit_content(12.);
+        }
+    }
+    pub fn cancel(&mut self) {
+        self.edit.pending = None;
+        self.edit.preview = None;
+        self.edit.marquee = None;
+        self.edit.gesture = None;
+        self.notice.clear();
+    }
+    pub fn available(&self, action: Action) -> bool {
+        use Action::*;
+        let n = self.timeline.selected_clips().len();
+        let selected = |o: &Object| {
+            self.timeline
+                .selected_clips()
+                .iter()
+                .any(|id| id.as_str() == o.id)
+        };
+        let unlocked = !self
+            .project
+            .tracks
+            .iter()
+            .any(|t| t.locked && t.objects.iter().any(selected));
+        let at = self.timeline.playhead();
+        let can_trim = || {
+            self.project.tracks.iter().any(|t| {
+                !t.locked
+                    && t.objects
+                        .iter()
+                        .any(|o| selected(o) && o.start < at && at < o.end())
+            })
+        };
+        match action {
+            Undo => !self.edit.undo.is_empty(),
+            Redo => !self.edit.redo.is_empty(),
+            Paste => {
+                !self.edit.clipboard.is_empty()
+                    && self
+                        .edit
+                        .clipboard
+                        .iter()
+                        .all(|(i, _)| self.project.tracks.get(*i).is_some_and(|t| !t.locked))
+            }
+            Clear | Copy => n > 0,
+            All => !self.timeline.clips().is_empty(),
+            Group => n > 1 && unlocked,
+            Ungroup => {
+                unlocked
+                    && self
+                        .project
+                        .tracks
+                        .iter()
+                        .any(|t| t.objects.iter().any(|o| o.group.is_some() && selected(o)))
+            }
+            Independent | Marker | Mode => true,
+            Split if n == 0 => {
+                self.monitor.is_none()
+                    && self
+                        .active()
+                        .is_some_and(|(t, o)| !t.locked && o.start < at)
+            }
+            Split => self.monitor.is_none() && unlocked && can_trim(),
+            TrimStart | TrimEnd => {
+                self.monitor.is_none()
+                    && unlocked
+                    && n > 0
+                    && self
+                        .project
+                        .tracks
+                        .iter()
+                        .flat_map(|t| &t.objects)
+                        .filter(|o| selected(o))
+                        .all(|o| o.start < at && at < o.end())
+            }
+            Duplicate => n > 0 && unlocked,
+            _ => n > 0 && unlocked,
+        }
+    }
+    pub fn command(&mut self, action: Action) {
+        if self.edit.pending.is_some() || self.edit.gesture.is_some() {
+            return;
+        }
+        if self.panel == Panel::Edit {
+            self.panel = Panel::Monitor;
+        }
+        if !self.available(action) {
+            self.notice = "Check the selection, locked tracks and playhead position".into();
+            return;
+        }
+        self.pause();
+        self.notice.clear();
+        if let Err(reason) = self.apply(action) {
+            self.notice = reason.into();
+        }
+    }
+    fn apply(&mut self, action: Action) -> Result<()> {
+        use Action::*;
+        let mut state = self.snapshot();
+        let ids = self.expand(state.selected.clone());
+        let items = members(&state.tracks, &ids);
+        match action {
+            Undo => {
+                self.edit.redo.push(state);
+                let last = self.edit.undo.pop().unwrap();
+                self.restore(last);
+                return Ok(());
+            }
+            Redo => {
+                self.edit.undo.push(state);
+                let next = self.edit.redo.pop().unwrap();
+                self.restore(next);
+                return Ok(());
+            }
+            All => {
+                self.select(
+                    state
+                        .tracks
+                        .iter()
+                        .flat_map(|t| t.objects.iter().map(|o| o.id.clone()))
+                        .collect(),
+                );
+                return Ok(());
+            }
+            Clear => {
+                self.select(Selection::new());
+                return Ok(());
+            }
+            Independent => {
+                self.edit.independent = !self.edit.independent;
+                self.select(self.expand(state.selected));
+                return Ok(());
+            }
+            Mode => {
+                self.edit.mode = self.edit.mode.next();
+                return Ok(());
+            }
+            Copy => {
+                self.edit.clipboard = items;
+                self.notice = format!("Copied {} objects", ids.len());
+                return Ok(());
+            }
+            Paste | Duplicate => {
+                let mut copies = if action == Paste {
+                    self.edit.clipboard.clone()
+                } else {
+                    items
+                };
+                let (start, end) = span(&copies);
+                let at = if action == Paste { state.at } else { end };
+                let mut groups = BTreeMap::new();
+                for (_, o) in &mut copies {
+                    o.start += at - start;
+                    o.id = format!("clip-{}", self.id());
+                    if let Some(g) = &mut o.group {
+                        *g = groups
+                            .entry(g.clone())
+                            .or_insert_with(|| format!("group-{}", self.id()))
+                            .clone();
+                    }
+                }
+                return self.place_items(copies, true);
+            }
+            Marker => match state.markers.binary_search(&state.at) {
+                Ok(i) => {
+                    state.markers.remove(i);
+                }
+                Err(i) => state.markers.insert(i, state.at),
+            },
+            Cut | Delete | Ripple => {
+                for t in &mut state.tracks {
+                    let removed: Vec<_> = t
+                        .objects
+                        .iter()
+                        .filter(|o| ids.contains(&o.id))
+                        .map(|o| (o.end(), o.duration))
+                        .collect();
+                    t.objects.retain(|o| !ids.contains(&o.id));
+                    if action == Ripple {
+                        for o in &mut t.objects {
+                            o.start -= removed
+                                .iter()
+                                .filter(|(end, _)| *end <= o.start)
+                                .map(|(_, d)| d)
+                                .sum::<i64>();
+                        }
+                    }
+                }
+                if action == Cut {
+                    self.edit.clipboard = items;
+                }
+                state.selected.clear();
+            }
+            Group | Ungroup => {
+                let group = (action == Group).then(|| format!("group-{}", self.id()));
+                for o in state
+                    .tracks
+                    .iter_mut()
+                    .flat_map(|t| &mut t.objects)
+                    .filter(|o| ids.contains(&o.id))
+                {
+                    o.group = group.clone();
+                }
+                state.selected = ids;
+            }
+            Split | TrimStart | TrimEnd => {
+                let implicit = ids.is_empty();
+                let targets = if implicit {
+                    self.expand([self.active().unwrap().1.id.clone()].into())
+                } else {
+                    ids
+                };
+                let mut groups = BTreeMap::new();
+                for t in &mut state.tracks {
+                    let mut add = vec![];
+                    for o in &mut t.objects {
+                        if !targets.contains(&o.id) {
+                            continue;
+                        }
+                        if t.locked {
+                            return Err("Unlock linked tracks first");
+                        }
+                        let at = state.at;
+                        if at <= o.start || at >= o.end() {
+                            if action != Split {
+                                return Err(
+                                    "Place the playhead inside every selected object to trim",
+                                );
+                            }
+                            continue;
+                        }
+                        match action {
+                            Split => {
+                                let mut right = o.split(
+                                    at,
+                                    format!("clip-{}", self.id()),
+                                    self.project.settings.rate,
+                                );
+                                if let Some(group) = &mut right.group {
+                                    *group = groups
+                                        .entry(group.clone())
+                                        .or_insert_with(|| format!("group-{}", self.id()))
+                                        .clone();
+                                }
+                                if !implicit {
+                                    state.selected.remove(&o.id);
+                                    state.selected.insert(right.id.clone());
+                                }
+                                add.push(right)
+                            }
+                            TrimStart => {
+                                o.advance(at - o.start, self.project.settings.rate);
+                                o.duration = o.end() - at;
+                                o.start = at;
+                            }
+                            _ => o.duration = at - o.start,
+                        }
+                    }
+                    t.objects.extend(add);
+                }
+            }
+        }
+        self.validate(&state)?;
+        self.commit(state);
+        Ok(())
+    }
+
+    pub fn validate(&self, state: &Snapshot) -> Result<()> {
+        for t in &state.tracks {
+            if t.locked && self.project.track(&t.id).objects != t.objects {
+                return Err("Unlock all affected tracks first");
+            }
+            let mut ordered = t.objects.iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|o| o.start);
+            let mut end = 0;
+            for o in ordered {
+                if o.duration < 1 || o.start < 0 {
+                    return Err("Keep at least one frame and stay inside the timeline");
+                }
+                if o.start < end {
+                    return Err("Objects overlap on the same track");
+                }
+                end = o.end();
+                if let ObjectKind::Video(p) | ObjectKind::Audio(p) = &o.kind {
+                    let timing = &self
+                        .library
+                        .get(&p.source)
+                        .ok_or("Source is offline")?
+                        .timing;
+                    if p.source_start < Rational::from_integer(0)
+                        || p.time(o.duration - 1, self.project.settings.rate)
+                            >= timing.time(timing.count())
+                    {
+                        return Err("Trim exceeds available source frames");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn excerpt(&mut self, id: SourceId, start: i64) -> Object {
+        let media = &self.library[&id];
+        let duration = media
+            .timing
+            .length(media.first, media.end, self.project.settings.rate);
+        let playback = Playback {
+            source: id,
+            stream: media.stream,
+            source_start: media.timing.time(media.first),
+            speed: Rational::from_integer(1),
+        };
+        Object {
+            id: format!("clip-{}", self.id()),
+            group: None,
+            start,
+            duration,
+            kind: ObjectKind::Video(playback),
+            effects: vec![],
+        }
+    }
+    pub fn place(&mut self, id: SourceId, append: bool) {
+        let index = self
+            .project
+            .tracks
+            .iter()
+            .position(|t| t.id == self.track)
+            .unwrap();
+        let at = if append {
+            self.project.tracks[index]
+                .objects
+                .iter()
+                .map(Object::end)
+                .max()
+                .unwrap_or(0)
+        } else {
+            self.timeline.playhead()
+        };
+        self.drop_excerpt(id, index, at);
+    }
+    pub fn drop_excerpt(&mut self, id: SourceId, index: usize, at: i64) {
+        let object = self.excerpt(id, at);
+        if let Err(reason) = self.place_items(vec![(index, object)], false) {
+            self.notice = reason.into();
+        }
+    }
+    fn place_items(&mut self, items: Items, select: bool) -> Result<()> {
+        let mut state = self.snapshot();
+        let (start, end) = span(&items);
+        state.at = start;
+        state.selected.clear();
+        let rate = self.project.settings.rate;
+        let mut affected = Selection::new();
+        let lanes: BTreeSet<_> = items.iter().map(|(i, _)| *i).collect();
+        for index in lanes {
+            let t = state
+                .tracks
+                .get_mut(index)
+                .ok_or("Missing destination track. Add a track before pasting.")?;
+            if t.locked {
+                return Err("Unlock the destination track first");
+            }
+            if !select {
+                state.track = t.id.clone();
+            }
+            let ranges: Vec<_> = items
+                .iter()
+                .filter(|(i, _)| *i == index)
+                .map(|(_, o)| (o.start, o.end()))
+                .collect();
+            match self.edit.mode {
+                Mode::Protect => {
+                    if t.objects
+                        .iter()
+                        .any(|o| ranges.iter().any(|&(a, b)| o.start < b && a < o.end()))
+                    {
+                        return Err("Overlap. Choose Insert or Overwrite to preview the change.");
+                    }
+                }
+                Mode::Insert => {
+                    let mut tails = Vec::new();
+                    for o in &mut t.objects {
+                        if o.end() <= start {
+                            continue;
+                        }
+                        affected.insert(o.id.clone());
+                        if o.start >= start {
+                            o.start += end - start;
+                        } else {
+                            let mut right = o.split(start, format!("clip-{}", self.id()), rate);
+                            right.start = end;
+                            tails.push(right);
+                        }
+                    }
+                    t.objects.extend(tails);
+                }
+                Mode::Overwrite => {
+                    for (a, b) in ranges {
+                        let mut kept = Vec::new();
+                        for mut o in t.objects.drain(..) {
+                            if o.end() <= a || o.start >= b {
+                                kept.push(o);
+                                continue;
+                            }
+                            affected.insert(o.id.clone());
+                            if o.end() > b {
+                                let id = if o.start < a {
+                                    format!("clip-{}", self.id())
+                                } else {
+                                    o.id.clone()
+                                };
+                                let right = o.split(b, id, rate);
+                                kept.push(right);
+                            }
+                            if o.start < a {
+                                o.duration = a - o.start;
+                                kept.push(o);
+                            }
+                        }
+                        t.objects = kept;
+                    }
+                }
+            }
+        }
+        for (i, o) in items {
+            if select {
+                state.selected.insert(o.id.clone());
+            }
+            state.tracks[i].objects.push(o);
+        }
+        self.validate(&state)?;
+        self.pause();
+        if affected.is_empty() {
+            self.commit(state);
+            self.timeline.fit_content(12.);
+        } else {
+            self.notice = format!(
+                "{} at frame {}   •   {} affected",
+                self.edit.mode.title(),
+                start,
+                affected.len()
+            );
+            self.edit.pending = Some(state);
+        }
+        Ok(())
+    }
+}
+
+impl Action {
+    pub fn shortcut(event: &rune::KeyEvent) -> Option<Self> {
+        use rune::Key;
+        use Action::*;
+        let shift = event.mods.shift;
+        let command = match &event.key {
+            Key::Command(c) => Some(c.to_ascii_lowercase()),
+            Key::Text(t) if event.mods.ctrl || event.mods.cmd => {
+                t.chars().next().map(|c| c.to_ascii_lowercase())
+            }
+            _ => None,
+        };
+        if let Some(c) = command {
+            return Some(match c {
+                'a' => All,
+                'c' => Copy,
+                'x' => Cut,
+                'v' => Paste,
+                'd' => Duplicate,
+                'z' if shift => Redo,
+                'z' => Undo,
+                'y' => Redo,
+                'g' if shift => Ungroup,
+                'g' => Group,
+                _ => return None,
+            });
+        }
+        match &event.key {
+            Key::Delete | Key::Backspace => Some(if shift { Ripple } else { Delete }),
+            Key::Text(t) => Some(match t.as_str() {
+                "x" => Split,
+                "[" => TrimStart,
+                "]" => TrimEnd,
+                "m" => Marker,
+                "l" => Independent,
+                "p" => Mode,
+                _ => return None,
+            }),
+            _ => None,
+        }
+    }
+}

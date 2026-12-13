@@ -86,6 +86,11 @@ The schema test reads this example directly.
   Reordering a track moves its objects with it. Each track accepts any object
   type. Objects on the same track cannot overlap. Hidden tracks retain their
   duration. Locked tracks reject timeline edits. Both flags default to false.
+- Optional `markers` at the document root are sorted, unique project frame
+  numbers. Each object can carry a string `group` ID shared across tracks.
+  Copying a selection remaps group IDs. Splitting a linked selection gives
+  the right portions their own shared group. Independent editing, the
+  clipboard, pending placements and history stay outside the document.
 - Track and object IDs are stable strings. Moving an object changes its
   containing array. A split retains the left ID and allocates a new right ID.
   The Rune timeline uses flat clips internally and sends committed moves

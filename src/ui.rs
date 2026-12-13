@@ -1,7 +1,190 @@
-use crate::{Editor, Panel};
+use crate::{editing::Action, Editor, Panel};
 use rune::{canvas, col, el, row, text, Color, Cx, El, Shape, SurfaceFit, TextStyle};
 use rune::{text_input, FileDialogOptions, ScrollSpec, TextEdit, Tx};
 use rune_kit_core::{format_timecode, Kit, Timeline};
+
+fn command(s: &Editor, key: &'static str, name: &'static str, a: Action) -> El {
+    let enabled = s.available(a) && s.edit.pending.is_none();
+    let item = el()
+        .key(key)
+        .label(name)
+        .role("button")
+        .disabled(!enabled)
+        .focusable(enabled)
+        .h(29.)
+        .px(10.)
+        .radius(5.)
+        .center()
+        .fill(Color::srgb(if enabled { 0x30313e } else { 0x22232c }))
+        .child(label(
+            name,
+            12.,
+            500.,
+            if enabled { 0xf0effa } else { 0x818294 },
+        ));
+    if enabled {
+        item.hover(Color::srgb(0x47485c))
+            .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                tx.instant();
+                s.command(a)
+            })
+    } else {
+        item
+    }
+}
+fn placement_review(s: &Editor, next: &crate::editing::Snapshot, w: f32, h: f32) -> El {
+    let column = |after: bool| {
+        let color = if after { 0x83ebc7 } else { 0xb0b2c2 };
+        let mut list = col()
+            .key(if after { "after" } else { "before" })
+            .w((w - 68.) / 2.)
+            .h(h - 72.)
+            .gap(5.)
+            .scroll(ScrollSpec::default());
+        for (old, new) in s.project.tracks.iter().zip(&next.tracks) {
+            let (track, other) = if after { (new, old) } else { (old, new) };
+            let mut changed = track
+                .objects
+                .iter()
+                .filter(|o| !other.objects.contains(o))
+                .collect::<Vec<_>>();
+            if changed.is_empty() {
+                continue;
+            }
+            changed.sort_by_key(|o| o.start);
+            list = list.child(label(short(&track.name, 32), 13., 600., 0xc8c9d9));
+            for o in changed {
+                let name = match &o.kind {
+                    crate::ObjectKind::Video(p) | crate::ObjectKind::Audio(p) => {
+                        s.library[&p.source].name()
+                    }
+                    _ => o.id.clone(),
+                };
+                list = list.child(
+                    row()
+                        .w_full()
+                        .px(10.)
+                        .h(34.)
+                        .items_center()
+                        .radius(5.)
+                        .fill(Color::srgb(0x23252f))
+                        .child(label(
+                            short(&name, if w < 950. { 17 } else { 30 }),
+                            12.,
+                            500.,
+                            0xe6e6ef,
+                        ))
+                        .child(el().grow(1.))
+                        .child(label(
+                            format!("{} – {} f", o.start, o.end() - 1),
+                            12.,
+                            600.,
+                            color,
+                        )),
+                );
+            }
+        }
+        col()
+            .gap(12.)
+            .child(label(
+                if after { "After" } else { "Before" },
+                15.,
+                600.,
+                color,
+            ))
+            .child(list)
+    };
+    row()
+        .key("review-ranges")
+        .size(w, h)
+        .px(24.)
+        .gap(20.)
+        .items_center()
+        .fill(Color::srgb(0x14151e))
+        .child(column(false))
+        .child(column(true))
+}
+
+fn edit_menu(s: &Editor) -> El {
+    use Action::*;
+    let commands = [
+        [
+            ("undo", "Undo    Ctrl Z", Undo),
+            ("redo", "Redo    Ctrl Shift Z", Redo),
+            ("all", "Select all    Ctrl A", All),
+            ("clear", "Clear    Esc", Clear),
+        ],
+        [
+            ("cut", "Cut    Ctrl X", Cut),
+            ("copy", "Copy    Ctrl C", Copy),
+            ("paste", "Paste    Ctrl V", Paste),
+            ("duplicate", "Duplicate    Ctrl D", Duplicate),
+        ],
+        [
+            ("delete", "Delete    Del", Delete),
+            ("ripple", "Ripple    Shift Del", Ripple),
+            ("group", "Group    Ctrl G", Group),
+            ("ungroup", "Ungroup    Ctrl Shift G", Ungroup),
+        ],
+        [
+            ("trim-start", "Trim start    [", TrimStart),
+            ("trim-end", "Trim end    ]", TrimEnd),
+            ("marker", "Toggle marker    M", Marker),
+            (
+                "link",
+                if s.edit.independent {
+                    "Link edits    L"
+                } else {
+                    "Independent edits    L"
+                },
+                Independent,
+            ),
+        ],
+    ];
+    let mut menu = col().gap(8.).child(
+        row()
+            .items_center()
+            .gap(12.)
+            .child(label(
+                format!(
+                    "Edit    /    {} selected",
+                    s.timeline.selected_clips().len()
+                ),
+                15.,
+                600.,
+                0xe8e4f9,
+            ))
+            .child(el().grow(1.))
+            .child(label(
+                "Ctrl-click to extend    •    Drag empty space to select",
+                12.,
+                500.,
+                0xbbbace,
+            ))
+            .child(button("close-edit", "Done", |s| {
+                s.show_panel(Panel::Monitor)
+            })),
+    );
+    for line in commands {
+        let mut bar = row().gap(8.);
+        for (key, name, action) in line {
+            bar = bar.child(command(s, key, name, action).w(176.));
+        }
+        menu = menu.child(bar);
+    }
+    menu
+}
+fn lanes(s: &Editor, w: f32) -> El {
+    el().absolute(190., 32.)
+        .size(w - 190., 116.)
+        .key("edit-lanes")
+        .focusable(true)
+        .clip_soft(0.)
+        .on_drag(Editor::lane_drag)
+        .on_wheel(|s: &mut Editor, ev, tx| s.timeline.handle_wheel(ev, tx))
+        .on_magnify(|s: &mut Editor, ev, tx| s.timeline.handle_magnify(ev, tx))
+        .child(canvas(s.overlay()).size(w - 190., 116.))
+}
 
 fn label(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
     text(value.into())
@@ -147,10 +330,12 @@ fn tracks(s: &Editor, h: f32) -> El {
                 .gap(6.)
                 .child(field("Name", &s.rename, |s| &mut s.rename))
                 .child(button("rename", "Rename", |s| {
+                    let before = s.snapshot();
                     let name = s.rename.text.trim();
                     if !name.is_empty() {
                         s.project.track_mut(&s.track).name = name.into();
                         s.sync_track();
+                        s.remember(before);
                     }
                 }))
                 .child(button("add-track", "+ Track", Editor::add_track)),
@@ -164,9 +349,11 @@ fn tracks(s: &Editor, h: f32) -> El {
                     "lock",
                     if t.locked { "Unlock" } else { "Lock" },
                     |s| {
+                        let before = s.snapshot();
                         let t = s.project.track_mut(&s.track);
                         t.locked = !t.locked;
                         s.sync_track();
+                        s.remember(before);
                         s.confirm = false;
                     },
                 ))
@@ -174,9 +361,11 @@ fn tracks(s: &Editor, h: f32) -> El {
                     "hide",
                     if t.hidden { "Show" } else { "Hide" },
                     |s| {
+                        let before = s.snapshot();
                         let t = s.project.track_mut(&s.track);
                         t.hidden = !t.hidden;
                         s.sync_track();
+                        s.remember(before);
                     },
                 )),
         )
@@ -234,12 +423,7 @@ fn bin(s: &Editor, h: f32) -> El {
                     0x22232e
                 }))
                 .hover(Color::srgb(0x343643))
-                .on_press(move |s: &mut Editor, tx: &mut Tx| {
-                    tx.instant();
-                    s.pause();
-                    s.monitor = Some(id);
-                    s.notice.clear();
-                })
+                .on_drag(move |s: &mut Editor, d, tx| s.bin_drag(id, d, tx))
                 .child(thumb)
                 .child(
                     col()
@@ -456,18 +640,27 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         ));
     }
     let preview_h = h - 48. - 54. - 44. - 148. - 30.;
-    let viewer = match s.panel {
-        Panel::Monitor => monitor(s, w, preview_h).key("monitor"),
-        Panel::Project => el()
-            .key("setup-panel")
-            .size(w, preview_h)
-            .center()
-            .child(project(s)),
-        Panel::Tracks => el()
-            .key("tracks-panel")
-            .size(w, preview_h)
-            .center()
-            .child(tracks(s, preview_h)),
+    let viewer = if let Some(next) = &s.edit.pending {
+        placement_review(s, next, w, preview_h)
+    } else {
+        match s.panel {
+            Panel::Edit => el()
+                .key("edit-panel")
+                .size(w, preview_h)
+                .center()
+                .child(edit_menu(s)),
+            Panel::Monitor => monitor(s, w, preview_h).key("monitor"),
+            Panel::Project => el()
+                .key("setup-panel")
+                .size(w, preview_h)
+                .center()
+                .child(project(s)),
+            Panel::Tracks => el()
+                .key("tracks-panel")
+                .size(w, preview_h)
+                .center()
+                .child(tracks(s, preview_h)),
+        }
     };
     let tc = |n| format_timecode(n, s.timeline.fps());
     let transport = row()
@@ -504,7 +697,24 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
             500.,
             0xdedee8,
         )));
-    let transport = if let Some(id) = s.monitor.filter(|_| s.panel == Panel::Monitor) {
+    let transport = if s.edit.pending.is_some() {
+        row()
+            .key("placement-review")
+            .h(54.)
+            .w_full()
+            .px(16.)
+            .gap(10.)
+            .items_center()
+            .child(label(
+                "Dimmed   before      Teal   after",
+                13.,
+                600.,
+                0xe8e3ff,
+            ))
+            .child(el().grow(1.))
+            .child(button("cancel-edit", "Cancel    Esc", Editor::cancel))
+            .child(button("apply-edit", "Apply    Enter", Editor::accept))
+    } else if let Some(id) = s.monitor.filter(|_| s.panel == Panel::Monitor) {
         source_controls(s, id, w).key("source-controls")
     } else if s.panel != Panel::Monitor {
         el().key("panel-spacer").h(54.)
@@ -520,13 +730,17 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .fill(Color::srgb(0x13141a))
         .child(button("tracks", "Tracks", |s| s.show_panel(Panel::Tracks)))
         .child(label(
-            short(&s.project.track(&s.track).name, 16),
+            short(
+                &s.project.track(&s.track).name,
+                if w < 960. { 6 } else { 16 },
+            ),
             12.,
             500.,
             0xbaa8ff,
         ))
-        .child(el().w(12.))
-        .child(button("split", "Split   X", Editor::split))
+        .child(button("edit", "Edit   E", |s| s.show_panel(Panel::Edit)))
+        .child(command(s, "split", "Split   X", Action::Split))
+        .child(command(s, "mode", s.edit.mode.title(), Action::Mode))
         .child(button(
             "snap",
             if s.timeline.snap_config().enabled {
@@ -556,20 +770,42 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .header_width(190.)
         .ruler_height(32.)
         .on_playhead(|s, _, tx| s.edited(tx))
-        .on_transaction(Editor::transaction)
+        .read_only(true)
         .build(&s.timeline, [w, 148.], &kit);
     let footer=row().h(30.).w_full().px(16.).items_center().fill(dark)
         .child(if s.notice.is_empty(){label("Space   Play / pause      ←  →   Step      X   Split      Ctrl + wheel   Zoom      0   Fit",11.,500.,muted)}else{label(short(&s.notice,92),12.,500.,0xff9999)})
-        .child(el().grow(1.)).child(label("Video only",11.,500.,muted));
+        .child(el().grow(1.)).child(label(format!("{} selected   •   {}",s.timeline.selected_clips().len(),if s.edit.independent{"Independent"}else{"Linked"}),11.,500.,muted));
     col()
         .w_full()
         .h_full()
         .fill(dark)
         .on_drop_files(|s: &mut Editor, files, _| s.enqueue(files.iter().cloned()))
-        .child(header)
+        .child(if s.edit.pending.is_some() {
+            row().h(48.).px(18.).items_center().child(label(
+                format!(
+                    "Review {}   /   frame {}",
+                    s.edit.mode.title(),
+                    s.edit.pending.as_ref().unwrap().at
+                ),
+                16.,
+                600.,
+                0xe8e4ff,
+            ))
+        } else {
+            header
+        })
         .child(viewer)
         .child(transport)
-        .child(tools)
-        .child(timeline)
+        .child(if s.edit.pending.is_some() {
+            el().h(44.).center().child(label(
+                "Only changed objects are listed. Frame ranges include both endpoints.",
+                13.,
+                500.,
+                muted,
+            ))
+        } else {
+            tools
+        })
+        .child(el().size(w, 148.).child(timeline).child(lanes(s, w)))
         .child(footer)
 }

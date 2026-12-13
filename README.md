@@ -75,7 +75,7 @@ do not download the movie. Release builds exclude the sample loader.
 - Click a bin item to preview it. Scrub the bar below the viewer or step by
   source frame. Press **I** and **O** to include the first and last frames you
   want. Choose **At playhead** or **Append** to add a copy to the destination
-  track. Appending uses that track's end. Same-track overlaps are rejected.
+  track. Appending uses that track's end. Protect mode rejects overlaps.
   **Timeline** returns to the sequence without adding anything.
 - Open **Tracks** to select the destination, rename, add, reorder, lock,
   hide or remove a track. Removing a populated track requires confirmation.
@@ -86,15 +86,50 @@ do not download the movie. Release builds exclude the sample loader.
 
 ### Timeline controls
 
+Open **Edit** (E) for commands and their shortcuts. Use Command in place of
+Ctrl on macOS. The menu dims commands that cannot run on the current selection.
+
 | Action | Control |
 | --- | --- |
-| Seek | Click or drag the ruler |
-| Play or pause | Space |
-| Step one frame | Left or Right |
-| Split the top clip | X |
-| Move or trim | Drag a clip or its edge |
-| Zoom | +, − or Ctrl + wheel |
-| Fit the sequence | 0 |
+| Seek, play or step | Drag the ruler, Space, Left or Right |
+| Select one or extend the selection | Click, Ctrl-click to toggle |
+| Select a range | Drag a box from empty space, Ctrl-drag to add |
+| Select all or clear | Ctrl+A or Esc |
+| Move or trim selected objects together | Drag a body or edge. Esc cancels |
+| Snap to cuts, markers and playhead | Snap button. Hold Alt to bypass |
+| Toggle a marker at the playhead | M |
+| Split at playhead | X on selected objects, or the top visible object with no selection |
+| Trim selected starts or ends to playhead | [ or ] |
+| Copy, cut, paste or duplicate | Ctrl+C, Ctrl+X, Ctrl+V or Ctrl+D |
+| Delete or ripple delete | Delete or Shift+Delete |
+| Group or ungroup | Ctrl+G or Ctrl+Shift+G |
+| Toggle independent editing of group members | L |
+| Undo or redo | Ctrl+Z or Ctrl+Shift+Z |
+| Cycle Protect, Insert and Overwrite | P or the mode button |
+| Pan, zoom or fit | Shift-drag empty space, +/− or Ctrl+wheel, 0 |
+
+Drag a bin item onto a lane to place its marked range there. **Protect**
+rejects overlaps. **Insert** opens space for the full span on each affected
+track, splitting any object that straddles the insertion point. **Overwrite**
+replaces only occupied parts of the incoming ranges. Review the before and
+after ranges for insert and overwrite edits. Enter applies the change and
+Esc discards it.
+
+During a drag, the original dims and a translucent teal clip shows the
+destination. Red indicates an invalid drop. Moving existing objects always
+rejects collisions.
+
+Paste aligns the earliest copied start to the playhead and preserves lane
+positions and timing offsets. Duplicate places a copy immediately after the
+selection's span. Each copy has fresh object and group IDs. Ripple delete
+pulls subsequent objects earlier by the removed durations on their own tracks.
+Existing gaps remain. Group members move and trim together by default. Use
+independent editing to change just one member without removing the group.
+A locked track blocks the whole edit if it would be changed.
+
+Undo remembers the last 100 timeline actions, including track changes and
+markers. The bin and clipboard survive undo. Creating a new project starts
+a new history.
 
 ### Headless verification
 
@@ -107,8 +142,8 @@ cargo run --locked -- --script docs/rune-demo.json --at 0.5 --scale 1 \
     --snap target/crocus-demo.png --tree target/crocus-demo.json
 ```
 
-Headless snapshots wait for the requested frame. Interactive playback uses
-the source's average frame rate, so variable-rate playback timing is approximate.
+Headless snapshots wait for the requested frame. Interactive playback
+uses the project rate and source presentation timestamps.
 
 ### Frame preview
 

@@ -1,4 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(test)]
+mod edit_tests;
+mod editing;
+mod gesture;
 mod media;
 mod preview;
 mod project;
@@ -12,12 +16,12 @@ use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
 use rune_kit_core::{TimelineClip, TimelineState, TimelineTrack};
 use std::{path::PathBuf, time::Duration};
 
+use editing::{Action, Editing};
 use media::Media;
 use project::{
-    frame_time, Object, ObjectKind, Playback, Project, Rational, Settings, Source, SourceId, Track,
+    frame_time, Object, ObjectKind, Playback, Project, Settings, Source, SourceId, Track,
 };
 use rune::TextEdit;
-use rune_kit_core::TimelineDragTransaction;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 #[derive(PartialEq, Eq)]
@@ -25,6 +29,7 @@ enum Panel {
     Monitor,
     Project,
     Tracks,
+    Edit,
 }
 struct Import {
     name: String,
@@ -39,6 +44,7 @@ fn lane(track: &Track) -> TimelineTrack {
     lane
 }
 struct Editor {
+    edit: Editing,
     project: Project,
     fields: [TextEdit; 4],
     configured: bool,
@@ -72,6 +78,7 @@ impl Editor {
         }
         Self {
             project,
+            edit: Editing::default(),
             fields: Settings::default().fields(),
             configured: false,
             panel: Panel::Monitor,
@@ -148,7 +155,7 @@ impl Editor {
             let job = self.opening.take().unwrap();
             let id = self.import(media);
             self.previews.insert(id, job.preview);
-            if job.place && self.timeline.clips().is_empty() {
+            if job.place && self.timeline.clips().is_empty() && self.edit.pending.is_none() {
                 self.place(id, false);
             } else if self.timeline.clips().is_empty() && self.monitor.is_none() {
                 self.monitor = Some(id);
@@ -178,6 +185,7 @@ impl Editor {
             return;
         }
         self.pause();
+        self.edit = Editing::default();
         self.timeline = Self::new().timeline;
         self.project = Project {
             sources: std::mem::take(&mut self.project.sources),
@@ -203,6 +211,7 @@ impl Editor {
             .add_track(lane(self.project.track(&self.track)));
     }
     fn add_track(&mut self) {
+        let before = self.snapshot();
         let id = format!("track-{}", self.id());
         self.project.tracks.push(Track::new(
             &id,
@@ -212,8 +221,10 @@ impl Editor {
         self.sync_track();
         self.timeline
             .set_scroll_y(self.timeline.total_tracks_height());
+        self.remember(before);
     }
     fn reorder(&mut self, delta: isize) {
+        let before = self.snapshot();
         let tracks = &mut self.project.tracks;
         let i = tracks.iter().position(|t| t.id == self.track).unwrap();
         let j = i.saturating_add_signed(delta);
@@ -233,6 +244,7 @@ impl Editor {
             self.timeline.add_clip(c);
         }
         self.confirm = false;
+        self.remember(before);
     }
     fn remove_track(&mut self) {
         let track = self.project.track(&self.track);
@@ -244,6 +256,7 @@ impl Editor {
             self.confirm = true;
             return;
         }
+        let before = self.snapshot();
         self.timeline.remove_track(&self.track.clone().into());
         self.project.tracks.retain(|t| t.id != self.track);
         self.select_track(self.project.tracks[0].id.clone());
@@ -252,92 +265,40 @@ impl Editor {
                 .playhead()
                 .min((self.timeline.content_end_frame() - 1).max(0)),
         );
+        self.remember(before);
     }
-    fn place(&mut self, id: SourceId, append: bool) {
-        let track = self.project.track(&self.track);
-        if track.locked {
-            self.notice = "Unlock the destination track first".into();
-            return;
-        }
-        let start = if append {
-            track.objects.iter().map(Object::end).max().unwrap_or(0)
-        } else {
-            self.timeline.playhead()
-        };
-        let media = &self.library[&id];
-        let duration = media
-            .timing
-            .length(media.first, media.end, self.project.settings.rate);
-        if track
-            .objects
-            .iter()
-            .any(|o| start < o.end() && o.start < start + duration)
-        {
-            self.notice =
-                "Clip overlaps another on this track. Append or choose another track.".into();
-            return;
-        }
-        let playback = Playback {
-            source: id,
-            stream: media.stream,
-            source_start: media.timing.time(media.first),
-            speed: Rational::from_integer(1),
-        };
-        let object = Object {
-            id: format!("clip-{}", self.id()),
-            start,
-            duration,
-            kind: ObjectKind::Video(playback),
-            effects: vec![],
-        };
-        let objects = &mut self.project.track_mut(&self.track).objects;
-        let index = objects.len();
-        objects.push(object);
-        self.sync_object(&self.track.clone(), index);
-        self.timeline.set_playhead(start);
-        self.timeline.fit_content(12.);
-        self.monitor = None;
-        self.show_panel(Panel::Monitor);
-    }
-
-    // Rune's integer source offsets exist only to constrain the trim handles.
-    // Preserve the exact fractional start in the document.
+    // Rune clips are the view of project objects. Only timed sources need
+    // source offsets. The document retains fractional seconds through trims.
     fn sync_object(&mut self, track: &str, index: usize) {
         let o = &self.project.track(track).objects[index];
-        let ObjectKind::Video(playback) = &o.kind else {
-            return;
-        };
-        let media = &self.library[&playback.source];
-        let unit = frame_time(1, self.project.settings.rate) * playback.speed;
-        let before = (playback.source_start / unit).floor().to_integer() as i64;
-        let after = ((media.timing.time(media.timing.count()) - playback.source_start) / unit)
-            .ceil()
-            .to_integer() as i64;
-        let clip = TimelineClip::new(o.id.clone(), track, o.start, o.duration)
-            .source_in(before)
-            .source_length(before + after)
-            .label(media.name())
-            .color(rune::Color::srgb(if before == 0 {
-                0xa898ff
-            } else {
-                0x5edaca
-            }));
-        self.timeline.add_clip(clip);
-    }
-    fn transaction(&mut self, event: TimelineDragTransaction, tx: &mut Tx) {
-        if let TimelineDragTransaction::Commit { diffs, .. } = event {
-            for d in diffs {
-                self.project.move_object(
-                    d.before_track_id.as_str(),
-                    d.after_track_id.as_str(),
-                    d.clip_id.as_str(),
-                    d.after_start,
-                    d.after_duration,
-                    d.after_source_in - d.before_source_in,
-                );
+        let mut clip = TimelineClip::new(o.id.clone(), track, o.start, o.duration);
+        let (name, color) = match &o.kind {
+            ObjectKind::Video(p) | ObjectKind::Audio(p) => {
+                let media = &self.library[&p.source];
+                let unit = frame_time(1, self.project.settings.rate) * p.speed;
+                let before = (p.source_start / unit).floor().to_integer() as i64;
+                let after = ((media.timing.time(media.timing.count()) - p.source_start) / unit)
+                    .ceil()
+                    .to_integer() as i64;
+                clip = clip.source_in(before).source_length(before + after);
+                (
+                    media.name(),
+                    if matches!(o.kind, ObjectKind::Audio(_)) {
+                        0xf1bd76
+                    } else if before == 0 {
+                        0xa898ff
+                    } else {
+                        0x5edaca
+                    },
+                )
             }
-        }
-        self.edited(tx);
+            ObjectKind::Image { source } => (self.library[source].name(), 0x79b5fa),
+            ObjectKind::Text { content } => (content.clone(), 0xf8a5d0),
+            ObjectKind::Shape { geometry, .. } => (geometry.clone(), 0x94d7af),
+            ObjectKind::Adjustment => ("Adjustment".into(), 0x9eacbe),
+        };
+        self.timeline
+            .add_clip(clip.label(name).color(rune::Color::srgb(color)));
     }
     fn mark(&mut self, out: bool) {
         if let Some(m) = self.monitor.and_then(|id| self.library.get_mut(&id)) {
@@ -376,26 +337,9 @@ impl Editor {
         );
         Some(self.library[&p.source].timing.frame(time))
     }
+    #[cfg(test)]
     fn split(&mut self) {
-        self.pause();
-        let at = self.timeline.playhead();
-        let Some((track, object)) = self.active() else {
-            return;
-        };
-        if self.monitor.is_some() || track.locked || at == object.start {
-            return;
-        }
-        let track_id = track.id.clone();
-        let object_id = object.id.clone();
-        let new_id = format!("clip-{}", self.id());
-        let rate = self.project.settings.rate;
-        let objects = &mut self.project.track_mut(&track_id).objects;
-        let left = objects.iter().position(|o| o.id == object_id).unwrap();
-        let right = objects.len();
-        let object = objects[left].split(at, new_id, rate);
-        objects.push(object);
-        self.sync_object(&track_id, left);
-        self.sync_object(&track_id, right);
+        self.command(Action::Split)
     }
     // Rune's timeline can repaint its live canvas without calling view.
     // Also poll the media worker and refresh the transport on these events.
@@ -510,7 +454,36 @@ fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn key(s: &mut Editor, event: &KeyEvent, _: &mut Tx) -> bool {
-    if s.panel != Panel::Monitor {
+    if s.edit.pending.is_some() {
+        match event.key {
+            Key::Escape => s.cancel(),
+            Key::Enter => s.accept(),
+            _ => return false,
+        }
+        return true;
+    }
+    if s.panel != Panel::Monitor && s.panel != Panel::Edit {
+        if event.key == Key::Escape {
+            s.show_panel(Panel::Monitor);
+            return true;
+        }
+        return false;
+    }
+    if event.key == Key::Escape {
+        if s.edit.gesture.is_some() {
+            s.cancel()
+        } else if s.panel == Panel::Edit {
+            s.show_panel(Panel::Monitor)
+        } else {
+            s.timeline.clear_selection();
+        }
+        return true;
+    }
+    if let Some(action) = Action::shortcut(event) {
+        s.command(action);
+        return true;
+    }
+    if s.panel != Panel::Monitor || s.edit.gesture.is_some() {
         return false;
     }
     match &event.key {
@@ -519,7 +492,7 @@ fn key(s: &mut Editor, event: &KeyEvent, _: &mut Tx) -> bool {
         Key::Left => s.step(-1),
         Key::Right => s.step(1),
         Key::Text(t) if t == " " => s.toggle(),
-        Key::Text(t) if t == "x" => s.split(),
+        Key::Text(t) if t == "e" => s.show_panel(Panel::Edit),
         Key::Text(t) if t == "+" || t == "=" => s.zoom(2.),
         Key::Text(t) if t == "-" => s.zoom(0.5),
         Key::Text(t) if t == "0" => {
@@ -648,7 +621,7 @@ mod tests {
             self.place(id, true);
         }
     }
-    fn media(fps: i32, count: i64) -> Media {
+    pub(super) fn media(fps: i32, count: i64) -> Media {
         Media {
             path: format!("video-{fps}.mp4").into(),
             stream: 0,
