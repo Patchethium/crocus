@@ -24,12 +24,16 @@ Some features that AviUtl lacks and Crocus has or will have:
 ### Prerequisites
 
 - Rust, you can install it from [rustup.rs](https://rustup.rs/)
-- ffmpeg, rust-ffmpeg needs some specific steps to build, please refer to [rust-ffmpeg's guide](https://github.com/zmwangx/rust-ffmpeg/wiki/Notes-on-building#dependencies) before building Crocus
+- FFmpeg 9 development libraries and the `ffmpeg` executable for tests
+- A C++17 compiler, libclang, pkg-config and xxHash development files
+- BestSource and its pixel packing dependency libp2p, built by `bestsource-sys` from the pinned submodules
 - mold & clang if you're using Linux
 
 ### Build
 
 ```bash
+# after cloning or changing submodule revisions
+git submodule update --init --recursive
 # development build
 cargo run
 # tests
@@ -37,6 +41,14 @@ cargo test
 # release build
 cargo build --release
 ```
+
+### Frame preview
+
+The slider selects zero-based frames on the first video track of
+`vendor/vids/ETS2-record.mp4`. BestSource indexes the video on a worker
+thread before showing frame 0. The first open of a long clip can take a
+while. BestSource automatically caches indexes for clips with at least
+100 frames in its default `bsindex` directory.
 
 ## License
 

@@ -3,6 +3,7 @@
 
 mod app;
 mod transcode;
+mod video;
 
 use app::CrocusApp;
 use eframe::egui;
@@ -19,6 +20,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "CrocusApp",
         options,
-        Box::new(|_| Ok(Box::<CrocusApp>::default())),
+        Box::new(|cc| Ok(Box::new(CrocusApp::new(cc.egui_ctx.clone())))),
     )
 }

@@ -1,0 +1,10 @@
+[package]
+name = "bestsource-sys"
+version = "0.1.0"
+edition = "2024"
+links = "bestsource"
+publish = false
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
