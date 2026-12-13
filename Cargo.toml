@@ -7,7 +7,7 @@ edition = "2021"
 bestsource-sys = { path = "bestsource-sys" }
 ffmpeg-next = "9.1.0"
 mp4parse = "0.17"
-rune = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136", default-features = false, features = ["embedded-fonts", "media", "png", "x11", "wayland-csd-frame", "wayland-csd-title"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136", default-features = false, features = ["embedded-fonts", "native-file-dialog", "media", "png", "x11", "wayland-csd-frame", "wayland-csd-title"] }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136", default-features = false, features = ["timeline"] }
 
 [patch.crates-io]

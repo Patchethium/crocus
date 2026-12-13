@@ -11,7 +11,7 @@ Wanna check where we are? Please refer to [ROADMAP.md](docs/ROADMAP.md).
 
 ## Features
 
-The Rune editor previews a single video source on two tracks. Move clips
+The Rune editor previews multiple videos on an editable stack of tracks. Move clips
 between tracks, drag their edges to trim, or split them at the playhead.
 The upper track takes priority where clips overlap. Gaps display black.
 Edits last for the session. Audio, saving and export are still in development.
@@ -61,6 +61,28 @@ do not download the movie. Release builds exclude the sample loader.
 
 © 2008 Blender Foundation / [www.bigbuckbunny.org](https://www.bigbuckbunny.org/).
 [Creative Commons Attribution 3.0](https://peach.blender.org/about/).
+
+### Project setup and import
+
+- Choose **New project** to set width, height, frame rate (for example
+  `30000/1001`) and audio sample rate in Hz. The first video sets the defaults
+  unless you already created a project. **Match first video** restores those
+  settings. Creating a project keeps the bin and asks before clearing clips.
+- Click **Import** or drop multiple videos into the editor. **Cancel** skips
+  the current import and lets the queue continue. BestSource reports progress
+  during indexing. The first command-line video goes straight to the timeline.
+  Additional paths go to the bin.
+- Click a bin item to preview it. Scrub the bar below the viewer or step by
+  source frame. Press **I** and **O** to include the first and last frames you
+  want. Choose **At playhead** or **Append** to add a copy to the destination
+  track. Appending uses that track's end. Same-track overlaps are rejected.
+  **Timeline** returns to the sequence without adding anything.
+- Open **Tracks** to select the destination, rename, add, reorder, lock,
+  hide or remove a track. Removing a populated track requires confirmation.
+  The top visible clip wins. Each copy has independent trim and split points.
+- The preview fits footage to the project aspect ratio. The project rate
+  drives playback using source presentation timestamps. The audio rate is
+  stored for future audio support. See the [project format proposal](docs/PROJECT.md).
 
 ### Timeline controls
 

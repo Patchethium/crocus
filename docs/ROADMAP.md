@@ -9,30 +9,30 @@ in suggested delivery order. Each milestone ends with a way to verify it.
 
 ## What works today
 
-- [x] Open one video per session and preview individual source frames.
+- [x] Import multiple videos and preview individual source frames.
 - [x] Play, pause, step by frame and scrub with the Rune timeline.
 - [x] Zoom, scroll, fit the sequence and toggle snapping.
-- [x] Move and trim clips across two video tracks. Split the top clip at the playhead.
-- [x] Show the upper video where clips overlap and black where both tracks are empty.
+- [x] Move and trim clips across video tracks. Split the top clip at the playhead.
+- [x] Show the upper video where clips overlap and black where all visible tracks are empty.
 
 Edits currently last for one session. See the [README](../README.md) for
 controls and the [agent guide](../AGENTS.md) for implementation details.
 
 ## 1. Project setup and media import
 
-- [ ] Create a project with a resolution, frame rate and audio sample rate.
+- [x] Create a project with a resolution, frame rate and audio sample rate.
       Offer to match the first video and let the user override those settings.
-- [ ] Import multiple files through a file picker or drag and drop without
+- [x] Import multiple files through a file picker or drag and drop without
       replacing the current edit.
-- [ ] List sources in a media bin with names, thumbnails, duration and format.
+- [x] List sources in a media bin with names, thumbnails, duration and format.
       Preview a source and mark an in-point and out-point before adding it.
-- [ ] Give sources, tracks and clips stable IDs. Multiple clips can reference
+- [x] Give sources, tracks and clips stable IDs. Multiple clips can reference
       the same file with independent timing and properties.
-- [ ] Add, rename, reorder, lock, hide and remove tracks. Confirm removal of
+- [x] Add, rename, reorder, lock, hide and remove tracks. Confirm removal of
       a populated track.
-- [ ] Map project time to source timestamps for mixed frame rates and
+- [x] Map project time to source timestamps for mixed frame rates and
       variable-frame-rate footage. Keep source frame stepping available.
-- [ ] Show indexing progress and allow cancellation during slow BestSource opens.
+- [x] Show indexing progress and allow cancellation during slow BestSource opens.
 
 **Verify** by importing two recordings with different frame rates, placing
 three excerpts on two tracks and seeking across their boundaries. Trimming
@@ -67,9 +67,9 @@ and redo to the final state. Check clip IDs, timing and locked tracks.
 
 ## 3. Save, reopen and recover projects
 
-- [ ] Add New, Open, Save and Save As. Track unsaved changes and prompt
+- [ ] Add Open, Save and Save As to New project. Track unsaved changes and prompt
       before closing or replacing a modified project.
-- [ ] Store a versioned project document with settings, media references,
+- [ ] Store a [versioned project document](PROJECT.md) with settings, media references,
       track order, clip IDs, source ranges, groups and per-clip properties.
       Keep decoder indexes, thumbnails and playback buffers out of the file.
 - [ ] Resolve relative media paths when possible. Show missing media as

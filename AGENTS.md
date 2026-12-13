@@ -10,9 +10,9 @@ for the project license. The README specifies GPLv2 or later.
 - Run commands from the directory containing `Cargo.toml` and `bestsource-sys/`.
   Check `git status --short` and `git submodule status` before editing. Preserve
   unrelated local changes, including untracked files.
-- The main Cargo package builds the Rune editor. There is one video source per
-  session, two video tracks and a live preview. Closing the app discards edits.
-  Audio playback, project persistence, export, multiple input files, effects,
+- The main Cargo package builds the Rune editor. Projects start with two video tracks.
+  Import videos into the media bin and place excerpts on editable tracks.
+  Closing the app discards edits. Audio playback, persistence, export, effects,
   scripting and compositing beyond track priority are unfinished.
 - The source of truth for current behavior is the code and its tests. Keep the
   README, roadmap, this guide and the headless script consistent when changing
@@ -49,14 +49,15 @@ submodules, and the parent repository records their commit IDs.
 
 1. `setup` in [src/main.rs](src/main.rs) reads the first argument left by
    Rune's CLI, then a nonempty `CROCUS_VIDEO` environment variable.
+   Extra paths queue as bin imports. Only the initial input is auto-placed.
 2. With no input, `cargo run --locked` opens Big Buck Bunny. Only builds with
    `debug_assertions` compile [src/sample.rs](src/sample.rs) and `Input::Sample`.
    The worker runs `curl` and `unzip` on first use. The official Blender archive
    is about 276 MB. Extraction checks the ZIP CRC and expected length before
    renaming the temporary file. Cache hits check length only.
-3. A default release launch with no input shows an empty viewer. Drop a file
-   onto the empty viewer or an error screen. The first dropped path is used.
-   An explicit input that fails to open should show the error.
+3. A default release launch with no input shows an empty viewer. Import or drop
+   multiple videos at any time. Each queued import opens on a worker. A failed
+   or cancelled input leaves existing edits intact and the queue continues.
 4. The movie lives in `target/debug/samples/Big Buck Bunny.mp4`. A Cargo clean
    removes it. Keep downloads, local footage, screenshots, tree dumps and
    generated indexes out of Git. Preserve Blender's attribution in the README.
@@ -67,6 +68,7 @@ submodules, and the parent repository records their commit IDs.
 
 | File | Responsibility |
 | --- | --- |
+| [src/project.rs](src/project.rs) | Project settings, source metadata, timestamp mapping and clip bindings. See [proposed schema](docs/PROJECT.md) |
 | [src/main.rs](src/main.rs) | Rune AppSpec, Editor, playback clock, clip selection, splits, keyboard commands and UI tests |
 | [src/ui.rs](src/ui.rs) | View construction, NativeSurface viewer, transport, file drop and Rune Kit Timeline callbacks |
 | [src/preview.rs](src/preview.rs) | Input selection, worker thread, request and result channels, BGRA conversion and surface uploads |
@@ -74,26 +76,27 @@ submodules, and the parent repository records their commit IDs.
 | [src/transcode.rs](src/transcode.rs) | Standalone example logic compiled as a module. Its inner main is unused and produces dead-code warnings. The editor has no export command yet. |
 
 - Timeline and source indices are zero-based integers. A clip covers
-  `[start, start + duration)`. The source index is
-  `source_in + (playhead - start)`. Search tracks from Video 2 (`upper`) to
-  Video 1 (`base`). A gap has no source frame and displays black.
-- A split shortens the left clip and advances the right clip's source in-point
-  by the same number of frames. Preserve source bounds, clip IDs and the
-  source frame under the cut. Current IDs depend on clip count. Revisit
-  uniqueness before implementing deletion or undo.
+  `[start, start + duration)`. Use the stable clip ID to look
+  up its binding. Map the project frame offset through the source timestamp
+  index. Search tracks top to bottom, skipping muted (hidden) tracks.
+- Preserve the binding on both halves of a split. Rune's `source_in` and
+  `source_length` count project frames. The binding's anchor is a source
+  frame index. Allocate IDs with `Editor::id` and clean up bindings on removal.
+- Selecting a bin item switches the monitor to source time. I and O set
+  inclusive source marks. Placing the excerpt or scrubbing the sequence
+  returns to timeline time. Tracks controls choose the destination for edits.
 - Space toggles playback, arrows step, X splits, +/− zoom and 0 fits the
   sequence. The ruler scrubs, Ctrl + wheel zooms, clip bodies move and edges
   trim. Rune Kit handles focused timeline keys, snapping and drag transactions.
 - Timeline callbacks call `Editor::edited` to pause and request a poll.
   Rune can repaint a live canvas without rebuilding the rest of the view.
   Keep the preview and transport synchronized on that path.
-- Playback derives the playhead from elapsed time and the average frame rate,
-  defaulting to 30 fps if unavailable. Variable-rate playback timing is
-  approximate even when stepping selects the correct source frame.
+- The project clock uses the configured rational fps. The source monitor
+  follows indexed timestamps. Invalid or missing timestamps use nominal fps.
 
 ## Decode and render pipeline
 
-The worker owns `Video` and its native handles. Keep blocking file, network,
+Each imported video's worker owns `Video` and its native handles. Keep blocking file, network,
 index and decode work off the interactive UI thread. `Preview::update` keeps
 one decode in flight, drops stale paused seeks and allows intermediate frames
 during playback. Worker events wake Rune. The worker converts borrowed packed
@@ -101,7 +104,7 @@ RGB24 to owned BGRA bytes before sending them. The UI pushes each frame to a
 `NativeSurface` with an increasing serial. Keep the distinction between a
 requested frame and the last frame actually displayed.
 
-`Video::open` selects the first video stream. Preserve this fallback order.
+`Video::index` selects the first video stream. Preserve this fallback order.
 
 1. [tables.rs](src/video/tables.rs) reads MP4/MOV movie metadata, skipping
    payloads. It reconstructs presentation timestamps from decoding times,
@@ -117,7 +120,8 @@ requested frame and the last frame actually displayed.
 3. [bestsource.rs](src/video/bestsource.rs) handles unsupported or unreliable
    inputs. A fast-path seek failure retries the same index with the next
    backend. Invalid user indices return an error. Only BestSource checks
-   pixel hashes. Its first open can require a full decode. Automatic caching
+   pixel hashes. Its first open can require a full decode. The synchronous progress callback
+   reads a cancellation flag and updates an atomic percentage. Automatic caching
    uses the upstream `bsindex` directory for clips of at least 100 frames.
 
 [bestsource-sys/build.rs](bestsource-sys/build.rs) compiles the CPU video

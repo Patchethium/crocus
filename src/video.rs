@@ -18,29 +18,41 @@ enum Method {
     BestSource,
 }
 
+#[derive(Default)]
+pub struct Progress {
+    pub percent: std::sync::atomic::AtomicU8,
+    pub cancelled: std::sync::atomic::AtomicBool,
+}
+
 enum Backend {
     Indexed(Box<Indexed>),
     BestSource(BestSource),
 }
 
 impl Backend {
-    fn open(path: &Path, start: Method) -> io::Result<Self> {
+    fn open(path: &Path, start: Method, progress: &Progress) -> io::Result<Self> {
         if start != Method::BestSource {
             if let Some(source) = Indexed::open(path, start) {
                 return Ok(Self::Indexed(Box::new(source)));
             }
         }
-        BestSource::open(path).map(Self::BestSource)
+        BestSource::open(path, progress).map(Self::BestSource)
     }
 }
 
 pub struct Video {
     path: PathBuf,
     backend: Backend,
+    progress: std::sync::Arc<Progress>,
 }
 
 impl Video {
+    #[cfg(test)]
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::index(path, Default::default())
+    }
+
+    pub fn index(path: impl AsRef<Path>, progress: std::sync::Arc<Progress>) -> io::Result<Self> {
         let path = path.as_ref().to_owned();
         if path.to_str().is_none() || path.as_os_str().as_encoded_bytes().contains(&0) {
             return Err(io::Error::new(
@@ -48,8 +60,21 @@ impl Video {
                 "Invalid video path",
             ));
         }
-        let backend = Backend::open(&path, Method::Tables)?;
-        Ok(Self { path, backend })
+        let backend = Backend::open(&path, Method::Tables, &progress)?;
+        Ok(Self {
+            path,
+            backend,
+            progress,
+        })
+    }
+
+    pub fn timing(&self, base: (i32, i32), duration: i64) -> (Vec<i64>, (i32, i32), i64) {
+        match &self.backend {
+            Backend::Indexed(source) => {
+                (source.times.iter().map(|s| s.pts).collect(), base, duration)
+            }
+            Backend::BestSource(source) => source.timing(),
+        }
     }
 
     pub fn frame_count(&self) -> i64 {
@@ -77,7 +102,7 @@ impl Video {
                 Method::Packets => Method::BestSource,
                 Method::BestSource => unreachable!(),
             };
-            self.backend = Backend::open(&self.path, fallback)?;
+            self.backend = Backend::open(&self.path, fallback, &self.progress)?;
         }
         match &mut self.backend {
             Backend::Indexed(source) => Ok(source.frame()),
@@ -170,7 +195,23 @@ mod tests {
                 "rawvideo",
                 "pipe:1",
             ]);
+            if expected == Method::BestSource {
+                use std::sync::{atomic::Ordering, Arc};
+                let progress = Arc::new(Progress::default());
+                progress.cancelled.store(true, Ordering::Relaxed);
+                assert!(Video::index(&path, progress)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("canceled"));
+            }
             let mut video = Video::open(&path).unwrap();
+            if expected == Method::BestSource {
+                let (pts, base, _) = video.timing((0, 0), 0);
+                assert!(base.0 > 0 && base.1 > 0);
+                assert_eq!(pts.len(), 96);
+                assert!(pts[3] - pts[2] > pts[2] - pts[1]);
+            }
             let size = 130 * 80 * 3;
             assert_eq!(reference.len(), 96 * size);
             assert_eq!(video.frame_count(), 96);

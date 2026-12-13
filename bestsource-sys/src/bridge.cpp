@@ -5,14 +5,18 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+using Progress = bool (*)(void *, int64_t, int64_t);
+
 struct Source {
     BestVideoSource video;
     SwsContext *scale = nullptr;
     std::vector<uint8_t> rgb;
 
-    explicit Source(const char *path)
+    Source(const char *path, Progress progress, void *data)
         : video(std::filesystem::u8path(path), false, std::nullopt, -1, 0, 0,
-                bcmAutoSubTree, {}, nullptr) {
+                bcmAutoSubTree, {}, nullptr, [=](int, int64_t pos, int64_t size) {
+                    return progress(data, pos, size);
+                }) {
         scale = sws_alloc_context();
         if (!scale) throw std::bad_alloc();
     }
@@ -31,8 +35,8 @@ static auto protect(char *error, size_t capacity, F run) noexcept -> decltype(ru
     return nullptr;
 }
 
-extern "C" Source *crocus_bs_open(const char *path, char *error, size_t capacity) noexcept {
-    return protect(error, capacity, [&] { return new Source(path); });
+extern "C" Source *crocus_bs_open(const char *path, Progress progress, void *data, char *error, size_t capacity) noexcept {
+    return protect(error, capacity, [&] { return new Source(path, progress, data); });
 }
 
 extern "C" void crocus_bs_close(Source *source) noexcept {
@@ -41,6 +45,21 @@ extern "C" void crocus_bs_close(Source *source) noexcept {
 
 extern "C" int64_t crocus_bs_count(const Source *source) noexcept {
     return source->video.GetVideoProperties().NumFrames;
+}
+
+extern "C" int64_t crocus_bs_pts(const Source *source, int64_t index) noexcept {
+    try {
+        return source->video.GetFrameInfo(index).PTS;
+    } catch (...) {
+        return AV_NOPTS_VALUE;
+    }
+}
+
+extern "C" void crocus_bs_timing(const Source *source, int *num, int *den, int64_t *duration) noexcept {
+    const auto &props = source->video.GetVideoProperties();
+    *num = props.TimeBase.Num;
+    *den = props.TimeBase.Den;
+    *duration = props.Duration;
 }
 
 extern "C" const uint8_t *crocus_bs_seek(Source *source, int64_t index,

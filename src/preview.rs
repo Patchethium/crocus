@@ -1,9 +1,13 @@
-use crate::video::Video;
+use crate::{
+    project::{Media, Settings, Timing},
+    video::{Progress, Video},
+};
 use ffmpeg_next as ff;
 use rune::{
     native_surface::{ByteFrame, Format},
     NativeSurface, Waker,
 };
+use std::sync::{atomic::Ordering, Arc};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
@@ -40,13 +44,15 @@ impl Input {
 }
 
 enum Event {
-    Opened(i64, f64),
+    Opened(Media, ByteFrame),
     Frame(i64, ByteFrame),
     Failed(String),
 }
 
 pub struct Preview {
     pub surface: NativeSurface,
+    pub thumbnail: NativeSurface,
+    pub progress: Arc<Progress>,
     pub shown: Option<i64>,
     pub size: (u32, u32),
     pub error: Option<String>,
@@ -61,6 +67,7 @@ pub struct Preview {
 fn decode(
     input: Input,
     requests: Receiver<i64>,
+    progress: &Arc<Progress>,
     send: impl Fn(Event),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = match input {
@@ -69,16 +76,76 @@ fn decode(
         Input::Sample => crate::sample::movie()?,
     };
     ff::init()?;
-    let mut video = Video::open(&path)?;
+    if progress.cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mut video = Video::index(&path, progress.clone())?;
+    if video.frame_count() <= 0 {
+        return Err("Empty video".into());
+    }
+    // Avoid a black thumbnail when the recording starts with a fade.
+    let later = (video.frame_count() / 2).min(90);
+    let frame = video.seek(0)?;
+    let size = (frame.width as u32, frame.height as u32);
+    let frame = if later > 0 && frame.rgb.iter().step_by(101).all(|&c| c < 16) {
+        video.seek(later)?
+    } else {
+        frame
+    };
+    let mut pixels = Vec::with_capacity(96 * 54 * 4);
+    for y in 0..54 {
+        for x in 0..96 {
+            let i = ((y * frame.height / 54) * frame.width + x * frame.width / 96) * 3;
+            pixels.extend_from_slice(&[frame.rgb[i + 2], frame.rgb[i + 1], frame.rgb[i], 255]);
+        }
+    }
+    let thumb = ByteFrame {
+        width: 96,
+        height: 54,
+        format: Format::Bgra,
+        color: Default::default(),
+        planes: [pixels, Vec::new()],
+    };
     let input = ff::format::input(&path)?;
-    let rate = input
+    let stream = input
         .streams()
         .find(|s| s.parameters().medium() == ff::media::Type::Video)
-        .map(|s| f64::from(s.avg_frame_rate()))
-        .filter(|f| f.is_finite() && *f > 0.)
-        .unwrap_or(30.);
+        .ok_or("No video stream")?;
+    let rate = [stream.avg_frame_rate(), stream.rate()]
+        .into_iter()
+        .find(|r| r.1 > 0 && (1.0..=1000.).contains(&f64::from(*r)))
+        .unwrap_or(ff::Rational(30, 1));
+    let rate = (rate.0, rate.1);
+    let audio = input
+        .streams()
+        .find(|s| s.parameters().medium() == ff::media::Type::Audio)
+        .and_then(|s| {
+            ff::codec::Context::from_parameters(s.parameters())
+                .ok()?
+                .decoder()
+                .audio()
+                .ok()
+        })
+        .map(|a| a.rate())
+        .filter(|r| *r > 0)
+        .unwrap_or(48000);
+    let base = stream.time_base();
+    let (pts, base, duration) = video.timing((base.0, base.1), stream.duration());
+    let timing = Timing::new(pts, base, duration, rate);
+    let format = stream.parameters().id().name().to_owned();
     drop(input);
-    send(Event::Opened(video.frame_count(), rate));
+    send(Event::Opened(
+        Media {
+            path,
+            format,
+            settings: Settings { size, rate, audio },
+            end: timing.count(),
+            timing,
+            cursor: 0,
+            first: 0,
+        },
+        thumb,
+    ));
     for n in requests {
         let frame = video.seek(n)?;
         let mut bgra = Vec::with_capacity(frame.width * frame.height * 4);
@@ -99,6 +166,12 @@ fn decode(
     Ok(())
 }
 
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.progress.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Preview {
     pub fn start(input: Input, wake: Waker) -> Self {
         let opening = match &input {
@@ -108,13 +181,15 @@ impl Preview {
         };
         let (requests, rx) = mpsc::channel();
         let (tx, events) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        let worker = progress.clone();
         std::thread::spawn(move || {
             let send = |event| {
                 if tx.send(event).is_ok() {
                     wake();
                 }
             };
-            if let Err(err) = decode(input, rx, &send) {
+            if let Err(err) = decode(input, rx, &worker, &send) {
                 send(Event::Failed(err.to_string()));
             }
         });
@@ -130,6 +205,8 @@ impl Preview {
             size: (0, 0),
             error: None,
             opening,
+            thumbnail: NativeSurface::new(),
+            progress,
             requests,
             events,
             pending: true,
@@ -140,7 +217,7 @@ impl Preview {
 
     // Exactly one outstanding decode. Paused scrubs discard stale frames;
     // during playback intermediate frames remain useful if decoding falls behind.
-    pub fn update(&mut self, target: Option<i64>, playing: bool) -> Option<(i64, f64)> {
+    pub fn update(&mut self, target: Option<i64>, playing: bool) -> Option<Media> {
         if self.error.is_some() {
             return None;
         }
@@ -162,7 +239,13 @@ impl Preview {
         }
         self.pending = false;
         match event {
-            Ok(Event::Opened(count, rate)) => return Some((count, rate)),
+            Ok(Event::Opened(media, thumb)) => {
+                if let Err(e) = self.thumbnail.push_bytes(thumb, 1) {
+                    self.error = Some(e);
+                    return None;
+                }
+                return Some(media);
+            }
             Ok(Event::Frame(n, frame)) if target == Some(n) || playing => {
                 self.size = (frame.width, frame.height);
                 self.serial += 1;
@@ -199,6 +282,8 @@ mod tests {
             size: (0, 0),
             error: None,
             opening: "",
+            thumbnail: NativeSurface::new(),
+            progress: Arc::default(),
             requests,
             events,
             pending: false,
