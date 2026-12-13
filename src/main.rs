@@ -218,6 +218,89 @@ mod tests {
     }
 
     #[test]
+    fn split_preserves_source_frames_and_only_cuts_the_top_clip() {
+        let mut editor = Editor::new();
+        editor.load(100, 25.);
+        editor.timeline.add_clip(
+            TimelineClip::new("overlay", "upper", 10, 8)
+                .source_in(50)
+                .source_length(100),
+        );
+
+        // Two cuts into the same trimmed overlay must carry its source offset forward.
+        for at in [12, 15] {
+            editor.timeline.set_playhead(at);
+            editor.split();
+        }
+        assert_eq!(editor.timeline.clips().len(), 4);
+        let base = editor
+            .timeline
+            .clips()
+            .iter()
+            .find(|c| c.track_id.as_str() == "base")
+            .unwrap();
+        assert_eq!((base.start, base.duration, base.source_in), (0, 100, 0));
+        for at in 0..100 {
+            editor.timeline.set_playhead(at);
+            let expected = if (10..18).contains(&at) {
+                50 + at - 10
+            } else {
+                at
+            };
+            assert_eq!(editor.source(), Some(expected), "timeline frame {at}");
+        }
+    }
+
+    #[test]
+    fn splitting_at_an_edge_or_in_a_gap_is_a_noop() {
+        let mut editor = Editor::new();
+        editor.load(20, 24.);
+        editor.timeline.set_playhead(8);
+        editor.split();
+        let right = editor.timeline.clips()[1].id.clone();
+        editor.timeline.clip_mut(&right).unwrap().start = 12;
+        let before = editor.timeline.clips().to_vec();
+
+        for at in [0, 8, 10, 12, 24] {
+            editor.timeline.set_playhead(at);
+            editor.split();
+            assert_eq!(editor.timeline.clips(), before, "timeline frame {at}");
+        }
+    }
+
+    #[test]
+    fn playback_resumes_from_the_paused_frame_and_stops_at_the_last_frame() {
+        let mut editor = Editor::new();
+        editor.load(48, 24.);
+        let tick = |editor: &mut Editor, now| {
+            poll(editor, now, &mut Tx::default());
+        };
+        editor.step(-1);
+        assert_eq!(editor.source(), Some(0));
+        editor.toggle();
+        tick(&mut editor, 1.);
+        tick(&mut editor, 1.5);
+        assert_eq!(editor.source(), Some(12));
+
+        editor.toggle();
+        tick(&mut editor, 10.);
+        assert_eq!(editor.source(), Some(12));
+        editor.toggle();
+        tick(&mut editor, 11.);
+        tick(&mut editor, 11.25);
+        assert_eq!(editor.source(), Some(18));
+
+        tick(&mut editor, 20.);
+        assert!(!editor.playing);
+        assert_eq!(editor.source(), Some(47));
+        editor.step(1);
+        assert_eq!(editor.source(), Some(47));
+        editor.toggle();
+        assert_eq!(editor.source(), Some(0));
+        assert!(editor.playing);
+    }
+
+    #[test]
     fn timeline_controls() {
         let mut s = Editor::new();
         s.load(900, 30.);

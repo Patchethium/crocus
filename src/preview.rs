@@ -184,3 +184,91 @@ impl Preview {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Drive the worker channels directly so reply order never depends on thread timing.
+    fn preview() -> (Preview, Receiver<i64>, Sender<Event>) {
+        let (requests, rx) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let preview = Preview {
+            surface: NativeSurface::new(),
+            shown: None,
+            size: (0, 0),
+            error: None,
+            opening: "",
+            requests,
+            events,
+            pending: false,
+            serial: 0,
+            deterministic: false,
+        };
+        (preview, rx, tx)
+    }
+
+    fn frame(index: i64) -> Event {
+        Event::Frame(
+            index,
+            ByteFrame {
+                width: 2,
+                height: 2,
+                format: Format::Bgra,
+                color: Default::default(),
+                planes: [vec![255; 16], Vec::new()],
+            },
+        )
+    }
+
+    #[test]
+    fn paused_scrubbing_skips_intermediate_requests_and_stale_replies() {
+        let (mut preview, requests, events) = preview();
+        for index in [12, 45, 7] {
+            preview.update(Some(index), false);
+        }
+        assert_eq!(requests.try_recv(), Ok(12));
+        assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
+
+        events.send(frame(12)).unwrap();
+        preview.update(Some(7), false);
+        assert_eq!(preview.shown, None);
+        assert_eq!(requests.try_recv(), Ok(7));
+
+        events.send(frame(7)).unwrap();
+        preview.update(Some(7), false);
+        assert_eq!(preview.shown, Some(7));
+        assert_eq!(preview.size, (2, 2));
+        preview.update(Some(7), false);
+        assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn playback_shows_completed_frames_while_catching_up() {
+        let (mut preview, requests, events) = preview();
+        preview.update(Some(5), true);
+        assert_eq!(requests.try_recv(), Ok(5));
+        events.send(frame(5)).unwrap();
+        preview.update(Some(8), true);
+        assert_eq!(preview.shown, Some(5));
+        assert_eq!(requests.try_recv(), Ok(8));
+
+        // Pausing over a gap must not display the pending frame or request another.
+        events.send(frame(8)).unwrap();
+        preview.update(None, false);
+        assert_eq!(preview.shown, Some(5));
+        assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn decoder_failure_stops_further_requests() {
+        let (mut preview, requests, events) = preview();
+        preview.update(Some(0), false);
+        assert_eq!(requests.try_recv(), Ok(0));
+        events.send(Event::Failed("invalid stream".into())).unwrap();
+        preview.update(Some(1), false);
+        preview.update(Some(2), false);
+        assert_eq!(preview.error.as_deref(), Some("invalid stream"));
+        assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
+    }
+}
