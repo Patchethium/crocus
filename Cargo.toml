@@ -8,5 +8,6 @@ bestsource-sys = { path = "bestsource-sys" }
 eframe = "0.29.1"
 env_logger = "0.11.5"
 ffmpeg-next = "9.1.0"
+mp4parse = "0.17"
 lru = "0.12.4"
 rayon = "1.10.0"

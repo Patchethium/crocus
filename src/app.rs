@@ -42,11 +42,17 @@ impl CrocusApp {
                     return;
                 }
             };
-            publish(Preview::Indexed(video.frame_count()));
+            let mut count = video.frame_count();
+            publish(Preview::Indexed(count));
             for index in indices {
                 let image = video
                     .seek(index)
                     .map(|frame| ColorImage::from_rgb([frame.width, frame.height], frame.rgb));
+                // A fallback may discover a different decoded frame count.
+                if video.frame_count() != count {
+                    count = video.frame_count();
+                    publish(Preview::Indexed(count));
+                }
                 if !publish(Preview::Frame(index, image)) {
                     break;
                 }
@@ -78,7 +84,10 @@ impl CrocusApp {
             match preview {
                 Preview::Indexed(count) => {
                     self.frame_count = count;
-                    self.request_frame();
+                    if count > 0 {
+                        self.frame_idx = self.frame_idx.min(count - 1);
+                        self.request_frame();
+                    }
                 }
                 Preview::Failed(message) => self.error = Some(message),
                 Preview::Frame(index, result) => {
@@ -168,5 +177,11 @@ mod tests {
         app.receive_previews(&ctx);
         assert!(app.canvas.is_some());
         assert!(!app.loading);
+        app.request_frame();
+        assert_eq!(indices.try_recv().unwrap(), 99);
+        results.send(Preview::Indexed(98)).unwrap();
+        results.send(frame(99)).unwrap();
+        app.receive_previews(&ctx);
+        assert_eq!(indices.try_recv().unwrap(), 97);
     }
 }

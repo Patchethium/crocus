@@ -1,14 +1,89 @@
 //! Zero-based random access to the first video track of a media file.
-use bestsource_sys as sys;
+mod bestsource;
+mod indexed;
+mod packets;
+mod tables;
+
+use bestsource::BestSource;
+use indexed::Indexed;
 use std::{
-    ffi::{c_char, CString},
     io,
-    path::Path,
-    ptr::NonNull,
+    path::{Path, PathBuf},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Tables,
+    Packets,
+    BestSource,
+}
+
+enum Backend {
+    Indexed(Box<Indexed>),
+    BestSource(BestSource),
+}
+
+impl Backend {
+    fn open(path: &Path, start: Method) -> io::Result<Self> {
+        if start != Method::BestSource {
+            if let Some(source) = Indexed::open(path, start) {
+                return Ok(Self::Indexed(Box::new(source)));
+            }
+        }
+        BestSource::open(path).map(Self::BestSource)
+    }
+}
+
 pub struct Video {
-    source: NonNull<sys::Source>,
+    path: PathBuf,
+    backend: Backend,
+}
+
+impl Video {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref().to_owned();
+        if path.to_str().is_none() || path.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid video path",
+            ));
+        }
+        let backend = Backend::open(&path, Method::Tables)?;
+        Ok(Self { path, backend })
+    }
+
+    pub fn frame_count(&self) -> i64 {
+        match &self.backend {
+            Backend::Indexed(source) => source.count(),
+            Backend::BestSource(source) => source.frame_count(),
+        }
+    }
+
+    pub fn seek(&mut self, index: i64) -> io::Result<Frame<'_>> {
+        // A valid-looking index may still disagree with the decoder. Retry
+        // on the next backend, never returning a neighbouring frame.
+        while let Backend::Indexed(source) = &mut self.backend {
+            if !(0..source.count()).contains(&index) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Frame outside video",
+                ));
+            }
+            if source.decode(index as usize).is_ok() {
+                break;
+            }
+            let fallback = match source.method {
+                Method::Tables => Method::Packets,
+                Method::Packets => Method::BestSource,
+                Method::BestSource => unreachable!(),
+            };
+            self.backend = Backend::open(&self.path, fallback)?;
+        }
+        match &mut self.backend {
+            Backend::Indexed(source) => Ok(source.frame()),
+            Backend::BestSource(source) => source.seek(index),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -17,75 +92,6 @@ pub struct Frame<'a> {
     pub height: usize,
     /// Packed RGB24, top row first, without row padding.
     pub rgb: &'a [u8],
-}
-
-fn native_error(buffer: &[c_char]) -> io::Error {
-    let bytes: Vec<_> = buffer
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
-        .collect();
-    io::Error::other(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-impl Video {
-    /// Load or build the BestSource index for subsequent seeks.
-    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Expected a UTF-8 path"))?;
-        let path = CString::new(path)?;
-        let mut error = [0; 1024];
-        // Both buffers remain live for the entire call. The source copies the path.
-        let ptr = unsafe { sys::crocus_bs_open(path.as_ptr(), error.as_mut_ptr(), error.len()) };
-        let source = NonNull::new(ptr).ok_or_else(|| native_error(&error))?;
-        Ok(Self { source })
-    }
-
-    pub fn frame_count(&self) -> i64 {
-        // The handle is owned until Drop and mutation requires exclusive access.
-        unsafe { sys::crocus_bs_count(self.source.as_ptr()) }
-    }
-
-    /// Decode the indexed frame in presentation order, including on VFR inputs.
-    pub fn seek(&mut self, index: i64) -> io::Result<Frame<'_>> {
-        let count = self.frame_count();
-        if !(0..count).contains(&index) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Frame {index} outside 0..{count}"),
-            ));
-        }
-        let mut error = [0; 1024];
-        let (mut width, mut height) = (0, 0);
-        // Exclusive borrow protects the handle and its reusable pixel buffer.
-        let data = unsafe {
-            sys::crocus_bs_seek(
-                self.source.as_ptr(),
-                index,
-                &mut width,
-                &mut height,
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        if data.is_null() {
-            return Err(native_error(&error));
-        }
-        let (width, height) = (width as usize, height as usize);
-        // The bridge verifies the packed size fits a positive C int. The
-        // returned borrow prevents seek and drop while the slice is in use.
-        let rgb = unsafe { std::slice::from_raw_parts(data, width * height * 3) };
-        Ok(Frame { width, height, rgb })
-    }
-}
-
-impl Drop for Video {
-    fn drop(&mut self) {
-        // Video is the sole owner of this successful open.
-        unsafe { sys::crocus_bs_close(self.source.as_ptr()) }
-    }
 }
 
 #[cfg(test)]
@@ -112,62 +118,92 @@ mod tests {
         assert!(Video::open("missing-crocus-test-video.mkv").is_err());
     }
 
+    fn method(video: &Video) -> Method {
+        match &video.backend {
+            Backend::Indexed(source) => source.method,
+            Backend::BestSource(_) => Method::BestSource,
+        }
+    }
+
     #[test]
     fn random_seeks_match_sequential_decode() {
-        let path = std::env::temp_dir().join(format!("crocus-vfr-{}.mkv", std::process::id()));
-        let name = path.to_str().unwrap();
-        // Vary the presentation intervals and reorder packets with B-frames.
-        ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=130x80:rate=24",
-            "-vf",
-            "setpts=PTS+floor(N/3)",
-            "-fps_mode",
-            "vfr",
-            "-frames:v",
-            "96",
-            "-c:v",
-            "mpeg4",
-            "-bf",
-            "2",
-            "-g",
-            "12",
-            "-n",
-            name,
-        ]);
-        let reference = ffmpeg(&[
-            "-i",
-            name,
-            "-fps_mode",
-            "passthrough",
-            "-pix_fmt",
-            "rgb24",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ]);
-        let mut video = Video::open(&path).unwrap();
-        let size = 130 * 80 * 3;
-        assert_eq!(reference.len(), 96 * size);
-        assert_eq!(video.frame_count(), 96);
-        for index in [95, 1, 0, 61, 11, 12, 13, 85, 61, 94, 95] {
-            let frame = video.seek(index).unwrap();
-            assert_eq!((frame.width, frame.height), (130, 80));
-            let start = index as usize * size;
-            assert!(
-                frame.rgb == &reference[start..start + size],
-                "wrong frame at {index}"
-            );
+        for (ext, codec, expected) in [
+            ("mp4", "mpeg4", Method::Tables),
+            ("mp4", "mpeg4", Method::Packets),
+            ("mkv", "mpeg4", Method::Packets),
+            ("mkv", "ffv1", Method::BestSource),
+        ] {
+            let path =
+                std::env::temp_dir().join(format!("crocus-{codec}-{}.{ext}", std::process::id()));
+            let name = path.to_str().unwrap();
+            // Variable timestamps, row padding, and (for MPEG-4) B-frames.
+            let mut args = vec![
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=130x80:rate=24",
+                "-vf",
+                "setpts=PTS+floor(N/3)",
+                "-fps_mode",
+                "vfr",
+                "-frames:v",
+                "96",
+                "-c:v",
+                codec,
+            ];
+            if codec == "mpeg4" {
+                args.extend(["-bf", "2", "-g", "12"]);
+            }
+            if ext == "mp4" && expected == Method::Packets {
+                args.extend(["-movflags", "frag_keyframe+empty_moov"]);
+            }
+            args.extend(["-n", name]);
+            ffmpeg(&args);
+            let reference = ffmpeg(&[
+                "-i",
+                name,
+                "-fps_mode",
+                "passthrough",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+            let mut video = Video::open(&path).unwrap();
+            let size = 130 * 80 * 3;
+            assert_eq!(reference.len(), 96 * size);
+            assert_eq!(video.frame_count(), 96);
+            for index in [95, 1, 0, 61, 11, 12, 13, 85, 61, 94, 95] {
+                let frame = video.seek(index).unwrap();
+                assert_eq!((frame.width, frame.height), (130, 80));
+                let start = index as usize * size;
+                assert!(
+                    frame.rgb == &reference[start..start + size],
+                    "wrong frame at {index} in {name}"
+                );
+                assert_eq!(method(&video), expected, "after frame {index} in {name}");
+            }
+            for index in [-1, 96] {
+                assert_eq!(
+                    video.seek(index).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert_eq!(method(&video), expected);
+            }
+            if expected == Method::Tables {
+                // Simulate an index disagreeing with the decoded PTS twice.
+                for next in [Method::Packets, Method::BestSource] {
+                    let Backend::Indexed(source) = &mut video.backend else {
+                        panic!()
+                    };
+                    source.times[11].pts += 1;
+                    assert!(video.seek(11).unwrap().rgb == &reference[11 * size..12 * size]);
+                    assert_eq!(method(&video), next);
+                }
+            }
+            drop(video);
+            std::fs::remove_file(path).unwrap();
         }
-        for index in [-1, 96] {
-            assert_eq!(
-                video.seek(index).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
-            );
-        }
-        drop(video);
-        std::fs::remove_file(path).unwrap();
     }
 }

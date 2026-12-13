@@ -45,10 +45,19 @@ cargo build --release
 ### Frame preview
 
 The slider selects zero-based frames on the first video track of
-`vendor/vids/ETS2-record.mp4`. BestSource indexes the video on a worker
-thread before showing frame 0. The first open of a long clip can take a
-while. BestSource automatically caches indexes for clips with at least
-100 frames in its default `bsindex` directory.
+`vendor/vids/ETS2-record.mp4`. Indexing and decoding run on a worker thread.
+For H.264, HEVC, MPEG-4 Part 2 and MPEG-2 video, Crocus tries these paths in order.
+
+1. Read MP4/MOV sample timing, composition offsets and sync samples directly.
+2. If the tables are missing or unsuitable, scan compressed packets with FFmpeg
+   and parse picture headers to build an in-memory presentation index.
+3. Use BestSource for unsupported codecs or ambiguous indexes. Its initial
+   decode can take a while. BestSource caches indexes for clips with at least
+   100 frames in its default `bsindex` directory.
+
+The first two paths seek from a preceding keyframe and check decoded timestamps
+against the index. A failed seek or timestamp mismatch retries the same frame
+on the next path. Only BestSource checks decoded frame hashes.
 
 ## License
 
