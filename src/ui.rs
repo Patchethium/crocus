@@ -532,6 +532,7 @@ fn short(value: &str, n: usize) -> String {
 fn field(key: &'static str, value: &TextEdit, get: fn(&mut Editor) -> &mut TextEdit) -> El {
     text_input(value, TextStyle::new(14., 500.))
         .single_line()
+        .align_y(rune::Align::Center)
         .key(key)
         .label(key)
         .w(122.)
