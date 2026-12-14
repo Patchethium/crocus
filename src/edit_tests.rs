@@ -565,3 +565,89 @@ fn rejected_linked_drop_does_not_append_an_audio_track() {
     s.cancel();
     assert_eq!(s.project, before);
 }
+
+fn double_click_name(rt: &mut Runtime<Editor>, key: &str) {
+    let (x, y) = rt.find(key).unwrap();
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+    }
+    rt.frame(0.02);
+    assert!(rt.find("inline-track-name").is_some(), "{key}");
+}
+
+fn name_key(rt: &mut Runtime<Editor>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Mods::default(),
+    });
+    rt.frame(0.02);
+}
+
+#[test]
+fn double_click_timeline_name_renames_in_place_with_undo() {
+    let mut rt = runtime(Editor::new());
+    let original = rt.state.project.clone();
+    let destination = rt.state.track.clone();
+    double_click_name(&mut rt, "rename-header-upper");
+    name_key(&mut rt, Key::Text("  Titles  ".into()));
+    assert_eq!(rt.state.project, original);
+    name_key(&mut rt, Key::Enter);
+    assert!(rt.find("inline-track-name").is_none());
+    assert_eq!(rt.state.project.track("upper").name, "Titles");
+    assert_eq!(rt.state.timeline.tracks()[0].name, "Titles");
+    assert_eq!(rt.state.track, destination);
+    rt.state.command(Undo);
+    assert_eq!(rt.state.project, original);
+    rt.state.command(Redo);
+    assert_eq!(rt.state.project.track("upper").name, "Titles");
+}
+
+#[test]
+fn inline_track_name_escape_and_blank_leave_no_edit() {
+    for (text, key) in [("Cancelled", Key::Escape), ("  ", Key::Enter)] {
+        let mut rt = runtime(Editor::new());
+        double_click_name(&mut rt, "rename-header-base");
+        name_key(&mut rt, Key::Text(text.into()));
+        name_key(&mut rt, key);
+        assert!(rt.find("inline-track-name").is_none());
+        assert!(!rt.state.is_dirty());
+        assert!(!rt.state.available(Undo));
+    }
+}
+
+#[test]
+fn double_click_tracks_list_saves_on_blur() {
+    let mut rt = runtime(Editor::new());
+    rt.click("tracks");
+    rt.frame(0.02);
+    double_click_name(&mut rt, "track-upper");
+    name_key(&mut rt, Key::Text("Music".into()));
+    rt.click("track-base");
+    rt.frame(0.02);
+    assert!(rt.find("inline-track-name").is_none());
+    assert_eq!(rt.state.project.track("upper").name, "Music");
+    assert_eq!(rt.state.project.track("base").name, "Track 1");
+    assert_eq!(rt.state.track, "base");
+}
+
+#[test]
+fn partially_visible_track_name_scrolls_into_view_for_editing() {
+    let mut s = Editor::new();
+    s.add_track();
+    let id = s.track.clone();
+    s.scroll_tracks(12.);
+    let mut rt = runtime(s);
+    let [x, y, _, _] = rt.presented("track-scroll").unwrap().0;
+    for _ in 0..2 {
+        rt.pointer_down(x + 40., y + 110.);
+        rt.pointer_up(x + 40., y + 110.);
+    }
+    rt.frame(0.02);
+    assert_eq!(rt.state.timeline.scroll_y(), 58.);
+    assert!(rt.find("inline-track-name").is_some());
+    name_key(&mut rt, Key::Text("音声".into()));
+    name_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.project.track(&id).name, "音声");
+    assert_eq!(rt.state.rename.text, "音声");
+}

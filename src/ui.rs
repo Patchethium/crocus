@@ -1,6 +1,6 @@
 use crate::{
     audio::AudioMix, compositor::FitMode, editing::Action, media::MediaKind, Editor, Panel,
-    PendingIntent, SliderParam,
+    PendingIntent, RenameLocation, SliderParam,
 };
 use rune::{canvas, col, el, row, text, Color, Cx, El, LineCap, Shape, SurfaceFit, TextStyle};
 use rune::{text_input, FileDialogOptions, ScrollSpec, TextEdit, Tx};
@@ -180,14 +180,38 @@ fn edit_menu(s: &Editor) -> El {
     }
     menu
 }
-fn empty_rows(s: &Editor, w: f32) -> El {
+fn track_name_editor(s: &Editor, id: &str, location: RenameLocation) -> Option<El> {
+    let (target, active_location) = s.rename_target.as_ref()?;
+    if target != id || *active_location != location {
+        return None;
+    }
+    Some(
+        field("inline-track-name", &s.inline_name, |s| &mut s.inline_name)
+            .label("Track name")
+            .w(174.)
+            .h(30.)
+            .border(1., Color::srgb(0xbca9ff))
+            .select_all_on_focus(true)
+            .on_submit(|s: &mut Editor, tx| {
+                s.finish_rename();
+                tx.blur();
+            })
+            .on_escape(|s: &mut Editor, tx| {
+                s.rename_target = None;
+                tx.blur();
+            })
+            .on_focus_change(|s: &mut Editor, focused, _| {
+                if !focused {
+                    s.finish_rename();
+                }
+            }),
+    )
+}
+
+fn track_rows(s: &Editor, w: f32) -> El {
     let height = crate::LANE_HEIGHT;
     let offset = s.timeline.scroll_y();
-    let start = s
-        .project
-        .tracks
-        .len()
-        .max((offset / height).floor() as usize);
+    let start = (offset / height).floor() as usize;
     let mut headers = el()
         .key("track-scroll")
         .absolute(0., 32.)
@@ -199,6 +223,20 @@ fn empty_rows(s: &Editor, w: f32) -> El {
         let top = index as f32 * height - offset;
         if top >= 116. {
             break;
+        }
+        if let Some(track) = s.project.tracks.get(index) {
+            let id = track.id.clone();
+            let header = if let Some(input) = track_name_editor(s, &id, RenameLocation::Header) {
+                el().center().fill(Color::srgb(0x1a1b24)).child(input)
+            } else {
+                el().key(format!("rename-header-{id}"))
+                    .label(format!("Rename {}", track.name))
+                    .on_double_press(move |s: &mut Editor, tx: &mut Tx| {
+                        s.begin_rename(&id, RenameLocation::Header, tx)
+                    })
+            };
+            headers = headers.child(header.absolute(0., top).size(189., height));
+            continue;
         }
         headers = headers.child(
             row()
@@ -1017,6 +1055,11 @@ fn tracks(s: &Editor, h: f32) -> El {
         .scroll(ScrollSpec::default());
     for t in &s.project.tracks {
         let id = t.id.clone();
+        if let Some(input) = track_name_editor(s, &id, RenameLocation::Tracks) {
+            list = list.child(el().h(34.).center().child(input));
+            continue;
+        }
+        let rename_id = id.clone();
         let amix = AudioMix::from_effects(&t.effects);
         let title = format!(
             "{}{}{}{}{}",
@@ -1034,6 +1077,9 @@ fn tracks(s: &Editor, h: f32) -> El {
                 .items_center()
                 .fill(Color::srgb(if id == s.track { 0x49406c } else { 0x23252f }))
                 .on_press(move |s: &mut Editor| s.select_track(id.clone()))
+                .on_double_press(move |s: &mut Editor, tx: &mut Tx| {
+                    s.begin_rename(&rename_id, RenameLocation::Tracks, tx)
+                })
                 .child(label(title, 12., 500., 0xeeeeff)),
         );
     }
@@ -1052,13 +1098,7 @@ fn tracks(s: &Editor, h: f32) -> El {
                 .gap(6.)
                 .child(field("Name", &s.rename, |s| &mut s.rename))
                 .child(button("rename", "Rename", |s| {
-                    let before = s.snapshot();
-                    let name = s.rename.text.trim();
-                    if !name.is_empty() {
-                        s.project.track_mut(&s.track).name = name.into();
-                        s.sync_track();
-                        s.remember(before);
-                    }
+                    s.rename_track(s.track.clone(), s.rename.text.clone());
                 }))
                 .child(button("add-track", "+ Track", Editor::add_track)),
         )
@@ -1943,7 +1983,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .child(
             el().size(w, 148.)
                 .child(timeline)
-                .child(empty_rows(s, w))
+                .child(track_rows(s, w))
                 .child(lanes(s, w)),
         )
         .child(footer);

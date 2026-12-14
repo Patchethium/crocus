@@ -125,6 +125,12 @@ fn lane(track: &Track) -> TimelineTrack {
     lane.muted = track.hidden;
     lane
 }
+#[derive(Clone, Copy, PartialEq)]
+enum RenameLocation {
+    Header,
+    Tracks,
+}
+
 struct Editor {
     export_form: export::Form,
     export_job: Option<export::Job>,
@@ -168,6 +174,8 @@ struct Editor {
     monitor: Option<SourceId>,
     track: String,
     rename: TextEdit,
+    rename_target: Option<(String, RenameLocation)>,
+    inline_name: TextEdit,
     confirm: bool,
     wake: Option<Waker>,
     timeline: TimelineState,
@@ -228,6 +236,8 @@ impl Editor {
             monitor: None,
             track: "base".into(),
             rename: TextEdit::new("Track 1"),
+            rename_target: None,
+            inline_name: TextEdit::new(""),
             confirm: false,
             wake: None,
             timeline,
@@ -517,6 +527,7 @@ impl Editor {
     }
     fn load_from_project(&mut self, project: Project, path: Option<PathBuf>, recovered: bool) {
         self.pause();
+        self.rename_target = None;
         self.edit = Editing::default();
         self.timeline = Self::new().timeline;
         self.library.clear();
@@ -729,6 +740,7 @@ impl Editor {
             return;
         }
         self.pause();
+        self.rename_target = None;
         self.edit = Editing::default();
         self.timeline = Self::new().timeline;
         self.project = Project {
@@ -753,6 +765,54 @@ impl Editor {
         self.rename = TextEdit::new(&self.project.track(&id).name);
         self.track = id;
         self.confirm = false;
+    }
+    fn rename_track(&mut self, id: String, name: String) {
+        let name = name.trim();
+        let Some(track) = self.project.tracks.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if name.is_empty() || track.name == name {
+            return;
+        }
+        let before = self.snapshot();
+        let track = self.project.track_mut(&id);
+        track.name = name.into();
+        self.timeline.add_track(lane(track));
+        if self.track == id {
+            self.rename = TextEdit::new(name);
+        }
+        self.remember(before);
+    }
+    fn begin_rename(&mut self, id: &str, location: RenameLocation, tx: &mut Tx) {
+        if self.edit.pending.is_some()
+            || self.edit.gesture.is_some()
+            || self.unsaved_prompt.is_some()
+            || self.recovery_offer.is_some()
+        {
+            return;
+        }
+        let Some(index) = self.project.tracks.iter().position(|track| track.id == id) else {
+            return;
+        };
+        if location == RenameLocation::Header {
+            // Bring partially clipped rows fully into view before focusing the field.
+            let top = index as f32 * LANE_HEIGHT;
+            let height = self.timeline.viewport().viewport_size[1];
+            let offset = self
+                .timeline
+                .scroll_y()
+                .clamp(top + LANE_HEIGHT - height, top);
+            self.scroll_tracks(offset);
+        }
+        self.inline_name = TextEdit::new(&self.project.tracks[index].name);
+        self.rename_target = Some((id.into(), location));
+        tx.instant();
+        tx.focus("inline-track-name", false);
+    }
+    fn finish_rename(&mut self) {
+        if let Some((id, _)) = self.rename_target.take() {
+            self.rename_track(id, self.inline_name.text.clone());
+        }
     }
     fn sync_track(&mut self) {
         self.timeline

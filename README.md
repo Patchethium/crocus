@@ -148,6 +148,7 @@ Ctrl on macOS. The menu dims commands that cannot run on the current selection.
 
 | Action | Control |
 | --- | --- |
+| Rename a track | Double-click its name in the timeline or Tracks panel. Enter or click away to save, Esc to cancel. |
 | Seek, play or step | Drag the ruler, Space, Left or Right |
 | Select one or extend the selection | Click, Ctrl-click to toggle |
 | Select a range | Drag a box from empty space, Ctrl-drag to add |
