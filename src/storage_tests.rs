@@ -310,9 +310,13 @@ fn unsaved_changes_prompt_guards_open_new_and_close() {
     let mut rt = runtime(s);
     rt.frame(0.);
 
-    // Save via dialog
+    // Save via Project dropdown -> Save -> dialog
+    rt.click("project");
+    rt.frame(0.01);
+    assert!(rt.find("project-menu").is_some());
     rt.click("save");
     rt.frame(0.02);
+    assert!(rt.find("project-menu").is_none());
     rt.resolve_file_dialog(Some(save_path.clone())).unwrap();
     rt.frame(0.04);
     assert!(!rt.state.is_dirty());
@@ -347,7 +351,9 @@ fn unsaved_changes_prompt_guards_open_new_and_close() {
     ));
     rt.state.unsaved_prompt = None;
 
-    // Clicking Open while dirty shows unsaved prompt in the UI
+    // Clicking Project -> Open while dirty shows unsaved prompt in the UI
+    rt.click("project");
+    rt.frame(0.05);
     rt.click("open");
     rt.frame(0.06);
     assert!(matches!(
@@ -362,7 +368,9 @@ fn unsaved_changes_prompt_guards_open_new_and_close() {
     assert!(rt.state.unsaved_prompt.is_none());
     assert!(rt.state.is_dirty());
 
-    // Clicking Open again -> Save persists and continues to Open dialog
+    // Clicking Project -> Open again -> Save persists and continues to Open dialog
+    rt.click("project");
+    rt.frame(0.09);
     rt.click("open");
     rt.frame(0.10);
     assert!(matches!(
@@ -375,6 +383,10 @@ fn unsaved_changes_prompt_guards_open_new_and_close() {
     // Open dialog is now pending; cancel it cleanly.
     rt.resolve_file_dialog(None).unwrap();
     rt.frame(0.14);
+
+    // Native window menu builds cleanly with no validation errors.
+    let app = crate::build_app();
+    assert!(app.handle().take_menu_errors().is_empty());
 }
 
 #[test]

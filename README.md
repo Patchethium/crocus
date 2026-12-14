@@ -11,11 +11,12 @@ Wanna check where we are? Please refer to [ROADMAP.md](docs/ROADMAP.md).
 
 ## Features
 
-The Rune editor previews multiple videos on an editable stack of tracks. Move clips
-between tracks, drag their edges to trim, or split them at the playhead.
-The upper track takes priority where clips overlap. Gaps display black.
-Save, reopen and recover `.crocus` projects with relative media paths and offline
-relinking. Audio, still images and export are still in development.
+The Rune editor previews videos and PNG/JPEG still images on an editable stack of
+tracks. Move clips between tracks, drag their edges to trim or stretch stills,
+split at the playhead, and composite transparent overlays with position, scale,
+rotation, opacity and fit/fill controls. Gaps display black. Save, reopen and
+recover `.crocus` projects with relative media paths and offline relinking.
+Audio and export are still in development.
 
 - [x] Rune timeline with zoom, snapping and frame stepping
 - [ ] Cross-platform (Windows, macOS, Linux)
@@ -76,10 +77,15 @@ do not download the movie. Release builds exclude the sample loader.
   relinked individually or via **Relink folder…** without losing edits. Unsaved
   changes prompt before closing or replacing a project, and periodic autosaves
   offer recovery after an interrupted session.
-- Click **Import** or drop multiple videos into the editor. **Cancel** skips
-  the current import and lets the queue continue. BestSource reports progress
-  during indexing. The first command-line video goes straight to the timeline.
-  Additional paths go to the bin.
+- Click **Import** or drop videos and PNG/JPEG images into the editor.
+  **Cancel** skips the current import and lets the queue continue. Still images
+  preserve PNG transparency, use an editable default duration in seconds, and
+  can be stretched from either edge. Open **Layer** (`T`) to toggle the right-hand
+  **Object Parameters** panel with Width/Height controls, an aspect-ratio chain
+  lock, live sliders for size, position, rotation and opacity, Fit/Fill framing,
+  and draggable on-screen resize/move/rotate anchor handles on the viewer.
+  BestSource reports progress during slow video indexing. The first command-line
+  video goes straight to the timeline. Additional paths go to the bin.
 - Click a bin item to preview it. Scrub the bar below the viewer or step by
   source frame. Press **I** and **O** to include the first and last frames you
   want. Choose **At playhead** or **Append** to add a copy to the destination

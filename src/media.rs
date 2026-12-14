@@ -35,8 +35,15 @@ impl Settings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Image,
+}
+
 pub struct Media {
     pub path: PathBuf,
+    pub kind: MediaKind,
     pub stream: usize,
     pub format: String,
     pub settings: Settings,

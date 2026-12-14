@@ -1,5 +1,8 @@
-use crate::{editing::Action, Editor, Panel, PendingIntent};
-use rune::{canvas, col, el, row, text, Color, Cx, El, Shape, SurfaceFit, TextStyle};
+use crate::{
+    compositor::FitMode, editing::Action, media::MediaKind, Editor, Panel, PendingIntent,
+    SliderParam,
+};
+use rune::{canvas, col, el, row, text, Color, Cx, El, LineCap, Shape, SurfaceFit, TextStyle};
 use rune::{text_input, FileDialogOptions, ScrollSpec, TextEdit, Tx};
 use rune_kit_core::{format_timecode, Kit, Timeline};
 
@@ -209,22 +212,79 @@ fn button(key: &'static str, title: &'static str, action: fn(&mut Editor)) -> El
         })
         .child(label(title, 12., 500., 0xe5e5ee))
 }
-fn tx_button(key: &'static str, title: &'static str, action: fn(&mut Editor, &mut Tx)) -> El {
-    el().key(key)
+fn menu_row(
+    key: &'static str,
+    title: &'static str,
+    shortcut: &'static str,
+    action: fn(&mut Editor, &mut Tx),
+) -> El {
+    row()
+        .key(key)
         .label(title)
-        .role("button")
+        .role("menuitem")
         .focusable(true)
-        .h(29.)
-        .px(11.)
-        .radius(6.)
-        .fill(Color::srgb(0x2a2b34))
-        .hover(Color::srgb(0x414352))
-        .center()
+        .w(212.)
+        .h(32.)
+        .px(10.)
+        .radius(5.)
+        .items_center()
+        .fill(Color::srgb(0x232430))
+        .hover(Color::srgb(0x3a3654))
         .on_press(move |s: &mut Editor, tx: &mut Tx| {
             tx.instant();
-            action(s, tx)
+            action(s, tx);
         })
-        .child(label(title, 12., 500., 0xe5e5ee))
+        .child(label(title, 12., 500., 0xeeeeff))
+        .child(el().grow(1.))
+        .child(label(shortcut, 11., 500., 0x989aae))
+}
+fn project_dropdown(s: &Editor, w: f32, h: f32) -> El {
+    let menu = col()
+        .key("project-menu")
+        .absolute(118., 44.)
+        .w(224.)
+        .px(6.)
+        .py(6.)
+        .gap(2.)
+        .radius(8.)
+        .fill(Color::srgb(0x232430))
+        .border(1., Color::srgb(0x44465a))
+        .child(menu_row(
+            "new-project",
+            "New project…",
+            "Ctrl+N",
+            |s, _| s.request_new(),
+        ))
+        .child(menu_row("open", "Open…", "Ctrl+O", |s, tx| {
+            s.request_open(None, tx)
+        }))
+        .child(el().w(212.).h(1.).my(3.).fill(Color::srgb(0x383a4a)))
+        .child(menu_row(
+            "save",
+            if s.is_dirty() { "Save •" } else { "Save" },
+            "Ctrl+S",
+            |s, tx| s.request_save(tx, false, None),
+        ))
+        .child(menu_row(
+            "save-as",
+            "Save As…",
+            "Ctrl+Shift+S",
+            |s, tx| s.request_save(tx, true, None),
+        ))
+        .child(el().w(212.).h(1.).my(3.).fill(Color::srgb(0x383a4a)))
+        .child(menu_row("import", "Import media…", "", |s, tx| {
+            s.project_menu = false;
+            crate::open_import_dialog(tx);
+        }));
+    el().absolute(0., 0.)
+        .size(w, h)
+        .child(
+            el().key("project-menu-backdrop")
+                .absolute(0., 48.)
+                .size(w, h - 48.)
+                .on_press(|s: &mut Editor| s.project_menu = false),
+        )
+        .child(menu)
 }
 fn unsaved_prompt_view(s: &Editor, intent: &PendingIntent) -> El {
     let verb = match intent {
@@ -390,6 +450,354 @@ fn field(key: &'static str, value: &TextEdit, get: fn(&mut Editor) -> &mut TextE
         .color(Color::srgb(0xffffff))
         .on_edit(get)
 }
+fn chain_icon(locked: bool) -> Shape {
+    let color = Color::srgb(if locked { 0xf0eaff } else { 0x8d8fa3 });
+    let mut s = Shape::new()
+        // Top link
+        .line([4., 6.], [4., 3.], 1.8, LineCap::Round, color)
+        .line([4., 3.], [12., 3.], 1.8, LineCap::Round, color)
+        .line([12., 3.], [12., 6.], 1.8, LineCap::Round, color)
+        // Bottom link
+        .line([4., 12.], [4., 15.], 1.8, LineCap::Round, color)
+        .line([4., 15.], [12., 15.], 1.8, LineCap::Round, color)
+        .line([12., 15.], [12., 12.], 1.8, LineCap::Round, color);
+    if locked {
+        s = s.line([8., 5.5], [8., 12.5], 2.0, LineCap::Round, color);
+    } else {
+        s = s
+            .line([8., 4.5], [8., 7.0], 1.8, LineCap::Round, color)
+            .line([8., 11.0], [8., 13.5], 1.8, LineCap::Round, color);
+    }
+    s
+}
+fn param_slider(key: &'static str, param: SliderParam, norm: f64, width: f32) -> El {
+    let clamped = norm.clamp(0.0, 1.0) as f32;
+    let fill_w = (clamped * width).max(2.0);
+    let thumb_x = (clamped * width - 5.0).clamp(0.0, width - 10.0);
+    el().key(key)
+        .size(width, 16.)
+        .on_drag(move |s: &mut Editor, d, tx| s.slider_drag(param, width, d, tx))
+        .child(
+            el().absolute(0., 6.)
+                .size(width, 4.)
+                .radius(2.)
+                .fill(Color::srgb(0x313342)),
+        )
+        .child(
+            el().absolute(0., 6.)
+                .size(fill_w, 4.)
+                .radius(2.)
+                .fill(Color::srgb(0xb198ff)),
+        )
+        .child(
+            el().absolute(thumb_x, 3.)
+                .size(10., 10.)
+                .radius(5.)
+                .fill(Color::srgb(0xf2eeff)),
+        )
+}
+fn step_btn(key: &'static str, glyph: &'static str, action: fn(&mut Editor)) -> El {
+    el().key(key)
+        .label(glyph)
+        .role("button")
+        .focusable(true)
+        .size(26., 28.)
+        .radius(4.)
+        .fill(Color::srgb(0x2a2c38))
+        .hover(Color::srgb(0x3f4254))
+        .center()
+        .on_press(move |s: &mut Editor, tx: &mut Tx| {
+            tx.instant();
+            action(s);
+        })
+        .child(label(glyph, 14., 600., 0xe8e8f2))
+}
+fn inspector_sidebar(s: &Editor, h: f32) -> El {
+    let header = row()
+        .h(40.)
+        .items_center()
+        .child(label("Object Parameters", 13., 600., 0xebe9fa))
+        .child(el().grow(1.))
+        .child(
+            el().key("close-inspector")
+                .label("Close inspector")
+                .role("button")
+                .focusable(true)
+                .size(24., 24.)
+                .radius(5.)
+                .fill(Color::srgb(0x262834))
+                .hover(Color::srgb(0x3c3f50))
+                .center()
+                .on_press(|s: &mut Editor, tx: &mut Tx| {
+                    tx.instant();
+                    s.inspector_open = false;
+                })
+                .child(label("×", 14., 600., 0xd4d5e4)),
+        );
+
+    let Some((_, name, t, _, (pixel_w, pixel_h))) = s.inspector_info() else {
+        return col()
+            .key("inspector-panel")
+            .w(276.)
+            .h(h)
+            .px(12.)
+            .fill(Color::srgb(0x15161e))
+            .child(header)
+            .child(label(
+                "Select a clip or move the playhead over one to edit parameters.",
+                12.,
+                500.,
+                0x9c9eb0,
+            ));
+    };
+
+    let pw = s.project.settings.width.max(1) as f64;
+    let ph = s.project.settings.height.max(1) as f64;
+    let w_norm = (pixel_w - 16.0) / (pw * 2.0 - 16.0);
+    let h_norm = (pixel_h - 16.0) / (ph * 2.0 - 16.0);
+    let x_norm = (t.x + pw) / (pw * 2.0);
+    let y_norm = (t.y + ph) / (ph * 2.0);
+    let r_norm = (t.rotation + 180.0) / 360.0;
+    let o_norm = t.opacity;
+
+    let size_rows = col()
+        .gap(6.)
+        .child(
+            row()
+                .gap(4.)
+                .items_center()
+                .child(el().w(44.).child(label("Width", 11., 500., 0xbfc1ce)))
+                .child(
+                    field("Width px", &s.inspector_fields[0], |s| {
+                        &mut s.inspector_fields[0]
+                    })
+                    .w(64.)
+                    .h(28.),
+                )
+                .child(step_btn("w-dec", "−", |s| s.step_layer_width(-10.0)))
+                .child(step_btn("w-inc", "+", |s| s.step_layer_width(10.0))),
+        )
+        .child(
+            row()
+                .gap(4.)
+                .items_center()
+                .child(el().w(44.).child(label("Height", 11., 500., 0xbfc1ce)))
+                .child(
+                    field("Height px", &s.inspector_fields[1], |s| {
+                        &mut s.inspector_fields[1]
+                    })
+                    .w(64.)
+                    .h(28.),
+                )
+                .child(step_btn("h-dec", "−", |s| s.step_layer_height(-10.0)))
+                .child(step_btn("h-inc", "+", |s| s.step_layer_height(10.0))),
+        );
+
+    let bc = Color::srgb(0x6f7185);
+    let bracket = Shape::new()
+        .line([0., 12.], [10., 12.], 1.4, LineCap::Round, bc)
+        .line([10., 12.], [10., 22.], 1.4, LineCap::Round, bc)
+        .line([10., 40.], [10., 50.], 1.4, LineCap::Round, bc)
+        .line([10., 50.], [0., 50.], 1.4, LineCap::Round, bc);
+
+    let chain = el()
+        .size(34., 62.)
+        .child(canvas(bracket).size(34., 62.))
+        .child(
+            el().absolute(3., 17.)
+                .key("lock-aspect")
+                .label(if t.lock_aspect {
+                    "Unlock aspect ratio"
+                } else {
+                    "Lock aspect ratio"
+                })
+                .role("button")
+                .focusable(true)
+                .size(28., 28.)
+                .radius(6.)
+                .fill(Color::srgb(if t.lock_aspect { 0x4b4072 } else { 0x282a36 }))
+                .hover(Color::srgb(0x5e518f))
+                .center()
+                .on_press(|s: &mut Editor, tx: &mut Tx| {
+                    tx.instant();
+                    s.toggle_aspect_lock();
+                })
+                .child(canvas(chain_icon(t.lock_aspect)).size(16., 18.)),
+        );
+
+    let fit_btn = |key: &'static str, title: &'static str, mode: FitMode| {
+        let active = t.fit == mode;
+        el().key(key)
+            .label(title)
+            .role("button")
+            .focusable(true)
+            .h(26.)
+            .px(10.)
+            .radius(5.)
+            .fill(Color::srgb(if active { 0x49406c } else { 0x262834 }))
+            .hover(Color::srgb(0x5a4f84))
+            .center()
+            .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                tx.instant();
+                s.set_layer_fit(mode);
+            })
+            .child(label(title, 11., 500., 0xf0effa))
+    };
+
+    let slider_w = 244.;
+    let half_slider_w = 118.;
+    let body =
+        col()
+            .w(252.)
+            .h(h - 42.)
+            .gap(6.)
+            .scroll(ScrollSpec::default())
+            .child(
+                row()
+                    .items_center()
+                    .child(label("Image Size", 12., 600., 0xe4e5f0))
+                    .child(el().grow(1.))
+                    .child(label(short(&name, 16), 11., 500., 0xcabaff)),
+            )
+            .child(row().gap(4.).items_center().child(size_rows).child(chain))
+            .child(label(
+                format!(
+                    "{} × {} pixels   •   {}",
+                    pixel_w.round() as i64,
+                    pixel_h.round() as i64,
+                    if t.lock_aspect {
+                        "Ratio locked"
+                    } else {
+                        "Free aspect"
+                    }
+                ),
+                11.,
+                500.,
+                0x9ea0b2,
+            ))
+            .child(
+                row()
+                    .gap(8.)
+                    .child(col().gap(1.).child(label("W", 10., 500., 0x9ea0b2)).child(
+                        param_slider("slider-width", SliderParam::Width, w_norm, half_slider_w),
+                    ))
+                    .child(col().gap(1.).child(label("H", 10., 500., 0x9ea0b2)).child(
+                        param_slider("slider-height", SliderParam::Height, h_norm, half_slider_w),
+                    )),
+            )
+            .child(
+                row()
+                    .gap(6.)
+                    .items_center()
+                    .child(label("X", 11., 500., 0xbfc1ce))
+                    .child(
+                        field("Pos X", &s.inspector_fields[2], |s| {
+                            &mut s.inspector_fields[2]
+                        })
+                        .w(78.)
+                        .h(24.),
+                    )
+                    .child(label("Y", 11., 500., 0xbfc1ce))
+                    .child(
+                        field("Pos Y", &s.inspector_fields[3], |s| {
+                            &mut s.inspector_fields[3]
+                        })
+                        .w(78.)
+                        .h(24.),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(8.)
+                    .child(param_slider(
+                        "slider-x",
+                        SliderParam::X,
+                        x_norm,
+                        half_slider_w,
+                    ))
+                    .child(param_slider(
+                        "slider-y",
+                        SliderParam::Y,
+                        y_norm,
+                        half_slider_w,
+                    )),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.)
+                    .child(label("Rotation (°)", 11., 500., 0xbfc1ce))
+                    .child(el().grow(1.))
+                    .child(
+                        field("Rotation", &s.inspector_fields[4], |s| {
+                            &mut s.inspector_fields[4]
+                        })
+                        .w(72.)
+                        .h(24.),
+                    ),
+            )
+            .child(param_slider(
+                "slider-rotation",
+                SliderParam::Rotation,
+                r_norm,
+                slider_w,
+            ))
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.)
+                    .child(label("Opacity (%)", 11., 500., 0xbfc1ce))
+                    .child(el().grow(1.))
+                    .child(
+                        field("Opacity", &s.inspector_fields[5], |s| {
+                            &mut s.inspector_fields[5]
+                        })
+                        .w(72.)
+                        .h(24.),
+                    ),
+            )
+            .child(param_slider(
+                "slider-opacity",
+                SliderParam::Opacity,
+                o_norm,
+                slider_w,
+            ))
+            .child(
+                row()
+                    .gap(6.)
+                    .items_center()
+                    .child(fit_btn("fit-mode", "Fit", FitMode::Fit))
+                    .child(fit_btn("fill-mode", "Fill", FitMode::Fill))
+                    .child(el().grow(1.))
+                    .child(
+                        el().key("apply-transform")
+                            .label("Apply")
+                            .role("button")
+                            .focusable(true)
+                            .h(26.)
+                            .px(10.)
+                            .radius(5.)
+                            .fill(Color::srgb(0xbca9ff))
+                            .hover(Color::srgb(0xd0c2ff))
+                            .center()
+                            .on_press(|s: &mut Editor, tx: &mut Tx| {
+                                tx.instant();
+                                s.apply_inspector();
+                            })
+                            .child(label("Apply", 11., 600., 0x1d1434)),
+                    )
+                    .child(button("reset-transform", "Reset", Editor::reset_inspector).h(26.)),
+            );
+
+    col()
+        .key("inspector-panel")
+        .w(276.)
+        .h(h)
+        .px(12.)
+        .fill(Color::srgb(0x15161e))
+        .child(header)
+        .child(body)
+}
 fn project(s: &Editor) -> El {
     let mut fields = row().gap(12.);
     for (i, key) in ["Width", "Height", "FPS", "Audio Hz"]
@@ -540,17 +948,26 @@ fn bin(s: &Editor, h: f32) -> El {
             if let Some(p) = s.previews.get(&id) {
                 thumb = thumb.native_surface(&p.thumbnail, SurfaceFit::Fit);
             }
-            let meta = format!(
-                "{} × {}   {:.2} fps",
-                m.settings.width,
-                m.settings.height,
-                m.settings.fps()
-            );
-            let desc = format!(
-                "{}   •   {:.2} s",
-                m.format,
-                m.timing.seconds(m.timing.count())
-            );
+            let (meta, desc) = if m.kind == MediaKind::Image {
+                (
+                    format!("{} × {}   Still", m.settings.width, m.settings.height),
+                    format!("{}   •   {:.1} s", m.format, s.still_duration),
+                )
+            } else {
+                (
+                    format!(
+                        "{} × {}   {:.2} fps",
+                        m.settings.width,
+                        m.settings.height,
+                        m.settings.fps()
+                    ),
+                    format!(
+                        "{}   •   {:.2} s",
+                        m.format,
+                        m.timing.seconds(m.timing.count())
+                    ),
+                )
+            };
             list = list.child(
                 row()
                     .key(format!("media-{}", id.0))
@@ -729,13 +1146,38 @@ fn bin(s: &Editor, h: f32) -> El {
     panel.child(list)
 }
 fn monitor(s: &Editor, w: f32, h: f32) -> El {
-    let width = w - 272.;
+    let right_w = if s.inspector_open { 276. } else { 0. };
+    let width = (w - 272. - right_w).max(160.);
     let mut area = el()
         .key("viewer")
         .size(width, h)
         .center()
         .fill(Color::srgb(0x090a0e));
-    if let Some(id) = s.current_id() {
+    let show_anchors = s.inspector_open && s.monitor.is_none() && s.inspector_info().is_some();
+    let attach_anchors = |canvas_el: El, vw: f32, vh: f32| -> El {
+        if show_anchors {
+            canvas_el.child(
+                el().absolute(0., 0.)
+                    .size(vw, vh)
+                    .key("viewer-anchors")
+                    .on_drag(move |s: &mut Editor, d, tx| s.viewer_drag(vw, vh, d, tx))
+                    .child(canvas(s.viewer_overlay(vw, vh)).size(vw, vh)),
+            )
+        } else {
+            canvas_el
+        }
+    };
+    if s.monitor.is_none() && s.composite_active {
+        let (x, y) = (s.project.settings.width, s.project.settings.height);
+        let ratio = x as f32 / y.max(1) as f32;
+        let (vw, vh) = (width.min(h * ratio), h.min(width / ratio));
+        let surface = el()
+            .key("composite-viewer")
+            .size(vw, vh)
+            .fill(Color::srgb(0))
+            .native_surface(&s.composite_surface, SurfaceFit::Fit);
+        area = area.child(attach_anchors(surface, vw, vh));
+    } else if let Some(id) = s.current_id() {
         if let Some(err) = s.offline.get(&id) {
             let name = s.source_name(id);
             let title = format!("Relink {name}");
@@ -792,11 +1234,11 @@ fn monitor(s: &Editor, w: f32, h: f32) -> El {
                 } else {
                     (width.min(h * ratio), h.min(width / ratio))
                 };
-                area = area.child(
-                    el().size(vw, vh)
-                        .fill(Color::srgb(0))
-                        .native_surface(&p.surface, SurfaceFit::Fit),
-                );
+                let surface = el()
+                    .size(vw, vh)
+                    .fill(Color::srgb(0))
+                    .native_surface(&p.surface, SurfaceFit::Fit);
+                area = area.child(attach_anchors(surface, vw, vh));
             }
         }
     } else if s.timeline.clips().is_empty() {
@@ -807,12 +1249,51 @@ fn monitor(s: &Editor, w: f32, h: f32) -> El {
             0xaaaabd,
         ));
     }
-    row().h(h).child(bin(s, h)).child(area)
+    let mut layout = row().h(h).child(bin(s, h)).child(area);
+    if s.inspector_open {
+        layout = layout.child(inspector_sidebar(s, h));
+    }
+    layout
 }
 fn source_controls(s: &Editor, id: crate::SourceId, w: f32) -> El {
     let Some(m) = s.library.get(&id) else {
         return el().key("source-controls-empty").h(54.);
     };
+    if m.kind == MediaKind::Image {
+        return row()
+            .w_full()
+            .h(54.)
+            .px(18.)
+            .gap(8.)
+            .items_center()
+            .child(label(
+                format!(
+                    "Still image   •   {} × {}   •   {:.1} s",
+                    m.settings.width, m.settings.height, s.still_duration
+                ),
+                12.,
+                500.,
+                0xc6b6ff,
+            ))
+            .child(el().grow(1.))
+            .child(label("Default (s)", 11., 500., 0xbfc1ce))
+            .child(field("Still s", &s.still_field, |s| &mut s.still_field).w(62.))
+            .child(button(
+                "set-still-duration",
+                "Set",
+                Editor::apply_still_duration,
+            ))
+            .child(button("place", "At playhead", |s| {
+                if let Some(id) = s.monitor {
+                    s.place(id, false)
+                }
+            }))
+            .child(button("append", "Append", |s| {
+                if let Some(id) = s.monitor {
+                    s.place(id, true)
+                }
+            }));
+    }
     let count = m.timing.count();
     let width = w - 36.;
     let bar = el()
@@ -888,39 +1369,21 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .child(canvas(logo).size(24., 22.))
         .child(label("Crocus", 16., 600., 0xf3eeff))
         .child(el().w(1.).h(16.).fill(Color::srgb(0x41414c)))
-        .child(button("project", "New", Editor::request_new))
-        .child(tx_button("open", "Open", |s, tx| s.request_open(None, tx)))
-        .child(tx_button(
-            "save",
-            if s.is_dirty() { "Save •" } else { "Save" },
-            |s, tx| s.request_save(tx, false, None),
-        ))
-        .child(tx_button("save-as", "Save As", |s, tx| {
-            s.request_save(tx, true, None)
-        }))
         .child(
-            el().key("import")
-                .label("Import videos")
-                .role("button")
-                .h(29.)
-                .px(12.)
-                .center()
-                .radius(6.)
-                .fill(Color::srgb(0xbca9ff))
-                .child(label("+ Import", 12., 600., 0x1d1434))
-                .on_press(|_: &mut Editor, tx: &mut Tx| {
-                    tx.open_files(
-                        FileDialogOptions {
-                            title: "Import videos".into(),
-                            ..Default::default()
-                        },
-                        |s: &mut Editor, result, _| match result {
-                            Ok(Some(files)) => s.enqueue(files),
-                            Ok(None) => {}
-                            Err(e) => s.notice = e.to_string(),
-                        },
-                    );
-                }),
+            button(
+                "project",
+                if s.is_dirty() {
+                    "Project •  ▾"
+                } else {
+                    "Project  ▾"
+                },
+                |s| s.project_menu = !s.project_menu,
+            )
+            .fill(Color::srgb(if s.project_menu {
+                0x49406c
+            } else {
+                0x2a2b34
+            })),
         )
         .child(el().grow(1.));
     if let Some(job) = &s.opening {
@@ -1023,24 +1486,38 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .child(play(s.playing))
         .child(button("next", "+1 f", |s| s.step(1)))
         .child(el().grow(1.))
-        .child(el().w(182.).center().child(label(
-            match (
-                s.current_id(),
-                s.source(),
-                s.current_id().and_then(|id| s.previews.get(&id)?.shown),
-            ) {
-                (Some(id), None, _) if s.offline.contains_key(&id) => "Media offline".into(),
-                (Some(id), None, _) if s.is_source_loading(id) => "Loading…".into(),
-                (_, None, _) => "Gap".into(),
-                (_, Some(n), Some(shown)) if n == shown || s.playing => {
-                    format!("Source frame   {shown}")
-                }
-                (_, Some(n), _) => format!("Seeking   {n}"),
-            },
-            13.,
-            500.,
-            0xdedee8,
-        )));
+        .child(
+            el().w(182.).center().child(label(
+                match (
+                    s.current_id(),
+                    s.source(),
+                    s.current_id().and_then(|id| s.previews.get(&id)?.shown),
+                ) {
+                    (Some(id), None, _) if s.offline.contains_key(&id) => "Media offline".into(),
+                    (Some(id), None, _) if s.is_source_loading(id) => "Loading…".into(),
+                    (_, None, _) => "Gap".into(),
+                    (Some(id), _, _)
+                        if s.library
+                            .get(&id)
+                            .is_some_and(|m| m.kind == MediaKind::Image) =>
+                    {
+                        let n = s.project.visible_layers(s.timeline.playhead()).len();
+                        if n > 1 {
+                            format!("Composite   •   {n} layers")
+                        } else {
+                            "Still image".into()
+                        }
+                    }
+                    (_, Some(n), Some(shown)) if n == shown || s.playing => {
+                        format!("Source frame   {shown}")
+                    }
+                    (_, Some(n), _) => format!("Seeking   {n}"),
+                },
+                13.,
+                500.,
+                0xdedee8,
+            )),
+        );
     let transport = if s.unsaved_prompt.is_some() || s.recovery_offer.is_some() {
         el().key("panel-spacer").h(54.)
     } else if s.edit.pending.is_some() {
@@ -1085,6 +1562,11 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
             0xbaa8ff,
         ))
         .child(button("edit", "Edit   E", |s| s.show_panel(Panel::Edit)))
+        .child(
+            button("layer", "Layer   T", Editor::toggle_inspector).fill(Color::srgb(
+                if s.inspector_open { 0x49406c } else { 0x2a2b34 },
+            )),
+        )
         .child(command(s, "split", "Split   X", Action::Split))
         .child(command(s, "mode", s.edit.mode.title(), Action::Mode))
         .child(button(
@@ -1121,7 +1603,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
     let footer=row().h(30.).w_full().px(16.).items_center().fill(dark)
         .child(if s.notice.is_empty(){label("Space   Play / pause      ←  →   Step      X   Split      Ctrl + wheel   Zoom      0   Fit",11.,500.,muted)}else{label(short(&s.notice,92),12.,500.,0xff9999)})
         .child(el().grow(1.)).child(label(format!("{} selected   •   {}",s.timeline.selected_clips().len(),if s.edit.independent{"Independent"}else{"Linked"}),11.,500.,muted));
-    col()
+    let mut root = col()
         .w_full()
         .h_full()
         .fill(dark)
@@ -1153,5 +1635,9 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
             tools
         })
         .child(el().size(w, 148.).child(timeline).child(lanes(s, w)))
-        .child(footer)
+        .child(footer);
+    if s.project_menu && s.edit.pending.is_none() {
+        root = root.child(project_dropdown(s, w, h));
+    }
+    root
 }

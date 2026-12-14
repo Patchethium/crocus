@@ -16,6 +16,7 @@ in suggested delivery order. Each milestone ends with a way to verify it.
 - [x] Show the upper video where clips overlap and black where all visible tracks are empty.
 
 - [x] Save, reopen and recover `.crocus` projects with relative paths, atomic writes and offline media relinking.
+- [x] Import PNG/JPEG stills (with transparency), edit default duration and stretch edges, and composite layers with position, scale, rotation, opacity and fit/fill controls.
 
 See the [README](../README.md) for controls and the [agent guide](../AGENTS.md) for implementation details.
 
@@ -88,13 +89,13 @@ Simulate a failed save and confirm the previous file still opens.
 
 ## 4. Still images and compositing
 
-- [ ] Import PNG and JPEG images, including PNG transparency. Give stills
+- [x] Import PNG and JPEG images, including PNG transparency. Give stills
       an editable default duration and allow stretching either edge.
-- [ ] Add position, scale, rotation, opacity and fit or fill controls.
+- [x] Add position, scale, rotation, opacity and fit or fill controls.
       Preserve aspect ratio by default.
-- [ ] Composite visible layers in track order, including transparent image
+- [x] Composite visible layers in track order, including transparent image
       overlays, against the project background.
-- [ ] Save image timing, transforms and opacity. Use the same compositing
+- [x] Save image timing, transforms and opacity. Use the same compositing
       rules in preview and export.
 
 **Verify** by placing a transparent logo over a video cut and a full-frame

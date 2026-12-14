@@ -1,4 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod compositor;
+#[cfg(test)]
+mod compositor_tests;
 #[cfg(test)]
 mod edit_tests;
 mod editing;
@@ -14,25 +17,28 @@ mod storage_tests;
 mod ui;
 mod video;
 
+use compositor::{FitMode, ImageFrame, Transform};
 use preview::{Input, Preview};
 use rune::{
-    App, AppSpec, CloseResponse, FileDialogOptions, Key, KeyEvent, QuitResponse, Tx, Waker,
+    native_surface::{ByteFrame, Format},
+    App, AppSpec, CloseResponse, Color, Drag, FileDialogOptions, Key, KeyEvent, LineCap, MenuItem,
+    NativeSurface, Phase, QuitResponse, Shape, Tx, Waker,
 };
 use rune_kit_core::{TimelineClip, TimelineMarker, TimelineState, TimelineTrack};
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use editing::{Action, Editing};
-use media::Media;
-use project::{
-    frame_time, Object, ObjectKind, Playback, Project, Settings, Source, SourceId, Track,
-};
+use media::{Media, MediaKind};
+use project::{frame_time, Object, ObjectKind, Project, Settings, Source, SourceId, Track};
 use rune::TextEdit;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 const AUTOSAVE_INTERVAL_SECS: f64 = 15.0;
+const DEFAULT_STILL_SECONDS: f64 = 5.0;
 
 #[derive(PartialEq, Eq)]
 enum Panel {
@@ -40,6 +46,44 @@ enum Panel {
     Project,
     Tracks,
     Edit,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SliderParam {
+    Width,
+    Height,
+    X,
+    Y,
+    Rotation,
+    Opacity,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnchorKind {
+    Move,
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+    Rotate,
+}
+struct ParamDrag {
+    before: editing::Snapshot,
+}
+struct ViewerDrag {
+    before: editing::Snapshot,
+    anchor: AnchorKind,
+    start_transform: Transform,
+    start_view: (f64, f64),
+    base_size: (f64, f64),
+    start_angle: f64,
+}
+#[derive(PartialEq)]
+struct CompositeKey {
+    canvas: (u32, u32),
+    layers: Vec<(SourceId, Option<i64>, Transform)>,
 }
 #[derive(Clone, PartialEq, Eq)]
 enum PendingIntent {
@@ -84,6 +128,18 @@ struct Editor {
     last_title: String,
     last_dirty: bool,
     fields: [TextEdit; 4],
+    still_duration: f64,
+    still_field: TextEdit,
+    project_menu: bool,
+    inspector_open: bool,
+    inspector_target: Option<String>,
+    inspector_fields: [TextEdit; 6],
+    param_drag: Option<ParamDrag>,
+    viewer_drag: Option<ViewerDrag>,
+    composite_surface: NativeSurface,
+    composite_serial: u64,
+    composite_key: Option<CompositeKey>,
+    composite_active: bool,
     configured: bool,
     panel: Panel,
     notice: String,
@@ -128,6 +184,18 @@ impl Editor {
             last_dirty: false,
             edit: Editing::default(),
             fields: Settings::default().fields(),
+            still_duration: DEFAULT_STILL_SECONDS,
+            still_field: TextEdit::new("5"),
+            project_menu: false,
+            inspector_open: false,
+            inspector_target: None,
+            inspector_fields: Transform::default().fields(1920.0, 1080.0),
+            param_drag: None,
+            viewer_drag: None,
+            composite_surface: NativeSurface::new(),
+            composite_serial: 0,
+            composite_key: None,
+            composite_active: false,
             configured: false,
             panel: Panel::Monitor,
             notice: String::new(),
@@ -213,7 +281,7 @@ impl Editor {
         }
     }
     fn import(&mut self, media: Media) -> SourceId {
-        if self.library.is_empty() && !self.configured {
+        if media.kind == MediaKind::Video && self.library.is_empty() && !self.configured {
             self.project.settings = media.settings;
             self.timeline.set_fps(self.project.settings.fps());
             if self.panel != Panel::Project {
@@ -394,6 +462,7 @@ impl Editor {
     }
     fn request_save(&mut self, tx: &mut Tx, save_as: bool, then: Option<PendingIntent>) {
         self.pause();
+        self.project_menu = false;
         self.unsaved_prompt = None;
         if !save_as {
             if let Some(path) = self.project_path.clone() {
@@ -510,6 +579,7 @@ impl Editor {
     }
     fn request_open(&mut self, path: Option<PathBuf>, tx: &mut Tx) {
         self.pause();
+        self.project_menu = false;
         if self.is_dirty() {
             self.unsaved_prompt = Some(PendingIntent::Open(path));
             return;
@@ -518,6 +588,7 @@ impl Editor {
     }
     fn request_new(&mut self) {
         self.pause();
+        self.project_menu = false;
         if self.is_dirty() {
             self.unsaved_prompt = Some(PendingIntent::New);
             return;
@@ -612,6 +683,7 @@ impl Editor {
     }
     fn show_panel(&mut self, panel: Panel) {
         self.pause();
+        self.project_menu = false;
         self.notice.clear();
         self.confirm = false;
         self.panel = panel;
@@ -776,28 +848,537 @@ impl Editor {
     fn active(&self) -> Option<(&Track, &Object)> {
         self.project.visible(self.timeline.playhead())
     }
-    fn playback(&self) -> Option<&Playback> {
-        match &self.active()?.1.kind {
-            ObjectKind::Video(p) => Some(p),
-            _ => None,
-        }
-    }
     fn current_id(&self) -> Option<SourceId> {
-        self.monitor.or_else(|| Some(self.playback()?.source))
+        self.monitor.or_else(|| match &self.active()?.1.kind {
+            ObjectKind::Video(p) => Some(p.source),
+            ObjectKind::Image { source } => Some(*source),
+            _ => None,
+        })
     }
     fn source(&self) -> Option<i64> {
         if let Some(id) = self.monitor {
             return Some(self.library.get(&id)?.cursor);
         }
         let (_, object) = self.active()?;
-        let ObjectKind::Video(p) = &object.kind else {
-            return None;
+        match &object.kind {
+            ObjectKind::Video(p) => {
+                let time = p.time(
+                    self.timeline.playhead() - object.start,
+                    self.project.settings.rate,
+                );
+                Some(self.library.get(&p.source)?.timing.frame(time))
+            }
+            ObjectKind::Image { source } => self.library.contains_key(source).then_some(0),
+            _ => None,
+        }
+    }
+    fn preview_canvas_size(&self) -> (u32, u32) {
+        let (pw, ph) = (self.project.settings.width, self.project.settings.height);
+        let max_w = 960.0f64;
+        let max_h = 540.0f64;
+        if pw as f64 <= max_w && ph as f64 <= max_h {
+            return (pw.max(1), ph.max(1));
+        }
+        let scale = (max_w / pw as f64).min(max_h / ph as f64);
+        (
+            ((pw as f64 * scale).round() as u32).max(1),
+            ((ph as f64 * scale).round() as u32).max(1),
+        )
+    }
+    fn update_composite(&mut self) -> bool {
+        if self.monitor.is_some() {
+            self.composite_active = false;
+            return false;
+        }
+        let playhead = self.timeline.playhead();
+        let visible = self.project.visible_layers(playhead);
+        if visible.is_empty() {
+            self.composite_active = false;
+            self.composite_key = None;
+            return false;
+        }
+        let needs_composite = visible.len() > 1
+            || visible.iter().any(|(_, o)| {
+                matches!(o.kind, ObjectKind::Image { .. })
+                    || !Transform::from_effects(&o.effects).is_default()
+            });
+        if !needs_composite {
+            self.composite_active = false;
+            return false;
+        }
+
+        let (cw, ch) = self.preview_canvas_size();
+        let ratio = cw as f64 / self.project.settings.width.max(1) as f64;
+        let mut key_layers = Vec::with_capacity(visible.len());
+        let mut owned_frames: Vec<(Arc<ImageFrame>, Transform)> = Vec::with_capacity(visible.len());
+
+        // Iterate back-to-front so upper tracks composite over lower tracks.
+        for &(_, obj) in visible.iter().rev() {
+            let src_id = match &obj.kind {
+                ObjectKind::Video(p) => p.source,
+                ObjectKind::Image { source } => *source,
+                _ => continue,
+            };
+            let t = Transform::from_effects(&obj.effects);
+            let shown = self.previews.get(&src_id).and_then(|p| p.shown);
+            key_layers.push((src_id, shown, t));
+            if let Some(frame) = self
+                .previews
+                .get(&src_id)
+                .and_then(|p| p.last_frame.clone())
+            {
+                owned_frames.push((frame, t.scaled_for_canvas(ratio)));
+            }
+        }
+        if owned_frames.is_empty() {
+            self.composite_active = false;
+            return false;
+        }
+        let key = CompositeKey {
+            canvas: (cw, ch),
+            layers: key_layers,
         };
-        let time = p.time(
-            self.timeline.playhead() - object.start,
-            self.project.settings.rate,
-        );
-        Some(self.library.get(&p.source)?.timing.frame(time))
+        if self.composite_key.as_ref() == Some(&key) && self.composite_active {
+            return false;
+        }
+        let refs: Vec<(&ImageFrame, Transform)> =
+            owned_frames.iter().map(|(f, t)| (f.as_ref(), *t)).collect();
+        let bgra = compositor::composite(cw, ch, &refs);
+        self.composite_serial += 1;
+        let byte_frame = ByteFrame {
+            width: cw,
+            height: ch,
+            format: Format::Bgra,
+            color: Default::default(),
+            planes: [bgra, Vec::new()],
+        };
+        if self
+            .composite_surface
+            .push_bytes(byte_frame, self.composite_serial)
+            .is_ok()
+        {
+            self.composite_key = Some(key);
+            self.composite_active = true;
+            return true;
+        }
+        false
+    }
+    fn object_source_size(&self, obj: &Object) -> (u32, u32) {
+        let src_id = match &obj.kind {
+            ObjectKind::Video(p) => Some(p.source),
+            ObjectKind::Image { source } => Some(*source),
+            _ => None,
+        };
+        if let Some(id) = src_id {
+            if let Some(m) = self.library.get(&id) {
+                return (m.settings.width.max(1), m.settings.height.max(1));
+            }
+            if let Some(p) = self
+                .previews
+                .get(&id)
+                .filter(|p| p.size.0 > 0 && p.size.1 > 0)
+            {
+                return p.size;
+            }
+        }
+        (
+            self.project.settings.width.max(1),
+            self.project.settings.height.max(1),
+        )
+    }
+    fn active_inspector_id(&self) -> Option<String> {
+        self.timeline
+            .selected_clips()
+            .first()
+            .map(|id| id.as_str().to_owned())
+            .or_else(|| self.active().map(|(_, o)| o.id.clone()))
+    }
+    fn inspector_info(&self) -> Option<(String, String, Transform, (f64, f64), (f64, f64))> {
+        let id = self.active_inspector_id()?;
+        let obj = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| &t.objects)
+            .find(|o| o.id == id)?;
+        let (sw, sh) = self.object_source_size(obj);
+        let (cw, ch) = (self.project.settings.width, self.project.settings.height);
+        let t = Transform::from_effects(&obj.effects);
+        let base = compositor::base_size(sw, sh, cw, ch, t.fit);
+        let pixel = t.pixel_size(sw, sh, cw, ch);
+        let name = match &obj.kind {
+            ObjectKind::Video(p) | ObjectKind::Audio(p) => self.source_name(p.source),
+            ObjectKind::Image { source } => self.source_name(*source),
+            _ => obj.id.clone(),
+        };
+        Some((id, name, t, base, pixel))
+    }
+    fn sync_inspector_fields(&mut self) {
+        if let Some((id, _, t, _, (pw, ph))) = self.inspector_info() {
+            self.inspector_target = Some(id);
+            self.inspector_fields = t.fields(pw, ph);
+        } else {
+            self.inspector_target = None;
+        }
+    }
+    fn toggle_inspector(&mut self) {
+        self.pause();
+        self.monitor = None;
+        self.panel = Panel::Monitor;
+        self.inspector_open = !self.inspector_open;
+        if self.inspector_open {
+            self.sync_inspector_fields();
+        }
+    }
+    fn mutate_layer_transform(
+        &mut self,
+        record_undo: bool,
+        f: impl FnOnce(&mut Transform, (f64, f64)),
+    ) {
+        let Some((target_id, _, mut t, base, _)) = self.inspector_info() else {
+            return;
+        };
+        let before = record_undo.then(|| self.snapshot());
+        f(&mut t, base);
+        if let Some(obj) = self
+            .project
+            .tracks
+            .iter_mut()
+            .flat_map(|tr| &mut tr.objects)
+            .find(|o| o.id == target_id)
+        {
+            t.write_to_effects(&mut obj.effects);
+        }
+        self.composite_key = None;
+        self.edited = true;
+        if let Some(before) = before {
+            self.remember(before);
+        }
+        self.sync_inspector_fields();
+    }
+    fn toggle_aspect_lock(&mut self) {
+        self.mutate_layer_transform(true, |t, _| {
+            t.lock_aspect = !t.lock_aspect;
+        });
+    }
+    fn set_layer_fit(&mut self, fit: FitMode) {
+        self.mutate_layer_transform(true, |t, _| {
+            t.fit = fit;
+            t.scale_x = 1.0;
+            t.scale_y = 1.0;
+        });
+    }
+    fn step_layer_width(&mut self, delta: f64) {
+        self.mutate_layer_transform(true, |t, (bw, _)| {
+            let cur_w = bw * t.scale_x;
+            t.set_pixel_width((cur_w + delta).max(1.0), bw);
+        });
+    }
+    fn step_layer_height(&mut self, delta: f64) {
+        self.mutate_layer_transform(true, |t, (_, bh)| {
+            let cur_h = bh * t.scale_y;
+            t.set_pixel_height((cur_h + delta).max(1.0), bh);
+        });
+    }
+    fn apply_inspector(&mut self) {
+        let Some((_, _, cur_t, (bw, bh), (cur_w, cur_h))) = self.inspector_info() else {
+            return;
+        };
+        let [w_s, h_s, x_s, y_s, r_s, o_s] =
+            self.inspector_fields.each_ref().map(|f| f.text.trim());
+        let (Ok(w), Ok(h), Ok(x), Ok(y), Ok(rot), Ok(op_pct)) = (
+            w_s.parse::<f64>(),
+            h_s.parse::<f64>(),
+            x_s.parse::<f64>(),
+            y_s.parse::<f64>(),
+            r_s.parse::<f64>(),
+            o_s.parse::<f64>(),
+        ) else {
+            self.notice = "Check width, height, position, rotation and opacity (0–100%)".into();
+            return;
+        };
+        if ![w, h, x, y, rot, op_pct].into_iter().all(f64::is_finite)
+            || w < 1.0
+            || h < 1.0
+            || !(0.0..=100.0).contains(&op_pct)
+        {
+            self.notice = "Width/height must be >= 1 px and opacity between 0 and 100%".into();
+            return;
+        }
+        let w_changed = (w - cur_w.round()).abs() > 0.5;
+        let h_changed = (h - cur_h.round()).abs() > 0.5;
+        self.mutate_layer_transform(true, |t, _| {
+            t.x = x;
+            t.y = y;
+            t.rotation = rot;
+            t.opacity = op_pct / 100.0;
+            if t.lock_aspect {
+                if w_changed {
+                    t.set_pixel_width(w, bw);
+                } else if h_changed {
+                    t.set_pixel_height(h, bh);
+                } else {
+                    t.scale_x = cur_t.scale_x;
+                    t.scale_y = cur_t.scale_y;
+                }
+            } else {
+                t.set_pixel_width(w, bw);
+                t.set_pixel_height(h, bh);
+            }
+        });
+        self.notice.clear();
+    }
+    fn reset_inspector(&mut self) {
+        self.mutate_layer_transform(true, |t, _| {
+            *t = Transform::default();
+        });
+        self.notice.clear();
+    }
+    fn slider_drag(&mut self, param: SliderParam, width: f32, d: &Drag, tx: &mut Tx) {
+        self.pause();
+        if matches!(d.phase, Phase::Down) {
+            self.param_drag = Some(ParamDrag {
+                before: self.snapshot(),
+            });
+        }
+        let u = (d.x / width.max(1.0)).clamp(0.0, 1.0) as f64;
+        let pw = self.project.settings.width.max(1) as f64;
+        let ph = self.project.settings.height.max(1) as f64;
+        self.mutate_layer_transform(false, |t, (bw, bh)| match param {
+            SliderParam::Width => {
+                let target_w = 16.0 + u * (pw * 2.0 - 16.0);
+                t.set_pixel_width(target_w.round(), bw);
+            }
+            SliderParam::Height => {
+                let target_h = 16.0 + u * (ph * 2.0 - 16.0);
+                t.set_pixel_height(target_h.round(), bh);
+            }
+            SliderParam::X => {
+                t.x = (-pw + u * (pw * 2.0)).round();
+            }
+            SliderParam::Y => {
+                t.y = (-ph + u * (ph * 2.0)).round();
+            }
+            SliderParam::Rotation => {
+                t.rotation = ((-180.0 + u * 360.0) * 2.0).round() / 2.0;
+            }
+            SliderParam::Opacity => {
+                t.opacity = (u * 100.0).round() / 100.0;
+            }
+        });
+        if matches!(d.phase, Phase::Up) {
+            if let Some(drag) = self.param_drag.take() {
+                self.remember(drag.before);
+            }
+        }
+        tx.request_poll();
+    }
+    fn viewer_transform_geometry(
+        &self,
+        vw: f32,
+        vh: f32,
+    ) -> Option<(Transform, (f64, f64), (f64, f64), f64, (f64, f64))> {
+        let (_, _, t, base, (pw, ph)) = self.inspector_info()?;
+        let s = vw as f64 / self.project.settings.width.max(1) as f64;
+        let vcx = vw as f64 * 0.5 + t.x * s;
+        let vcy = vh as f64 * 0.5 + t.y * s;
+        Some((t, base, (pw * 0.5 * s, ph * 0.5 * s), s, (vcx, vcy)))
+    }
+    fn viewer_overlay(&self, vw: f32, vh: f32) -> Shape {
+        let mut shape = Shape::new();
+        let Some((t, _, (vhw, vhh), _, (vcx, vcy))) = self.viewer_transform_geometry(vw, vh) else {
+            return shape;
+        };
+        let (sin_r, cos_r) = t.rotation.to_radians().sin_cos();
+        let map = |lx: f64, ly: f64| -> [f32; 2] {
+            [
+                (vcx + lx * cos_r - ly * sin_r) as f32,
+                (vcy + lx * sin_r + ly * cos_r) as f32,
+            ]
+        };
+        let tl = map(-vhw, -vhh);
+        let tr = map(vhw, -vhh);
+        let br = map(vhw, vhh);
+        let bl = map(-vhw, vhh);
+        let top_mid = map(0.0, -vhh);
+        let rot_pt = map(0.0, -vhh - 22.0);
+
+        let accent = Color::srgb(0xbca9ff);
+        let border = Color::srgb(0x281e46);
+        let handle_fill = Color::srgb(0xf7f5ff);
+
+        // Bounding box edges + rotation stem
+        shape = shape
+            .line(tl, tr, 1.5, LineCap::Round, accent)
+            .line(tr, br, 1.5, LineCap::Round, accent)
+            .line(br, bl, 1.5, LineCap::Round, accent)
+            .line(bl, tl, 1.5, LineCap::Round, accent)
+            .line(top_mid, rot_pt, 1.5, LineCap::Round, accent);
+
+        // 8 resize handles (4 corners + 4 edge midpoints)
+        let handles = [
+            tl,
+            top_mid,
+            tr,
+            map(vhw, 0.0),
+            br,
+            map(0.0, vhh),
+            bl,
+            map(-vhw, 0.0),
+        ];
+        for [hx, hy] in handles {
+            shape = shape
+                .rect([hx - 5.0, hy - 5.0, 10.0, 10.0], border)
+                .rect([hx - 3.5, hy - 3.5, 7.0, 7.0], handle_fill);
+        }
+        // Rotation anchor diamond
+        let [rx, ry] = rot_pt;
+        shape = shape
+            .fill(
+                [[rx, ry - 7.], [rx + 7., ry], [rx, ry + 7.], [rx - 7., ry]],
+                border,
+            )
+            .fill(
+                [[rx, ry - 5.], [rx + 5., ry], [rx, ry + 5.], [rx - 5., ry]],
+                accent,
+            );
+        shape
+    }
+    fn viewer_drag(&mut self, vw: f32, vh: f32, d: &Drag, tx: &mut Tx) {
+        self.viewer_drag_at(vw, vh, d.phase, d.x, d.y, tx);
+    }
+    fn viewer_drag_at(&mut self, vw: f32, vh: f32, phase: Phase, x: f32, y: f32, tx: &mut Tx) {
+        self.pause();
+        match phase {
+            Phase::Down => {
+                let Some((t, base, (vhw, vhh), _, (vcx, vcy))) =
+                    self.viewer_transform_geometry(vw, vh)
+                else {
+                    return;
+                };
+                let (sin_r, cos_r) = t.rotation.to_radians().sin_cos();
+                let rx = x as f64 - vcx;
+                let ry = y as f64 - vcy;
+                let lx = rx * cos_r + ry * sin_r;
+                let ly = -rx * sin_r + ry * cos_r;
+                let hit = |tx: f64, ty: f64, r: f64| (lx - tx).hypot(ly - ty) <= r;
+
+                let anchor = if hit(0.0, -vhh - 22.0, 12.0) {
+                    Some(AnchorKind::Rotate)
+                } else if hit(-vhw, -vhh, 11.0) {
+                    Some(AnchorKind::TopLeft)
+                } else if hit(vhw, -vhh, 11.0) {
+                    Some(AnchorKind::TopRight)
+                } else if hit(vhw, vhh, 11.0) {
+                    Some(AnchorKind::BottomRight)
+                } else if hit(-vhw, vhh, 11.0) {
+                    Some(AnchorKind::BottomLeft)
+                } else if hit(0.0, -vhh, 10.0) {
+                    Some(AnchorKind::Top)
+                } else if hit(vhw, 0.0, 10.0) {
+                    Some(AnchorKind::Right)
+                } else if hit(0.0, vhh, 10.0) {
+                    Some(AnchorKind::Bottom)
+                } else if hit(-vhw, 0.0, 10.0) {
+                    Some(AnchorKind::Left)
+                } else if lx.abs() <= vhw && ly.abs() <= vhh {
+                    Some(AnchorKind::Move)
+                } else {
+                    None
+                };
+                let Some(anchor) = anchor else {
+                    return;
+                };
+                let start_angle = (y as f64 - vcy).atan2(x as f64 - vcx).to_degrees();
+                self.viewer_drag = Some(ViewerDrag {
+                    before: self.snapshot(),
+                    anchor,
+                    start_transform: t,
+                    start_view: (x as f64, y as f64),
+                    base_size: base,
+                    start_angle,
+                });
+            }
+            Phase::Move | Phase::Up => {
+                let Some(drag) = self.viewer_drag.as_ref() else {
+                    return;
+                };
+                let anchor = drag.anchor;
+                let start_t = drag.start_transform;
+                let (svx, svy) = drag.start_view;
+                let (bw, bh) = drag.base_size;
+                let start_angle = drag.start_angle;
+                let s = vw as f64 / self.project.settings.width.max(1) as f64;
+                let vcx = vw as f64 * 0.5 + start_t.x * s;
+                let vcy = vh as f64 * 0.5 + start_t.y * s;
+
+                let (sin_r, cos_r) = start_t.rotation.to_radians().sin_cos();
+                let rx = x as f64 - vcx;
+                let ry = y as f64 - vcy;
+                let lx = rx * cos_r + ry * sin_r;
+                let ly = -rx * sin_r + ry * cos_r;
+
+                self.mutate_layer_transform(false, |t, _| match anchor {
+                    AnchorKind::Move => {
+                        t.x = (start_t.x + (x as f64 - svx) / s).round();
+                        t.y = (start_t.y + (y as f64 - svy) / s).round();
+                    }
+                    AnchorKind::Rotate => {
+                        let cur_angle = (y as f64 - vcy).atan2(x as f64 - vcx).to_degrees();
+                        let mut deg = start_t.rotation + (cur_angle - start_angle);
+                        while deg > 180.0 {
+                            deg -= 360.0;
+                        }
+                        while deg < -180.0 {
+                            deg += 360.0;
+                        }
+                        t.rotation = (deg * 2.0).round() / 2.0;
+                    }
+                    AnchorKind::TopLeft
+                    | AnchorKind::TopRight
+                    | AnchorKind::BottomRight
+                    | AnchorKind::BottomLeft => {
+                        let new_w = (lx.abs() * 2.0 / s).max(16.0);
+                        let new_h = (ly.abs() * 2.0 / s).max(16.0);
+                        if t.lock_aspect {
+                            let ratio = (new_w / bw.max(1.0))
+                                .max(new_h / bh.max(1.0))
+                                .clamp(0.01, 100.0);
+                            t.scale_x = ratio;
+                            t.scale_y = ratio;
+                        } else {
+                            t.set_pixel_width(new_w.round(), bw);
+                            t.set_pixel_height(new_h.round(), bh);
+                        }
+                    }
+                    AnchorKind::Left | AnchorKind::Right => {
+                        let new_w = (lx.abs() * 2.0 / s).max(16.0);
+                        t.set_pixel_width(new_w.round(), bw);
+                    }
+                    AnchorKind::Top | AnchorKind::Bottom => {
+                        let new_h = (ly.abs() * 2.0 / s).max(16.0);
+                        t.set_pixel_height(new_h.round(), bh);
+                    }
+                });
+                if matches!(phase, Phase::Up) {
+                    if let Some(drag) = self.viewer_drag.take() {
+                        self.remember(drag.before);
+                    }
+                }
+                tx.request_poll();
+            }
+        }
+    }
+    fn apply_still_duration(&mut self) {
+        match self.still_field.text.trim().parse::<f64>() {
+            Ok(secs) if secs.is_finite() && (0.1..=3600.0).contains(&secs) => {
+                self.still_duration = secs;
+                self.notice = format!("Default still duration set to {secs:.1} s");
+            }
+            _ => {
+                self.notice = "Still duration must be between 0.1 and 3600 seconds".into();
+            }
+        }
     }
     #[cfg(test)]
     fn split(&mut self) {
@@ -929,7 +1510,7 @@ fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::from_secs_f64(0.5 / s.timeline.fps()));
         }
     }
-    if let Some(id) = s.current_id() {
+    if let Some(id) = s.monitor {
         let target = s.source();
         if let Some(p) = s.previews.get_mut(&id) {
             let prior = (p.shown, p.error.is_some());
@@ -939,6 +1520,34 @@ fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
                 s.pause();
             }
         }
+        s.composite_active = false;
+    } else {
+        let playhead = s.timeline.playhead();
+        let rate = s.project.settings.rate;
+        let targets: Vec<(SourceId, Option<i64>)> = s
+            .project
+            .visible_layers(playhead)
+            .into_iter()
+            .filter_map(|(_, obj)| match &obj.kind {
+                ObjectKind::Video(p) => {
+                    let time = p.time(playhead - obj.start, rate);
+                    let frame = s.library.get(&p.source).map(|m| m.timing.frame(time));
+                    Some((p.source, frame))
+                }
+                _ => None,
+            })
+            .collect();
+        for (id, target) in targets {
+            if let Some(p) = s.previews.get_mut(&id) {
+                let prior = (p.shown, p.error.is_some());
+                p.update(target, s.playing);
+                changed |= prior != (p.shown, p.error.is_some());
+                if p.error.is_some() {
+                    s.pause();
+                }
+            }
+        }
+        changed |= s.update_composite();
     }
     let title = s.window_title();
     let dirty = s.is_dirty();
@@ -956,6 +1565,10 @@ fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
             s.autosave_now();
             s.last_autosave = now;
         }
+    }
+    if s.inspector_open && s.active_inspector_id() != s.inspector_target {
+        s.sync_inspector_fields();
+        changed = true;
     }
     std::mem::take(&mut s.edited)
         || changed
@@ -1017,7 +1630,9 @@ fn key(s: &mut Editor, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if event.key == Key::Escape {
-        if s.edit.gesture.is_some() {
+        if s.project_menu {
+            s.project_menu = false;
+        } else if s.edit.gesture.is_some() {
             s.cancel()
         } else if s.panel == Panel::Edit {
             s.show_panel(Panel::Monitor)
@@ -1040,6 +1655,7 @@ fn key(s: &mut Editor, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Right => s.step(1),
         Key::Text(t) if t == " " => s.toggle(),
         Key::Text(t) if t == "e" => s.show_panel(Panel::Edit),
+        Key::Text(t) if t == "t" => s.toggle_inspector(),
         Key::Text(t) if t == "+" || t == "=" => s.zoom(2.),
         Key::Text(t) if t == "-" => s.zoom(0.5),
         Key::Text(t) if t == "0" => {
@@ -1076,8 +1692,136 @@ fn on_close(s: &mut Editor, _: &mut Tx) {
     s.clear_autosave();
 }
 
-fn main() {
-    App::new(AppSpec {
+pub(crate) fn open_import_dialog(tx: &mut Tx) {
+    tx.open_files(
+        FileDialogOptions {
+            title: "Import media".into(),
+            ..Default::default()
+        },
+        |s: &mut Editor, result, _| match result {
+            Ok(Some(files)) => s.enqueue(files),
+            Ok(None) => {}
+            Err(e) => s.notice = e.to_string(),
+        },
+    );
+}
+
+fn native_menu_items() -> Vec<MenuItem<Editor>> {
+    let sc = |spec: &str| spec.parse().expect("valid shortcut");
+    vec![
+        // File menu
+        MenuItem::new("New project…", |s: &mut Editor, _| s.request_new())
+            .id("file.new")
+            .menu("File")
+            .key_equivalent(sc("cmd+n")),
+        MenuItem::new("Open…", |s: &mut Editor, tx| s.request_open(None, tx))
+            .id("file.open")
+            .menu("File")
+            .key_equivalent(sc("cmd+o")),
+        MenuItem::separator().menu("File"),
+        MenuItem::new("Save", |s: &mut Editor, tx| s.request_save(tx, false, None))
+            .id("file.save")
+            .menu("File")
+            .key_equivalent(sc("cmd+s")),
+        MenuItem::new("Save As…", |s: &mut Editor, tx| {
+            s.request_save(tx, true, None)
+        })
+        .id("file.save_as")
+        .menu("File")
+        .key_equivalent(sc("cmd+shift+s")),
+        MenuItem::separator().menu("File"),
+        MenuItem::new("Import media…", |s: &mut Editor, tx| {
+            s.project_menu = false;
+            open_import_dialog(tx);
+        })
+        .id("file.import")
+        .menu("File"),
+        // Edit menu
+        MenuItem::new("Undo", |s: &mut Editor, _| s.command(Action::Undo))
+            .id("edit.undo")
+            .menu("Edit")
+            .key_equivalent(sc("cmd+z")),
+        MenuItem::new("Redo", |s: &mut Editor, _| s.command(Action::Redo))
+            .id("edit.redo")
+            .menu("Edit")
+            .key_equivalent(sc("cmd+shift+z")),
+        MenuItem::separator().menu("Edit"),
+        MenuItem::new("Cut", |s: &mut Editor, _| s.command(Action::Cut))
+            .id("edit.cut")
+            .menu("Edit")
+            .key_equivalent(sc("cmd+x")),
+        MenuItem::new("Copy", |s: &mut Editor, _| s.command(Action::Copy))
+            .id("edit.copy")
+            .menu("Edit")
+            .key_equivalent(sc("cmd+c")),
+        MenuItem::new("Paste", |s: &mut Editor, _| s.command(Action::Paste))
+            .id("edit.paste")
+            .menu("Edit")
+            .key_equivalent(sc("cmd+v")),
+        MenuItem::new("Duplicate", |s: &mut Editor, _| {
+            s.command(Action::Duplicate)
+        })
+        .id("edit.duplicate")
+        .menu("Edit")
+        .key_equivalent(sc("cmd+d")),
+        MenuItem::separator().menu("Edit"),
+        MenuItem::new("Delete", |s: &mut Editor, _| s.command(Action::Delete))
+            .id("edit.delete")
+            .menu("Edit"),
+        MenuItem::new("Ripple delete", |s: &mut Editor, _| {
+            s.command(Action::Ripple)
+        })
+        .id("edit.ripple")
+        .menu("Edit"),
+        MenuItem::new("Split at playhead", |s: &mut Editor, _| {
+            s.command(Action::Split)
+        })
+        .id("edit.split")
+        .menu("Edit"),
+        MenuItem::separator().menu("Edit"),
+        MenuItem::new("Group", |s: &mut Editor, _| s.command(Action::Group))
+            .id("edit.group")
+            .menu("Edit")
+            .key_equivalent(sc("cmd+g")),
+        MenuItem::new("Ungroup", |s: &mut Editor, _| s.command(Action::Ungroup))
+            .id("edit.ungroup")
+            .menu("Edit")
+            .key_equivalent(sc("cmd+shift+g")),
+        MenuItem::new("Select all", |s: &mut Editor, _| s.command(Action::All))
+            .id("edit.all")
+            .menu("Edit")
+            .key_equivalent(sc("cmd+a")),
+        MenuItem::new("Clear selection", |s: &mut Editor, _| {
+            s.command(Action::Clear)
+        })
+        .id("edit.clear")
+        .menu("Edit"),
+        // View menu
+        MenuItem::new("Tracks", |s: &mut Editor, _| s.show_panel(Panel::Tracks))
+            .id("view.tracks")
+            .menu("View"),
+        MenuItem::new("Object Parameters", |s: &mut Editor, _| {
+            s.toggle_inspector()
+        })
+        .id("view.inspector")
+        .menu("View"),
+        MenuItem::separator().menu("View"),
+        MenuItem::new("Fit sequence", |s: &mut Editor, _| {
+            s.timeline.fit_content(12.);
+        })
+        .id("view.fit")
+        .menu("View"),
+        MenuItem::new("Zoom in", |s: &mut Editor, _| s.zoom(2.))
+            .id("view.zoom_in")
+            .menu("View"),
+        MenuItem::new("Zoom out", |s: &mut Editor, _| s.zoom(0.5))
+            .id("view.zoom_out")
+            .menu("View"),
+    ]
+}
+
+fn build_app() -> App<Editor> {
+    let mut app = App::new(AppSpec {
         min_size: Some((800., 540.)),
         setup: Some(setup),
         poll: Some(poll),
@@ -1086,8 +1830,15 @@ fn main() {
     })
     .on_close_request(close_request)
     .on_quit_request(quit_request)
-    .on_close(on_close)
-    .run();
+    .on_close(on_close);
+    for item in native_menu_items() {
+        app = app.menu_item(item);
+    }
+    app
+}
+
+fn main() {
+    build_app().run();
 }
 
 #[cfg(test)]
@@ -1201,6 +1952,7 @@ mod tests {
     pub(super) fn media(fps: i32, count: i64) -> Media {
         Media {
             path: format!("video-{fps}.mp4").into(),
+            kind: MediaKind::Video,
             stream: 0,
             format: "mpeg4".into(),
             settings: Settings {
@@ -1348,6 +2100,8 @@ mod tests {
             },
         );
         rt.frame(0.);
+        rt.click("project");
+        rt.frame(0.01);
         rt.click("import");
         rt.frame(0.02);
         assert!(rt.file_dialog_multiple());

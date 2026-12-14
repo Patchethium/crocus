@@ -1,0 +1,468 @@
+use crate::{
+    compositor::{self, FitMode, ImageFrame, Transform},
+    editing::Action,
+    media::{Media, MediaKind, Timing},
+    project::Settings,
+    ui, Editor,
+};
+use rune::{Env, Runtime, TextEdit, Tx};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "crocus-comp-{tag}-{}-{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_ffmpeg(args: &[&str]) {
+    let out = Command::new("ffmpeg")
+        .args(args)
+        .output()
+        .expect("ffmpeg must be installed for tests");
+    assert!(
+        out.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn px(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * w + x) * 4) as usize;
+    [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+}
+
+#[test]
+fn png_with_transparency_and_jpeg_decode_cleanly() {
+    let dir = TempDir::new("decode");
+    let png_path = dir.path().join("logo.png");
+    let jpg_path = dir.path().join("photo.jpg");
+
+    // Generate a 64x32 RGBA PNG: left half opaque red, right half fully transparent.
+    run_ffmpeg(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red@1.0:s=64x32:d=1,format=rgba,geq=r='if(lt(X,32),255,0)':g='0':b='0':a='if(lt(X,32),255,0)'",
+        "-frames:v",
+        "1",
+        png_path.to_str().unwrap(),
+    ]);
+    // Generate a 64x32 JPEG: solid blue.
+    run_ffmpeg(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=64x32:d=1",
+        "-frames:v",
+        "1",
+        jpg_path.to_str().unwrap(),
+    ]);
+
+    assert!(compositor::is_image_file(&png_path));
+    assert!(compositor::is_image_file(&jpg_path));
+
+    let (png, png_fmt) = compositor::decode_image(&png_path).unwrap();
+    assert_eq!((png.width, png.height), (64, 32));
+    assert_eq!(png_fmt, "png");
+    // Left side opaque red (BGRA: [0, 0, 255, 255])
+    let left = px(&png.bgra, 64, 8, 16);
+    assert!(left[2] > 240 && left[0] < 10 && left[3] == 255, "{left:?}");
+    // Right side fully transparent (a == 0)
+    let right = px(&png.bgra, 64, 48, 16);
+    assert_eq!(right[3], 0, "{right:?}");
+
+    let (jpg, _) = compositor::decode_image(&jpg_path).unwrap();
+    assert_eq!((jpg.width, jpg.height), (64, 32));
+    let center = px(&jpg.bgra, 64, 32, 16);
+    assert!(
+        center[0] > 200 && center[2] < 30 && center[3] == 255,
+        "{center:?}"
+    );
+}
+
+#[test]
+fn compositing_layers_transforms_opacity_rotation_fit_and_fill() {
+    // 40x20 green background (2:1 aspect ratio)
+    let mut bg = ImageFrame {
+        width: 40,
+        height: 20,
+        bgra: vec![0; 40 * 20 * 4],
+    };
+    for p in bg.bgra.chunks_exact_mut(4) {
+        p.copy_from_slice(&[0, 200, 0, 255]);
+    }
+    // 20x20 red square overlay with left half opaque, right half transparent
+    let mut fg = ImageFrame {
+        width: 20,
+        height: 20,
+        bgra: vec![0; 20 * 20 * 4],
+    };
+    for y in 0..20 {
+        for x in 0..20 {
+            let i = (y * 20 + x) * 4;
+            if x < 10 {
+                fg.bgra[i..i + 4].copy_from_slice(&[0, 0, 200, 255]);
+            }
+        }
+    }
+
+    // 1. Fit vs Fill on a 40x40 square canvas with 40x20 (2:1) background
+    let fit_out = compositor::composite(40, 40, &[(&bg, Transform::default())]);
+    // Top row (y=2) is letterbox black; center (y=20) is green
+    assert_eq!(px(&fit_out, 40, 20, 2), [0, 0, 0, 255]);
+    assert_eq!(px(&fit_out, 40, 20, 20), [0, 200, 0, 255]);
+
+    let fill_t = Transform {
+        fit: FitMode::Fill,
+        ..Default::default()
+    };
+    let fill_out = compositor::composite(40, 40, &[(&bg, fill_t)]);
+    // Fill covers the top row too!
+    assert_eq!(px(&fill_out, 40, 20, 2), [0, 200, 0, 255]);
+
+    // 2. Multi-layer with transparency + 50% opacity + position offset
+    let overlay_t = Transform {
+        x: 0.0,
+        y: 0.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        lock_aspect: true,
+        rotation: 0.0,
+        opacity: 0.5,
+        fit: FitMode::Fit,
+    };
+    let out = compositor::composite(40, 20, &[(&bg, Transform::default()), (&fg, overlay_t)]);
+    // Left half of centered 20x20 overlay (x=14, y=10) blends 50% red (200) over green (200)
+    let blended = px(&out, 40, 14, 10);
+    assert!((blended[1] as i32 - 100).abs() <= 2, "{blended:?}");
+    assert!((blended[2] as i32 - 100).abs() <= 2, "{blended:?}");
+    // Right half of overlay (x=25, y=10) is transparent -> pure green background
+    assert_eq!(px(&out, 40, 25, 10), [0, 200, 0, 255]);
+    // Outside overlay (x=4, y=10) -> pure green background
+    assert_eq!(px(&out, 40, 4, 10), [0, 200, 0, 255]);
+
+    // 3. 90-degree rotation turns left-half red into top-half red
+    let rot_t = Transform {
+        rotation: 90.0,
+        ..Default::default()
+    };
+    let rot_out = compositor::composite(40, 20, &[(&bg, Transform::default()), (&fg, rot_t)]);
+    // Top half of centered 20x20 (x=20, y=5) is now red
+    assert_eq!(px(&rot_out, 40, 20, 5), [0, 0, 200, 255]);
+    // Bottom half of centered 20x20 (x=20, y=15) is transparent -> green
+    assert_eq!(px(&rot_out, 40, 20, 15), [0, 200, 0, 255]);
+}
+
+#[test]
+fn still_default_duration_and_stretching_both_edges() {
+    let mut editor = Editor::new();
+    editor.still_field = TextEdit::new("2.5");
+    editor.apply_still_duration();
+    assert_eq!(editor.still_duration, 2.5);
+
+    let still = Media {
+        path: "logo.png".into(),
+        kind: MediaKind::Image,
+        stream: 0,
+        format: "png".into(),
+        settings: Settings {
+            width: 320,
+            height: 180,
+            rate: (30, 1),
+            audio: 48000,
+        },
+        timing: Timing::new(vec![0], (1, 30), 1, (30, 1)),
+        cursor: 0,
+        first: 0,
+        end: 1,
+    };
+    let id = editor.import(still);
+    editor.timeline.set_playhead(30);
+    editor.place(id, false);
+    assert_eq!(editor.project.track("base").objects.len(), 1);
+    let obj = &editor.project.track("base").objects[0];
+    assert_eq!((obj.start, obj.duration), (30, 75));
+
+    // Stretch left edge earlier (from 30 to 10 -> duration 95) and right edge later (duration 200)
+    let mut snap = editor.snapshot();
+    snap.tracks[1].objects[0].start = 10;
+    snap.tracks[1].objects[0].duration = 95;
+    assert!(editor.validate(&snap).is_ok());
+    editor.commit(snap);
+
+    let mut snap = editor.snapshot();
+    snap.tracks[1].objects[0].duration = 200;
+    assert!(editor.validate(&snap).is_ok());
+    editor.commit(snap);
+
+    let stretched = &editor.project.track("base").objects[0];
+    assert_eq!((stretched.start, stretched.duration), (10, 200));
+}
+
+#[test]
+fn roadmap_verify_transparent_logo_over_video_cut_and_photo_in_gap_survives_save_reopen() {
+    let dir = TempDir::new("verify-m4");
+    let video_path = dir.path().join("clip.mp4");
+    let logo_path = dir.path().join("logo.png");
+    let photo_path = dir.path().join("photo.jpg");
+
+    run_ffmpeg(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=160x90:r=30:d=1",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        "libx264",
+        "-g",
+        "10",
+        video_path.to_str().unwrap(),
+    ]);
+    run_ffmpeg(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red@1.0:s=80x45:d=1,format=rgba,geq=r='if(lt(X,40),255,0)':g='0':b='0':a='if(lt(X,40),255,0)'",
+        "-frames:v",
+        "1",
+        logo_path.to_str().unwrap(),
+    ]);
+    run_ffmpeg(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=green:s=160x90:d=1",
+        "-frames:v",
+        "1",
+        photo_path.to_str().unwrap(),
+    ]);
+
+    let mut editor = Editor::new();
+    editor.wake = Some(std::sync::Arc::new(|| {}));
+    editor.enqueue([video_path.clone(), logo_path.clone(), photo_path.clone()]);
+
+    let drain = |ed: &mut Editor| {
+        let mut tx = Tx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ed.opening.is_some() || !ed.queue.is_empty() {
+            ed.update_import(&mut tx);
+            assert!(std::time::Instant::now() < deadline, "import timed out");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    drain(&mut editor);
+    assert_eq!(editor.library.len(), 3);
+
+    let (vid_id, logo_id, photo_id) = (
+        crate::project::SourceId(1),
+        crate::project::SourceId(2),
+        crate::project::SourceId(3),
+    );
+    assert_eq!(editor.library[&vid_id].kind, MediaKind::Video);
+    assert_eq!(editor.library[&logo_id].kind, MediaKind::Image);
+    assert_eq!(editor.library[&photo_id].kind, MediaKind::Image);
+
+    // Place video [0, 30), split at 10, move right half to [20, 40) -> gap [10, 20)
+    editor.place(vid_id, false);
+    editor.timeline.set_playhead(10);
+    editor.command(Action::Split);
+    let right_id = editor.project.track("base").objects[1].id.clone();
+    editor
+        .project
+        .move_object("base", "base", &right_id, 20, 20, 0);
+    editor.sync_object("base", 1);
+
+    // Place full-frame photo in the gap [10, 20) on Track 1 (base)
+    editor.still_duration = 10.0 / 30.0;
+    editor.timeline.set_playhead(10);
+    editor.place(photo_id, false);
+
+    // Place transparent logo over the cut [5, 25) on Track 2 (upper)
+    editor.select_track("upper".into());
+    editor.still_duration = 20.0 / 30.0;
+    editor.timeline.set_playhead(5);
+    editor.place(logo_id, false);
+
+    // Edit logo width/height, position & opacity through the Object Parameters sidebar
+    let logo_obj_id = editor.project.track("upper").objects[0].id.clone();
+    editor.select([logo_obj_id.clone()].into());
+    editor.toggle_inspector();
+    assert!(editor.inspector_open);
+    // Base size of 80x45 on 160x90 canvas in Fit mode is 160x90 -> setting width to 80 gives 0.5x scale (80x45)
+    editor.inspector_fields[0] = TextEdit::new("80");
+    editor.inspector_fields[2] = TextEdit::new("12");
+    editor.inspector_fields[3] = TextEdit::new("-8");
+    editor.inspector_fields[4] = TextEdit::new("0");
+    editor.inspector_fields[5] = TextEdit::new("80");
+    editor.apply_inspector();
+
+    let project_path = dir.path().join("composite.crocus");
+    assert!(editor.save_to(project_path.clone()));
+
+    // Reopen in a fresh Editor and verify first/last visible frames + saved transform
+    let mut reopened = Editor::new();
+    reopened.wake = Some(std::sync::Arc::new(|| {}));
+    assert!(reopened.open_project_file(project_path));
+    drain(&mut reopened);
+
+    let saved_logo = &reopened.project.track("upper").objects[0];
+    assert_eq!((saved_logo.start, saved_logo.duration), (5, 20));
+    let saved_t = Transform::from_effects(&saved_logo.effects);
+    assert_eq!(saved_t.x, 12.0);
+    assert_eq!(saved_t.y, -8.0);
+    assert!((saved_t.scale_x - 0.5).abs() < 1e-6);
+    assert!((saved_t.scale_y - 0.5).abs() < 1e-6);
+    assert_eq!(saved_t.opacity, 0.8);
+    assert_eq!(saved_t.fit, FitMode::Fit);
+
+    // Check first and last visible frames of the logo [5, 25) and photo [10, 20)
+    assert_eq!(reopened.project.visible_layers(4).len(), 1); // video only
+    assert_eq!(reopened.project.visible_layers(5).len(), 2); // logo + video (first logo frame)
+    assert_eq!(reopened.project.visible_layers(9).len(), 2); // logo + video (last frame before gap)
+    assert_eq!(reopened.project.visible_layers(10).len(), 2); // logo + photo (first photo frame)
+    assert_eq!(reopened.project.visible_layers(19).len(), 2); // logo + photo (last photo frame)
+    assert_eq!(reopened.project.visible_layers(20).len(), 2); // logo + video (after gap)
+    assert_eq!(reopened.project.visible_layers(24).len(), 2); // logo + video (last logo frame)
+    assert_eq!(reopened.project.visible_layers(25).len(), 1); // video only (after logo)
+
+    // Verify Object Parameters sidebar + chain button + sliders + viewer anchors render in Rune Runtime
+    let mut rt = Runtime::new(
+        reopened,
+        ui::view,
+        (1120., 760.),
+        Env {
+            system_dark: true,
+            scale: 1.,
+        },
+    );
+    rt.frame(0.);
+    rt.click("layer");
+    rt.frame(0.05);
+    assert!(rt.find("inspector-panel").is_some());
+    assert!(rt.find("lock-aspect").is_some());
+    assert!(rt.find("slider-width").is_some());
+    assert!(rt.find("slider-height").is_some());
+    assert!(rt.find("fit-mode").is_some());
+    assert!(rt.find("fill-mode").is_some());
+    rt.click("close-inspector");
+    rt.frame(0.10);
+    assert!(rt.find("inspector-panel").is_none());
+    assert!(rt.find("monitor").is_some());
+}
+
+#[test]
+fn width_height_chain_lock_sliders_and_on_screen_anchor_drag() {
+    let mut editor = Editor::new();
+    let still = Media {
+        path: "card.png".into(),
+        kind: MediaKind::Image,
+        stream: 0,
+        format: "png".into(),
+        settings: Settings {
+            width: 1920,
+            height: 1080,
+            rate: (30, 1),
+            audio: 48000,
+        },
+        timing: Timing::new(vec![0], (1, 30), 1, (30, 1)),
+        cursor: 0,
+        first: 0,
+        end: 1,
+    };
+    let id = editor.import(still);
+    editor.place(id, false);
+    editor.toggle_inspector();
+
+    let mut rt = Runtime::new(
+        editor,
+        ui::view,
+        (1120., 760.),
+        Env {
+            system_dark: true,
+            scale: 1.,
+        },
+    );
+    rt.frame(0.);
+
+    // 1. Aspect ratio locked by default: stepping width scales height proportionally (16:9).
+    rt.click("w-dec");
+    rt.frame(0.02);
+    let (_, _, t_locked, _, (pw, ph)) = rt.state.inspector_info().unwrap();
+    assert!(t_locked.lock_aspect);
+    assert!((pw - 1910.0).abs() < 1.0, "pw={pw}");
+    assert!((ph - 1074.375).abs() < 1.0, "ph={ph}");
+
+    // 2. Click chain button to unlock aspect ratio: changing width leaves height unchanged!
+    rt.click("lock-aspect");
+    rt.frame(0.04);
+    rt.state.step_layer_width(-200.0);
+    let (_, _, t_free, _, (pw2, ph2)) = rt.state.inspector_info().unwrap();
+    assert!(!t_free.lock_aspect);
+    assert!((pw2 - 1710.0).abs() < 1.0, "pw2={pw2}");
+    assert!(
+        (ph2 - ph).abs() < 1.0,
+        "height must remain unchanged when unlocked: {ph2} vs {ph}"
+    );
+
+    // 3. Drag the opacity slider to ~50%
+    let (sx, sy) = rt.find("slider-opacity").unwrap();
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.06);
+    let (_, _, t_slider, _, _) = rt.state.inspector_info().unwrap();
+    assert!(
+        (t_slider.opacity - 0.5).abs() <= 0.05,
+        "opacity={}",
+        t_slider.opacity
+    );
+
+    // 4. Undo reverts the entire slider drag as one action
+    rt.state.command(Action::Undo);
+    let (_, _, t_undone, _, _) = rt.state.inspector_info().unwrap();
+    assert!((t_undone.opacity - 1.0).abs() < 1e-6);
+
+    // 5. On-screen anchor drag: move center by (+20, +10) screen pixels and verify x/y changed
+    let before_xy = (t_undone.x, t_undone.y);
+    let mut tx = Tx::default();
+    let vw = 480.0f32;
+    let vh = 270.0f32;
+    for (phase, x, y) in [
+        (rune::Phase::Down, vw * 0.5, vh * 0.5),
+        (rune::Phase::Move, vw * 0.5 + 20.0, vh * 0.5 + 10.0),
+        (rune::Phase::Up, vw * 0.5 + 20.0, vh * 0.5 + 10.0),
+    ] {
+        rt.state.viewer_drag_at(vw, vh, phase, x, y, &mut tx);
+    }
+    let (_, _, t_moved, _, _) = rt.state.inspector_info().unwrap();
+    assert!(t_moved.x > before_xy.0 + 70.0, "x={}", t_moved.x);
+    assert!(t_moved.y > before_xy.1 + 35.0, "y={}", t_moved.y);
+}

@@ -14,7 +14,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Clone)]
 pub struct Snapshot {
     pub tracks: Vec<Track>,
-    markers: Vec<i64>,
+    pub markers: Vec<i64>,
     pub selected: Selection,
     track: String,
     pub at: i64,
@@ -509,6 +509,19 @@ impl Editor {
     }
     pub fn excerpt(&mut self, id: SourceId, start: i64) -> Object {
         let media = &self.library[&id];
+        if media.kind == crate::media::MediaKind::Image {
+            let duration = (self.still_duration * self.project.settings.fps())
+                .round()
+                .max(1.0) as i64;
+            return Object {
+                id: format!("clip-{}", self.id()),
+                group: None,
+                start,
+                duration,
+                kind: ObjectKind::Image { source: id },
+                effects: vec![],
+            };
+        }
         let duration = media
             .timing
             .length(media.first, media.end, self.project.settings.rate);

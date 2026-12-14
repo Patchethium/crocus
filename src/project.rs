@@ -45,15 +45,24 @@ impl Project {
             .find(|t| t.id == id)
             .expect("unknown track")
     }
+    pub fn visible_layers(&self, frame: i64) -> Vec<(&Track, &Object)> {
+        self.tracks
+            .iter()
+            .filter(|t| !t.hidden)
+            .filter_map(|t| {
+                t.objects
+                    .iter()
+                    .find(|o| {
+                        o.start <= frame
+                            && frame < o.end()
+                            && !matches!(o.kind, ObjectKind::Audio(_))
+                    })
+                    .map(|o| (t, o))
+            })
+            .collect()
+    }
     pub fn visible(&self, frame: i64) -> Option<(&Track, &Object)> {
-        self.tracks.iter().filter(|t| !t.hidden).find_map(|t| {
-            t.objects
-                .iter()
-                .find(|o| {
-                    o.start <= frame && frame < o.end() && !matches!(o.kind, ObjectKind::Audio(_))
-                })
-                .map(|o| (t, o))
-        })
+        self.visible_layers(frame).into_iter().next()
     }
     #[cfg(test)]
     pub fn move_object(

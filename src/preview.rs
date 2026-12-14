@@ -1,5 +1,6 @@
 use crate::{
-    media::{Media, Timing},
+    compositor::{self, ImageFrame},
+    media::{Media, MediaKind, Timing},
     project::Settings,
     video::{Progress, Video},
 };
@@ -45,7 +46,7 @@ impl Input {
 }
 
 enum Event {
-    Opened(Media, ByteFrame),
+    Opened(Media, ByteFrame, Option<Arc<ImageFrame>>),
     Frame(i64, ByteFrame),
     Failed(String),
 }
@@ -56,6 +57,7 @@ pub struct Preview {
     pub progress: Arc<Progress>,
     pub shown: Option<i64>,
     pub size: (u32, u32),
+    pub last_frame: Option<Arc<ImageFrame>>,
     pub error: Option<String>,
     pub opening: &'static str,
     requests: Sender<i64>,
@@ -78,6 +80,38 @@ fn decode(
     };
     ff::init()?;
     if progress.cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if compositor::is_image_file(&path) {
+        let (frame, format) = compositor::decode_image(&path)?;
+        let thumb_bytes = compositor::thumbnail_bgra(&frame);
+        let thumb = ByteFrame {
+            width: 96,
+            height: 54,
+            format: Format::Bgra,
+            color: Default::default(),
+            planes: [thumb_bytes, Vec::new()],
+        };
+        let timing = Timing::new(vec![0], (1, 30), 1, (30, 1));
+        let media = Media {
+            path,
+            kind: MediaKind::Image,
+            stream: 0,
+            format,
+            settings: Settings {
+                width: frame.width,
+                height: frame.height,
+                rate: (30, 1),
+                audio: 48000,
+            },
+            end: 1,
+            timing,
+            cursor: 0,
+            first: 0,
+        };
+        send(Event::Opened(media, thumb, Some(Arc::new(frame))));
+        // Keep the request channel open so the worker stays alive cleanly.
+        for _ in requests {}
         return Ok(());
     }
     let mut video = Video::index(&path, progress.clone())?;
@@ -139,6 +173,7 @@ fn decode(
     send(Event::Opened(
         Media {
             path,
+            kind: MediaKind::Video,
             stream,
             format,
             settings: Settings {
@@ -153,6 +188,7 @@ fn decode(
             first: 0,
         },
         thumb,
+        None,
     ));
     for n in requests {
         let frame = video.seek(n)?;
@@ -183,6 +219,7 @@ impl Drop for Preview {
 impl Preview {
     pub fn start(input: Input, wake: Waker) -> Self {
         let opening = match &input {
+            Input::File(path) if compositor::is_image_file(path) => "Opening image…",
             Input::File(_) => "Opening video…",
             #[cfg(debug_assertions)]
             Input::Sample => "Preparing Big Buck Bunny… First use downloads 276 MB.",
@@ -211,6 +248,7 @@ impl Preview {
             surface: NativeSurface::new(),
             shown: None,
             size: (0, 0),
+            last_frame: None,
             error: None,
             opening,
             thumbnail: NativeSurface::new(),
@@ -247,15 +285,36 @@ impl Preview {
         }
         self.pending = false;
         match event {
-            Ok(Event::Opened(media, thumb)) => {
+            Ok(Event::Opened(media, thumb, still)) => {
                 if let Err(e) = self.thumbnail.push_bytes(thumb, 1) {
                     self.error = Some(e);
                     return None;
+                }
+                if let Some(frame) = still {
+                    self.size = (frame.width, frame.height);
+                    let byte_frame = ByteFrame {
+                        width: frame.width,
+                        height: frame.height,
+                        format: Format::Bgra,
+                        color: Default::default(),
+                        planes: [frame.bgra.clone(), Vec::new()],
+                    };
+                    self.last_frame = Some(frame);
+                    self.serial += 1;
+                    match self.surface.push_bytes(byte_frame, self.serial) {
+                        Ok(()) => self.shown = Some(0),
+                        Err(err) => self.error = Some(err),
+                    }
                 }
                 return Some(media);
             }
             Ok(Event::Frame(n, frame)) if target == Some(n) || playing => {
                 self.size = (frame.width, frame.height);
+                self.last_frame = Some(Arc::new(ImageFrame {
+                    width: frame.width,
+                    height: frame.height,
+                    bgra: frame.planes[0].clone(),
+                }));
                 self.serial += 1;
                 match self.surface.push_bytes(frame, self.serial) {
                     Ok(()) => self.shown = Some(n),
@@ -288,6 +347,7 @@ mod tests {
             surface: NativeSurface::new(),
             shown: None,
             size: (0, 0),
+            last_frame: None,
             error: None,
             opening: "",
             thumbnail: NativeSurface::new(),
