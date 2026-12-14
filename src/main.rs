@@ -8,13 +8,21 @@ mod preview;
 mod project;
 #[cfg(debug_assertions)]
 mod sample;
+mod storage;
+#[cfg(test)]
+mod storage_tests;
 mod ui;
 mod video;
 
 use preview::{Input, Preview};
-use rune::{AppSpec, Key, KeyEvent, Tx, Waker};
-use rune_kit_core::{TimelineClip, TimelineState, TimelineTrack};
-use std::{path::PathBuf, time::Duration};
+use rune::{
+    App, AppSpec, CloseResponse, FileDialogOptions, Key, KeyEvent, QuitResponse, Tx, Waker,
+};
+use rune_kit_core::{TimelineClip, TimelineMarker, TimelineState, TimelineTrack};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use editing::{Action, Editing};
 use media::Media;
@@ -24,6 +32,8 @@ use project::{
 use rune::TextEdit;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+const AUTOSAVE_INTERVAL_SECS: f64 = 15.0;
+
 #[derive(PartialEq, Eq)]
 enum Panel {
     Monitor,
@@ -31,10 +41,27 @@ enum Panel {
     Tracks,
     Edit,
 }
+#[derive(Clone, PartialEq, Eq)]
+enum PendingIntent {
+    Close,
+    Quit,
+    Open(Option<PathBuf>),
+    New,
+}
+struct RecoveryOffer {
+    path: PathBuf,
+    data: storage::RecoveryData,
+}
+struct QueueItem {
+    input: Input,
+    place: bool,
+    target: Option<SourceId>,
+}
 struct Import {
     name: String,
     preview: Preview,
     place: bool,
+    target: Option<SourceId>,
 }
 fn lane(track: &Track) -> TimelineTrack {
     let mut lane = TimelineTrack::new(track.id.clone(), track.name.clone())
@@ -46,15 +73,26 @@ fn lane(track: &Track) -> TimelineTrack {
 struct Editor {
     edit: Editing,
     project: Project,
+    saved_state: Project,
+    recovered: bool,
+    project_path: Option<PathBuf>,
+    unsaved_prompt: Option<PendingIntent>,
+    recovery_offer: Option<RecoveryOffer>,
+    autosave_path: Option<PathBuf>,
+    last_autosave: f64,
+    last_autosaved_project: Option<Project>,
+    last_title: String,
+    last_dirty: bool,
     fields: [TextEdit; 4],
     configured: bool,
     panel: Panel,
     notice: String,
     next_id: u64,
     library: BTreeMap<SourceId, Media>,
+    offline: BTreeMap<SourceId, String>,
 
     previews: HashMap<SourceId, Preview>,
-    queue: VecDeque<(Input, bool)>,
+    queue: VecDeque<QueueItem>,
     opening: Option<Import>,
     monitor: Option<SourceId>,
     track: String,
@@ -77,7 +115,17 @@ impl Editor {
             timeline.add_track(lane(t));
         }
         Self {
+            saved_state: project.clone(),
             project,
+            recovered: false,
+            project_path: None,
+            unsaved_prompt: None,
+            recovery_offer: None,
+            autosave_path: None,
+            last_autosave: 0.0,
+            last_autosaved_project: None,
+            last_title: String::from("Crocus"),
+            last_dirty: false,
             edit: Editing::default(),
             fields: Settings::default().fields(),
             configured: false,
@@ -85,6 +133,7 @@ impl Editor {
             notice: String::new(),
             next_id: 1,
             library: BTreeMap::new(),
+            offline: BTreeMap::new(),
 
             previews: HashMap::new(),
             queue: VecDeque::new(),
@@ -100,14 +149,51 @@ impl Editor {
             clock: None,
         }
     }
+    fn is_dirty(&self) -> bool {
+        self.recovered || self.project != self.saved_state
+    }
+    fn project_title(&self) -> String {
+        self.project_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".into())
+    }
+    fn window_title(&self) -> String {
+        let dirty = self.is_dirty();
+        match (&self.project_path, dirty) {
+            (Some(_), true) => format!("Crocus — {} •", self.project_title()),
+            (Some(_), false) => format!("Crocus — {}", self.project_title()),
+            (None, true) => "Crocus — Untitled •".into(),
+            (None, false) => "Crocus".into(),
+        }
+    }
+    fn source_name(&self, id: SourceId) -> String {
+        if let Some(m) = self.library.get(&id) {
+            return m.name();
+        }
+        if let Some(src) = self.project.sources.get(&id) {
+            if let Some(name) = src.path.file_name() {
+                return name.to_string_lossy().into_owned();
+            }
+        }
+        String::from(id)
+    }
+    fn is_source_loading(&self, id: SourceId) -> bool {
+        self.opening.as_ref().is_some_and(|j| j.target == Some(id))
+            || self.queue.iter().any(|q| q.target == Some(id))
+    }
     fn id(&mut self) -> u64 {
         let n = self.next_id;
         self.next_id += 1;
         n
     }
     fn enqueue(&mut self, files: impl IntoIterator<Item = PathBuf>) {
-        self.queue
-            .extend(files.into_iter().map(|p| (Input::File(p), false)));
+        self.queue.extend(files.into_iter().map(|p| QueueItem {
+            input: Input::File(p),
+            place: false,
+            target: None,
+        }));
         self.start_next();
     }
     fn start_next(&mut self) {
@@ -117,11 +203,12 @@ impl Editor {
         let Some(wake) = self.wake.clone() else {
             return;
         };
-        if let Some((input, place)) = self.queue.pop_front() {
+        if let Some(item) = self.queue.pop_front() {
             self.opening = Some(Import {
-                name: input.name().to_owned(),
-                preview: Preview::start(input, wake),
-                place,
+                name: item.input.name().to_owned(),
+                preview: Preview::start(item.input, wake),
+                place: item.place,
+                target: item.target,
             });
         }
     }
@@ -143,29 +230,385 @@ impl Editor {
         self.library.insert(id, media);
         id
     }
+    fn resync_source(&mut self, id: SourceId) {
+        let updates: Vec<(String, usize)> = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| {
+                t.objects
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, o)| match &o.kind {
+                        ObjectKind::Video(p) | ObjectKind::Audio(p) => p.source == id,
+                        ObjectKind::Image { source } => *source == id,
+                        _ => false,
+                    })
+                    .map(move |(i, _)| (t.id.clone(), i))
+            })
+            .collect();
+        for (track_id, index) in updates {
+            self.sync_object(&track_id, index);
+        }
+    }
+    fn relink_source(&mut self, id: SourceId, new_path: PathBuf) {
+        if let Some(src) = self.project.sources.get_mut(&id) {
+            src.path = new_path.clone();
+        } else {
+            return;
+        }
+        self.offline.remove(&id);
+        self.library.remove(&id);
+        self.previews.remove(&id);
+        self.notice.clear();
+        if !new_path.is_file() {
+            self.offline
+                .insert(id, format!("Missing file: {}", new_path.display()));
+            self.resync_source(id);
+            return;
+        }
+        self.queue.push_back(QueueItem {
+            input: Input::File(new_path),
+            place: false,
+            target: Some(id),
+        });
+        self.resync_source(id);
+        self.start_next();
+    }
+    fn relink_folder(&mut self, folder: &Path) -> usize {
+        let offline_ids: Vec<SourceId> = self.offline.keys().copied().collect();
+        let mut matched = 0usize;
+        for id in offline_ids {
+            let Some(file_name) = self
+                .project
+                .sources
+                .get(&id)
+                .and_then(|s| s.path.file_name())
+                .map(|n| n.to_os_string())
+            else {
+                continue;
+            };
+            let direct = folder.join(&file_name);
+            let found = if direct.is_file() {
+                Some(direct)
+            } else {
+                std::fs::read_dir(folder).ok().and_then(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .find_map(|sub| {
+                            let candidate = sub.join(&file_name);
+                            candidate.is_file().then_some(candidate)
+                        })
+                })
+            };
+            if let Some(new_path) = found {
+                self.relink_source(id, new_path);
+                matched += 1;
+            }
+        }
+        if matched == 0 {
+            self.notice = "No matching offline media found in that folder".into();
+        } else {
+            self.notice = format!("Relinking {matched} media source(s)…");
+        }
+        matched
+    }
     fn update_import(&mut self, tx: &mut Tx) -> bool {
         let Some(job) = &mut self.opening else {
             return false;
         };
         let opened = job.preview.update(None, false);
         if let Some(error) = &job.preview.error {
-            self.notice = format!("{}: {error}", job.name);
-            self.opening = None;
+            let err = error.clone();
+            let job = self.opening.take().unwrap();
+            if let Some(target) = job.target {
+                self.offline.insert(target, err.clone());
+                self.resync_source(target);
+            }
+            self.notice = format!("{}: {err}", job.name);
         } else if let Some(media) = opened {
             let job = self.opening.take().unwrap();
-            let id = self.import(media);
-            self.previews.insert(id, job.preview);
-            if job.place && self.timeline.clips().is_empty() && self.edit.pending.is_none() {
-                self.place(id, false);
-            } else if self.timeline.clips().is_empty() && self.monitor.is_none() {
-                self.monitor = Some(id);
-            }
+            let id = if let Some(target) = job.target {
+                self.offline.remove(&target);
+                if let Some(src) = self.project.sources.get_mut(&target) {
+                    src.path = media.path.clone();
+                }
+                self.library.insert(target, media);
+                self.previews.insert(target, job.preview);
+                self.resync_source(target);
+                target
+            } else {
+                let id = self.import(media);
+                self.previews.insert(id, job.preview);
+                if job.place && self.timeline.clips().is_empty() && self.edit.pending.is_none() {
+                    self.place(id, false);
+                } else if self.timeline.clips().is_empty() && self.monitor.is_none() {
+                    self.monitor = Some(id);
+                }
+                id
+            };
+            let _ = id;
         } else {
             tx.wake_after(Duration::from_millis(150));
             return true;
         }
         self.start_next();
         true
+    }
+    fn save_to(&mut self, path: PathBuf) -> bool {
+        match storage::save_project(&self.project, &path) {
+            Ok(()) => {
+                self.project_path = Some(path);
+                self.saved_state = self.project.clone();
+                self.recovered = false;
+                self.clear_autosave();
+                self.notice = format!("Saved {}", self.project_title());
+                true
+            }
+            Err(err) => {
+                self.notice = err;
+                false
+            }
+        }
+    }
+    fn project_dialog_opts(&self, title: &str, save: bool) -> FileDialogOptions {
+        FileDialogOptions {
+            title: title.into(),
+            directory: self
+                .project_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf),
+            file_name: save.then(|| {
+                self.project_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "project.crocus".into())
+            }),
+            filters: vec![("Crocus Project".into(), vec!["crocus".into()])],
+            ..Default::default()
+        }
+    }
+    fn request_save(&mut self, tx: &mut Tx, save_as: bool, then: Option<PendingIntent>) {
+        self.pause();
+        self.unsaved_prompt = None;
+        if !save_as {
+            if let Some(path) = self.project_path.clone() {
+                if self.save_to(path) {
+                    if let Some(intent) = then {
+                        self.run_intent(intent, tx);
+                    }
+                }
+                return;
+            }
+        }
+        let opts = self.project_dialog_opts("Save project", true);
+        tx.save_file(opts, move |s: &mut Editor, result, tx| match result {
+            Ok(Some(path)) => {
+                if s.save_to(path) {
+                    if let Some(intent) = then.clone() {
+                        s.run_intent(intent, tx);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => s.notice = e.to_string(),
+        });
+    }
+    fn load_from_project(&mut self, project: Project, path: Option<PathBuf>, recovered: bool) {
+        self.pause();
+        self.edit = Editing::default();
+        self.timeline = Self::new().timeline;
+        self.library.clear();
+        self.previews.clear();
+        self.offline.clear();
+        self.queue.clear();
+        self.opening = None;
+        self.monitor = None;
+        self.confirm = false;
+        self.unsaved_prompt = None;
+        self.panel = Panel::Monitor;
+        self.notice.clear();
+
+        self.next_id = storage::next_free_id(&project);
+        self.project = project;
+        self.configured = true;
+        self.project_path = path;
+        self.recovered = recovered;
+        self.saved_state = if recovered {
+            Project::default()
+        } else {
+            self.project.clone()
+        };
+        self.fields = self.project.settings.fields();
+        self.timeline.set_fps(self.project.settings.fps());
+
+        // Rebuild timeline tracks, markers and objects.
+        for t in self.timeline.tracks().to_vec() {
+            self.timeline.remove_track(&t.id);
+        }
+        for &frame in &self.project.markers {
+            self.timeline.add_marker(
+                TimelineMarker::new(format!("mark-{frame}"), frame).label(format!("{frame}")),
+            );
+        }
+        for index in 0..self.project.tracks.len() {
+            let track = &self.project.tracks[index];
+            self.timeline.add_track(lane(track));
+            let id = track.id.clone();
+            for i in 0..track.objects.len() {
+                self.sync_object(&id, i);
+            }
+        }
+        self.select_track(self.project.tracks[0].id.clone());
+        self.timeline.set_playhead(0);
+        self.timeline.fit_content(12.);
+
+        let sources: Vec<(SourceId, PathBuf)> = self
+            .project
+            .sources
+            .iter()
+            .map(|(&id, s)| (id, s.path.clone()))
+            .collect();
+        for (id, src_path) in sources {
+            if !src_path.is_file() {
+                self.offline
+                    .insert(id, format!("Missing file: {}", src_path.display()));
+                self.resync_source(id);
+            } else {
+                self.queue.push_back(QueueItem {
+                    input: Input::File(src_path),
+                    place: false,
+                    target: Some(id),
+                });
+            }
+        }
+        self.start_next();
+        if !self.offline.is_empty() {
+            self.notice = format!(
+                "{} offline media source(s) — use Relink in the Media bin",
+                self.offline.len()
+            );
+        }
+        self.edited = true;
+    }
+    fn open_project_file(&mut self, path: PathBuf) -> bool {
+        match storage::load_project(&path) {
+            Ok(project) => {
+                self.load_from_project(project, Some(path), false);
+                self.clear_autosave();
+                true
+            }
+            Err(err) => {
+                self.notice = err;
+                false
+            }
+        }
+    }
+    fn request_open(&mut self, path: Option<PathBuf>, tx: &mut Tx) {
+        self.pause();
+        if self.is_dirty() {
+            self.unsaved_prompt = Some(PendingIntent::Open(path));
+            return;
+        }
+        self.run_intent(PendingIntent::Open(path), tx);
+    }
+    fn request_new(&mut self) {
+        self.pause();
+        if self.is_dirty() {
+            self.unsaved_prompt = Some(PendingIntent::New);
+            return;
+        }
+        self.show_panel(Panel::Project);
+    }
+    fn run_intent(&mut self, intent: PendingIntent, tx: &mut Tx) {
+        self.unsaved_prompt = None;
+        match intent {
+            PendingIntent::Close => {
+                self.clear_autosave();
+                self.saved_state = self.project.clone();
+                self.recovered = false;
+                tx.close_window();
+            }
+            PendingIntent::Quit => {
+                self.clear_autosave();
+                self.saved_state = self.project.clone();
+                self.recovered = false;
+                tx.quit();
+            }
+            PendingIntent::New => {
+                self.show_panel(Panel::Project);
+            }
+            PendingIntent::Open(Some(path)) => {
+                self.open_project_file(path);
+            }
+            PendingIntent::Open(None) => {
+                let opts = self.project_dialog_opts("Open project", false);
+                tx.open_file(opts, |s: &mut Editor, result, _| match result {
+                    Ok(Some(path)) => {
+                        s.open_project_file(path);
+                    }
+                    Ok(None) => {}
+                    Err(e) => s.notice = e.to_string(),
+                });
+            }
+        }
+    }
+    fn drop_paths(&mut self, files: Vec<PathBuf>, tx: &mut Tx) {
+        let mut project_file = None;
+        let mut media_files = Vec::new();
+        for path in files {
+            if project_file.is_none() && storage::is_project_file(&path) {
+                project_file = Some(path);
+            } else {
+                media_files.push(path);
+            }
+        }
+        if let Some(path) = project_file {
+            self.request_open(Some(path), tx);
+        }
+        if !media_files.is_empty() {
+            self.enqueue(media_files);
+        }
+    }
+    fn autosave_now(&mut self) {
+        let Some(path) = self.autosave_path.clone() else {
+            return;
+        };
+        if !self.is_dirty() {
+            return;
+        }
+        if self.last_autosaved_project.as_ref() == Some(&self.project) {
+            return;
+        }
+        if storage::write_autosave(&path, self.project_path.as_deref(), &self.project).is_ok() {
+            self.last_autosaved_project = Some(self.project.clone());
+        }
+    }
+    fn clear_autosave(&mut self) {
+        if let Some(path) = &self.autosave_path {
+            storage::remove_autosave(path);
+        }
+        self.last_autosaved_project = None;
+    }
+    fn accept_recovery(&mut self) {
+        if let Some(offer) = self.recovery_offer.take() {
+            storage::remove_autosave(&offer.path);
+            self.load_from_project(offer.data.project, offer.data.project_path, true);
+            if self.offline.is_empty() {
+                self.notice =
+                    "Recovered unsaved session — save your project to keep changes".into();
+            }
+        }
+    }
+    fn discard_recovery(&mut self) {
+        if let Some(offer) = self.recovery_offer.take() {
+            storage::remove_autosave(&offer.path);
+            self.notice.clear();
+        }
     }
     fn show_panel(&mut self, panel: Panel) {
         self.pause();
@@ -180,7 +623,7 @@ impl Editor {
             self.notice = "Check dimensions, fps (e.g. 30000/1001) and sample rate in Hz".into();
             return;
         };
-        if !self.timeline.clips().is_empty() && !self.confirm {
+        if (!self.timeline.clips().is_empty() || self.is_dirty()) && !self.confirm {
             self.confirm = true;
             return;
         }
@@ -193,6 +636,10 @@ impl Editor {
         };
         self.project.settings = settings;
         self.configured = true;
+        self.project_path = None;
+        self.recovered = false;
+        self.saved_state = self.project.clone();
+        self.clear_autosave();
         self.timeline.set_fps(settings.fps());
         self.track = "base".into();
         self.monitor = None;
@@ -274,25 +721,40 @@ impl Editor {
         let mut clip = TimelineClip::new(o.id.clone(), track, o.start, o.duration);
         let (name, color) = match &o.kind {
             ObjectKind::Video(p) | ObjectKind::Audio(p) => {
-                let media = &self.library[&p.source];
-                let unit = frame_time(1, self.project.settings.rate) * p.speed;
-                let before = (p.source_start / unit).floor().to_integer() as i64;
-                let after = ((media.timing.time(media.timing.count()) - p.source_start) / unit)
-                    .ceil()
-                    .to_integer() as i64;
-                clip = clip.source_in(before).source_length(before + after);
-                (
-                    media.name(),
-                    if matches!(o.kind, ObjectKind::Audio(_)) {
-                        0xf1bd76
-                    } else if before == 0 {
-                        0xa898ff
+                if let Some(media) = self.library.get(&p.source) {
+                    let unit = frame_time(1, self.project.settings.rate) * p.speed;
+                    let before = (p.source_start / unit).floor().to_integer() as i64;
+                    let after = ((media.timing.time(media.timing.count()) - p.source_start) / unit)
+                        .ceil()
+                        .to_integer() as i64;
+                    clip = clip.source_in(before).source_length(before + after);
+                    (
+                        media.name(),
+                        if matches!(o.kind, ObjectKind::Audio(_)) {
+                            0xf1bd76
+                        } else if before == 0 {
+                            0xa898ff
+                        } else {
+                            0x5edaca
+                        },
+                    )
+                } else {
+                    let label = self.source_name(p.source);
+                    if self.offline.contains_key(&p.source) {
+                        (format!("[Offline] {label}"), 0xb44c5c)
                     } else {
-                        0x5edaca
-                    },
-                )
+                        (format!("[Loading] {label}"), 0x676a7e)
+                    }
+                }
             }
-            ObjectKind::Image { source } => (self.library[source].name(), 0x79b5fa),
+            ObjectKind::Image { source } => {
+                let label = self.source_name(*source);
+                if self.offline.contains_key(source) {
+                    (format!("[Offline] {label}"), 0xb44c5c)
+                } else {
+                    (label, 0x79b5fa)
+                }
+            }
             ObjectKind::Text { content } => (content.clone(), 0xf8a5d0),
             ObjectKind::Shape { geometry, .. } => (geometry.clone(), 0x94d7af),
             ObjectKind::Adjustment => ("Adjustment".into(), 0x9eacbe),
@@ -325,7 +787,7 @@ impl Editor {
     }
     fn source(&self) -> Option<i64> {
         if let Some(id) = self.monitor {
-            return Some(self.library[&id].cursor);
+            return Some(self.library.get(&id)?.cursor);
         }
         let (_, object) = self.active()?;
         let ObjectKind::Video(p) = &object.kind else {
@@ -335,7 +797,7 @@ impl Editor {
             self.timeline.playhead() - object.start,
             self.project.settings.rate,
         );
-        Some(self.library[&p.source].timing.frame(time))
+        Some(self.library.get(&p.source)?.timing.frame(time))
     }
     #[cfg(test)]
     fn split(&mut self) {
@@ -393,14 +855,41 @@ impl Editor {
 
 fn setup(s: &mut Editor, wake: Waker) {
     s.wake = Some(wake);
-    let path = rune::extra_args().first().map(PathBuf::from).or_else(|| {
+    let headless = std::env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap" | "--tree" | "--script" | "--strip" | "--trace" | "--video"
+        )
+    });
+    let explicit_autosave = std::env::var_os("CROCUS_AUTOSAVE_DIR").is_some_and(|v| !v.is_empty());
+    if !headless || explicit_autosave {
+        let dir = storage::autosave_dir();
+        let session = format!("{}", std::process::id());
+        let mine = storage::session_autosave_path(&dir, &session);
+        if let Some((path, data)) = storage::find_latest_recovery(&dir, Some(&mine)) {
+            s.recovery_offer = Some(RecoveryOffer { path, data });
+        }
+        s.autosave_path = Some(mine);
+    }
+    let extra = rune::extra_args();
+    if let Some(first) = extra.first().map(PathBuf::from) {
+        if storage::is_project_file(&first) {
+            s.open_project_file(first);
+            return;
+        }
+    }
+    let path = extra.first().map(PathBuf::from).or_else(|| {
         std::env::var_os("CROCUS_VIDEO")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
     });
     if let Some(input) = Input::initial(path) {
-        s.queue.push_back((input, true));
-        s.enqueue(rune::extra_args().iter().skip(1).map(PathBuf::from));
+        s.queue.push_back(QueueItem {
+            input,
+            place: true,
+            target: None,
+        });
+        s.enqueue(extra.iter().skip(1).map(PathBuf::from));
     }
 }
 
@@ -409,21 +898,25 @@ fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
     let before = s.timeline.playhead();
     let playing = s.playing;
     if let Some(id) = s.monitor {
-        let m = s.library.get_mut(&id).unwrap();
-        if playing {
-            let (start, anchor) = *s.clock.get_or_insert((now, m.cursor));
-            let elapsed = now - start + m.timing.seconds(anchor);
-            let mut frame = m.cursor;
-            while frame + 1 < m.timing.count() && m.timing.seconds(frame + 1) <= elapsed {
-                frame += 1;
+        if let Some(m) = s.library.get_mut(&id) {
+            if playing {
+                let (start, anchor) = *s.clock.get_or_insert((now, m.cursor));
+                let elapsed = now - start + m.timing.seconds(anchor);
+                let mut frame = m.cursor;
+                while frame + 1 < m.timing.count() && m.timing.seconds(frame + 1) <= elapsed {
+                    frame += 1;
+                }
+                changed |= m.cursor != frame;
+                m.cursor = frame;
+                if elapsed >= m.timing.seconds(m.timing.count()) {
+                    s.pause()
+                } else {
+                    tx.wake_after(Duration::from_millis(8));
+                }
             }
-            changed |= m.cursor != frame;
-            m.cursor = frame;
-            if elapsed >= m.timing.seconds(m.timing.count()) {
-                s.pause()
-            } else {
-                tx.wake_after(Duration::from_millis(8));
-            }
+        } else {
+            s.monitor = None;
+            s.pause();
         }
     } else if playing {
         let (start, frame) = *s.clock.get_or_insert((now, before));
@@ -447,13 +940,50 @@ fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    let title = s.window_title();
+    let dirty = s.is_dirty();
+    if title != s.last_title {
+        s.last_title = title.clone();
+        tx.set_title(title);
+    }
+    if dirty != s.last_dirty {
+        s.last_dirty = dirty;
+        tx.set_document_edited(dirty);
+        tx.set_represented_file(s.project_path.clone());
+    }
+    if dirty && s.autosave_path.is_some() {
+        if now - s.last_autosave >= AUTOSAVE_INTERVAL_SECS {
+            s.autosave_now();
+            s.last_autosave = now;
+        }
+    }
     std::mem::take(&mut s.edited)
         || changed
         || before != s.timeline.playhead()
         || playing != s.playing
 }
 
-fn key(s: &mut Editor, event: &KeyEvent, _: &mut Tx) -> bool {
+fn command_char(event: &KeyEvent) -> Option<char> {
+    match &event.key {
+        Key::Command(c) => Some(c.to_ascii_lowercase()),
+        Key::Text(t) if event.mods.ctrl || event.mods.cmd => {
+            t.chars().next().map(|c| c.to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+fn key(s: &mut Editor, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.unsaved_prompt.is_some() {
+        if event.key == Key::Escape {
+            s.unsaved_prompt = None;
+            return true;
+        }
+        return false;
+    }
+    if s.recovery_offer.is_some() {
+        return false;
+    }
     if s.edit.pending.is_some() {
         match event.key {
             Key::Escape => s.cancel(),
@@ -461,6 +991,23 @@ fn key(s: &mut Editor, event: &KeyEvent, _: &mut Tx) -> bool {
             _ => return false,
         }
         return true;
+    }
+    if let Some(c) = command_char(event) {
+        match c {
+            's' => {
+                s.request_save(tx, event.mods.shift, None);
+                return true;
+            }
+            'o' => {
+                s.request_open(None, tx);
+                return true;
+            }
+            'n' => {
+                s.request_new();
+                return true;
+            }
+            _ => {}
+        }
     }
     if s.panel != Panel::Monitor && s.panel != Panel::Edit {
         if event.key == Key::Escape {
@@ -503,14 +1050,44 @@ fn key(s: &mut Editor, event: &KeyEvent, _: &mut Tx) -> bool {
     true
 }
 
+fn close_request(s: &mut Editor, _: &mut Tx) -> CloseResponse {
+    if s.is_dirty() {
+        s.pause();
+        s.unsaved_prompt = Some(PendingIntent::Close);
+        CloseResponse::Defer
+    } else {
+        s.clear_autosave();
+        CloseResponse::Close
+    }
+}
+
+fn quit_request(s: &mut Editor, _: &mut Tx) -> QuitResponse {
+    if s.is_dirty() {
+        s.pause();
+        s.unsaved_prompt = Some(PendingIntent::Quit);
+        QuitResponse::Defer
+    } else {
+        s.clear_autosave();
+        QuitResponse::Quit
+    }
+}
+
+fn on_close(s: &mut Editor, _: &mut Tx) {
+    s.clear_autosave();
+}
+
 fn main() {
-    rune::run(AppSpec {
+    App::new(AppSpec {
         min_size: Some((800., 540.)),
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(key),
         ..AppSpec::new("Crocus", (1120., 760.), Editor::new, ui::view)
-    });
+    })
+    .on_close_request(close_request)
+    .on_quit_request(quit_request)
+    .on_close(on_close)
+    .run();
 }
 
 #[cfg(test)]
@@ -786,9 +1363,9 @@ mod tests {
             rt.state
                 .queue
                 .iter()
-                .map(|(input, place)| {
-                    assert!(!place);
-                    input.name()
+                .map(|item| {
+                    assert!(!item.place);
+                    item.input.name()
                 })
                 .collect::<Vec<_>>(),
             ["first.mp4", "second.mp4", "third.mkv", "fourth.mov"]

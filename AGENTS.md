@@ -12,8 +12,10 @@ for the project license. The README specifies GPLv2 or later.
   unrelated local changes, including untracked files.
 - The main Cargo package builds the Rune editor. Projects start with two video tracks.
   Import videos into the media bin and place excerpts on editable tracks.
-  Closing the app discards edits. Audio playback, persistence, export, effects,
-  scripting and compositing beyond track priority are unfinished.
+  Projects save and reopen as versioned `.crocus` JSON files with atomic writes,
+  relative media paths, offline relinking, unsaved-change prompts and autosave
+  recovery. Audio playback, export, effects, scripting and compositing beyond
+  track priority are unfinished.
 - The source of truth for current behavior is the code and its tests. Keep the
   README, roadmap, this guide and the headless script consistent when changing
   input handling, editing semantics or controls.
@@ -69,6 +71,8 @@ submodules, and the parent repository records their commit IDs.
 | File | Responsibility |
 | --- | --- |
 | [src/project.rs](src/project.rs) | Versioned document, nested tracks, typed objects, rational playback and effects. See [schema](docs/PROJECT.md) |
+| [src/storage.rs](src/storage.rs) | `.crocus` file validation, migration hook, relative paths, atomic saves and crash recovery |
+| [src/storage_tests.rs](src/storage_tests.rs) | Persistence, validation, atomic failure, autosave recovery, unsaved prompt and relink tests |
 | [src/media.rs](src/media.rs) | Runtime bin metadata, presentation timestamps and settings fields |
 | [src/main.rs](src/main.rs) | Rune AppSpec, Editor, playback clock, import queue and track management |
 | [src/editing.rs](src/editing.rs) | Edit commands, clipboard, placement review, validation and timeline history |

@@ -15,8 +15,9 @@ in suggested delivery order. Each milestone ends with a way to verify it.
 - [x] Move and trim clips across video tracks. Split the top clip at the playhead.
 - [x] Show the upper video where clips overlap and black where all visible tracks are empty.
 
-Edits currently last for one session. See the [README](../README.md) for
-controls and the [agent guide](../AGENTS.md) for implementation details.
+- [x] Save, reopen and recover `.crocus` projects with relative paths, atomic writes and offline media relinking.
+
+See the [README](../README.md) for controls and the [agent guide](../AGENTS.md) for implementation details.
 
 ## 1. Project setup and media import
 
@@ -69,16 +70,16 @@ and redo to the final state. Check clip IDs, timing and locked tracks.
 
 ## 3. Save, reopen and recover projects
 
-- [ ] Add Open, Save and Save As to New project. Track unsaved changes and prompt
+- [x] Add Open, Save and Save As to New project. Track unsaved changes and prompt
       before closing or replacing a modified project.
-- [ ] Save and reopen the [versioned project document](PROJECT.md) with its
+- [x] Save and reopen the [versioned project document](PROJECT.md) with its
       ordered tracks, typed objects, media references and effect stacks.
       Keep decoder indexes, thumbnails and playback buffers out of the file.
-- [ ] Resolve relative media paths when possible. Show missing media as
+- [x] Resolve relative media paths when possible. Show missing media as
       offline clips and allow relinking without losing edits.
-- [ ] Write saves atomically. Preserve the last good project on failure.
+- [x] Write saves atomically. Preserve the last good project on failure.
       Add autosave and offer recovery after an interrupted session.
-- [ ] Validate files on open and give actionable errors for damaged or
+- [x] Validate files on open and give actionable errors for damaged or
       unsupported versions. Add migration tests as the format evolves.
 
 **Verify** by reopening a saved sequence in a fresh process, moving its

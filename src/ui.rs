@@ -1,4 +1,4 @@
-use crate::{editing::Action, Editor, Panel};
+use crate::{editing::Action, Editor, Panel, PendingIntent};
 use rune::{canvas, col, el, row, text, Color, Cx, El, Shape, SurfaceFit, TextStyle};
 use rune::{text_input, FileDialogOptions, ScrollSpec, TextEdit, Tx};
 use rune_kit_core::{format_timecode, Kit, Timeline};
@@ -56,8 +56,9 @@ fn placement_review(s: &Editor, next: &crate::editing::Snapshot, w: f32, h: f32)
             for o in changed {
                 let name = match &o.kind {
                     crate::ObjectKind::Video(p) | crate::ObjectKind::Audio(p) => {
-                        s.library[&p.source].name()
+                        s.source_name(p.source)
                     }
+                    crate::ObjectKind::Image { source } => s.source_name(*source),
                     _ => o.id.clone(),
                 };
                 list = list.child(
@@ -197,7 +198,7 @@ fn button(key: &'static str, title: &'static str, action: fn(&mut Editor)) -> El
         .role("button")
         .focusable(true)
         .h(29.)
-        .px(12.)
+        .px(11.)
         .radius(6.)
         .fill(Color::srgb(0x2a2b34))
         .hover(Color::srgb(0x414352))
@@ -207,6 +208,146 @@ fn button(key: &'static str, title: &'static str, action: fn(&mut Editor)) -> El
             action(s)
         })
         .child(label(title, 12., 500., 0xe5e5ee))
+}
+fn tx_button(key: &'static str, title: &'static str, action: fn(&mut Editor, &mut Tx)) -> El {
+    el().key(key)
+        .label(title)
+        .role("button")
+        .focusable(true)
+        .h(29.)
+        .px(11.)
+        .radius(6.)
+        .fill(Color::srgb(0x2a2b34))
+        .hover(Color::srgb(0x414352))
+        .center()
+        .on_press(move |s: &mut Editor, tx: &mut Tx| {
+            tx.instant();
+            action(s, tx)
+        })
+        .child(label(title, 12., 500., 0xe5e5ee))
+}
+fn unsaved_prompt_view(s: &Editor, intent: &PendingIntent) -> El {
+    let verb = match intent {
+        PendingIntent::Close => "closing",
+        PendingIntent::Quit => "quitting",
+        PendingIntent::Open(_) => "opening another project",
+        PendingIntent::New => "creating a new project",
+    };
+    let save_intent = intent.clone();
+    let discard_intent = intent.clone();
+    col()
+        .key("unsaved-prompt")
+        .gap(16.)
+        .child(label("Unsaved changes", 20., 600., 0xeeeaff))
+        .child(label(
+            format!("Save changes to \"{}\" before {verb}?", s.project_title()),
+            13.,
+            500.,
+            0xc4c6d4,
+        ))
+        .child(
+            row()
+                .gap(8.)
+                .child(
+                    el().key("prompt-save")
+                        .label("Save")
+                        .role("button")
+                        .focusable(true)
+                        .h(32.)
+                        .px(14.)
+                        .radius(6.)
+                        .fill(Color::srgb(0xbca9ff))
+                        .hover(Color::srgb(0xd0c2ff))
+                        .center()
+                        .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                            tx.instant();
+                            s.request_save(tx, false, Some(save_intent.clone()));
+                        })
+                        .child(label("Save", 12., 600., 0x1d1434)),
+                )
+                .child(
+                    el().key("prompt-discard")
+                        .label("Discard")
+                        .role("button")
+                        .focusable(true)
+                        .h(32.)
+                        .px(14.)
+                        .radius(6.)
+                        .fill(Color::srgb(0x522933))
+                        .hover(Color::srgb(0x6b3441))
+                        .center()
+                        .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                            tx.instant();
+                            s.run_intent(discard_intent.clone(), tx);
+                        })
+                        .child(label("Discard", 12., 500., 0xffd7df)),
+                )
+                .child(
+                    button("prompt-cancel", "Cancel", |s| {
+                        s.unsaved_prompt = None;
+                    })
+                    .h(32.),
+                ),
+        )
+}
+fn recovery_view(s: &Editor) -> El {
+    let offer = s.recovery_offer.as_ref().unwrap();
+    let name = offer
+        .data
+        .project_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Untitled project".into());
+    let tracks = offer.data.project.tracks.len();
+    let clips: usize = offer
+        .data
+        .project
+        .tracks
+        .iter()
+        .map(|t| t.objects.len())
+        .sum();
+    let track_word = if tracks == 1 { "track" } else { "tracks" };
+    let clip_word = if clips == 1 { "object" } else { "objects" };
+    col()
+        .key("recovery-panel")
+        .gap(16.)
+        .child(label("Recover interrupted session", 20., 600., 0xeeeaff))
+        .child(label(
+            format!(
+                "An autosave for \"{name}\" was found ({tracks} {track_word}, {clips} {clip_word})."
+            ),
+            13.,
+            500.,
+            0xc4c6d4,
+        ))
+        .child(
+            row()
+                .gap(8.)
+                .child(
+                    el().key("recover-accept")
+                        .label("Recover session")
+                        .role("button")
+                        .focusable(true)
+                        .h(32.)
+                        .px(14.)
+                        .radius(6.)
+                        .fill(Color::srgb(0xbca9ff))
+                        .hover(Color::srgb(0xd0c2ff))
+                        .center()
+                        .on_press(|s: &mut Editor, tx: &mut Tx| {
+                            tx.instant();
+                            s.accept_recovery();
+                        })
+                        .child(label("Recover session", 12., 600., 0x1d1434)),
+                )
+                .child(
+                    button("recover-discard", "Discard autosave", |s| {
+                        s.discard_recovery();
+                    })
+                    .h(32.),
+                ),
+        )
 }
 fn play(playing: bool) -> El {
     let ink = Color::srgb(0x1a1230);
@@ -386,58 +527,139 @@ fn tracks(s: &Editor, h: f32) -> El {
     row().gap(24.).items_center().child(list).child(actions)
 }
 fn bin(s: &Editor, h: f32) -> El {
+    let has_offline = !s.offline.is_empty();
+    let list_h = h - 42. - if has_offline { 36. } else { 0. };
     let mut list = col()
         .w(250.)
-        .h(h - 42.)
+        .h(list_h)
         .gap(4.)
         .scroll(ScrollSpec::default());
-    for (&id, m) in &s.library {
-        let mut thumb = el().size(72., 42.).fill(Color::srgb(0x101119));
-        if let Some(p) = s.previews.get(&id) {
-            thumb = thumb.native_surface(&p.thumbnail, SurfaceFit::Fit);
+    for (&id, _src) in &s.project.sources {
+        if let Some(m) = s.library.get(&id) {
+            let mut thumb = el().size(72., 42.).fill(Color::srgb(0x101119));
+            if let Some(p) = s.previews.get(&id) {
+                thumb = thumb.native_surface(&p.thumbnail, SurfaceFit::Fit);
+            }
+            let meta = format!(
+                "{} × {}   {:.2} fps",
+                m.settings.width,
+                m.settings.height,
+                m.settings.fps()
+            );
+            let desc = format!(
+                "{}   •   {:.2} s",
+                m.format,
+                m.timing.seconds(m.timing.count())
+            );
+            list = list.child(
+                row()
+                    .key(format!("media-{}", id.0))
+                    .label(m.name())
+                    .role("button")
+                    .h(70.)
+                    .px(8.)
+                    .gap(9.)
+                    .items_center()
+                    .radius(6.)
+                    .fill(Color::srgb(if s.monitor == Some(id) {
+                        0x3c3658
+                    } else {
+                        0x22232e
+                    }))
+                    .hover(Color::srgb(0x343643))
+                    .on_drag(move |s: &mut Editor, d, tx| s.bin_drag(id, d, tx))
+                    .child(thumb)
+                    .child(
+                        col()
+                            .gap(3.)
+                            .child(label(short(&m.name(), 21), 12., 600., 0xf1efff))
+                            .child(label(meta, 11., 500., 0xbbbdca))
+                            .child(label(desc, 11., 500., 0xbbbdca)),
+                    ),
+            );
+        } else if s.offline.contains_key(&id) {
+            let name = s.source_name(id);
+            let title = format!("Relink {name}");
+            list = list.child(
+                row()
+                    .key(format!("media-{}", id.0))
+                    .h(70.)
+                    .px(8.)
+                    .gap(8.)
+                    .items_center()
+                    .radius(6.)
+                    .fill(Color::srgb(0x351e25))
+                    .child(
+                        el().size(58., 42.)
+                            .radius(4.)
+                            .fill(Color::srgb(0x5a2330))
+                            .center()
+                            .child(label("OFFLINE", 9., 700., 0xffc6d0)),
+                    )
+                    .child(
+                        col()
+                            .gap(3.)
+                            .grow(1.)
+                            .child(label(short(&name, 14), 12., 600., 0xffdfe5))
+                            .child(label("Missing file", 10., 500., 0xd89aa7)),
+                    )
+                    .child(
+                        el().key(format!("relink-{}", id.0))
+                            .label(title.clone())
+                            .role("button")
+                            .focusable(true)
+                            .h(26.)
+                            .px(8.)
+                            .radius(5.)
+                            .fill(Color::srgb(0x8e3a4c))
+                            .hover(Color::srgb(0xa8475c))
+                            .center()
+                            .on_press(move |_: &mut Editor, tx: &mut Tx| {
+                                tx.open_file(
+                                    FileDialogOptions {
+                                        title: title.clone(),
+                                        ..Default::default()
+                                    },
+                                    move |s: &mut Editor, result, _| match result {
+                                        Ok(Some(path)) => s.relink_source(id, path),
+                                        Ok(None) => {}
+                                        Err(e) => s.notice = e.to_string(),
+                                    },
+                                );
+                            })
+                            .child(label("Relink", 11., 600., 0xfff0f3)),
+                    ),
+            );
+        } else {
+            let name = s.source_name(id);
+            list = list.child(
+                row()
+                    .key(format!("media-{}", id.0))
+                    .h(70.)
+                    .px(8.)
+                    .gap(9.)
+                    .items_center()
+                    .radius(6.)
+                    .fill(Color::srgb(0x22232e))
+                    .child(
+                        el().size(72., 42.)
+                            .fill(Color::srgb(0x101119))
+                            .center()
+                            .child(label("…", 12., 600., 0x9b9db0)),
+                    )
+                    .child(
+                        col()
+                            .gap(3.)
+                            .child(label(short(&name, 20), 12., 600., 0xd4d5e3))
+                            .child(label("Loading…", 11., 500., 0x9b9db0)),
+                    ),
+            );
         }
-        let meta = format!(
-            "{} × {}   {:.2} fps",
-            m.settings.width,
-            m.settings.height,
-            m.settings.fps()
-        );
-        let desc = format!(
-            "{}   •   {:.2} s",
-            m.format,
-            m.timing.seconds(m.timing.count())
-        );
-        list = list.child(
-            row()
-                .key(format!("media-{}", id.0))
-                .label(m.name())
-                .role("button")
-                .h(70.)
-                .px(8.)
-                .gap(9.)
-                .items_center()
-                .radius(6.)
-                .fill(Color::srgb(if s.monitor == Some(id) {
-                    0x3c3658
-                } else {
-                    0x22232e
-                }))
-                .hover(Color::srgb(0x343643))
-                .on_drag(move |s: &mut Editor, d, tx| s.bin_drag(id, d, tx))
-                .child(thumb)
-                .child(
-                    col()
-                        .gap(3.)
-                        .child(label(short(&m.name(), 21), 12., 600., 0xf1efff))
-                        .child(label(meta, 11., 500., 0xbbbdca))
-                        .child(label(desc, 11., 500., 0xbbbdca)),
-                ),
-        );
     }
-    if s.library.is_empty() {
+    if s.project.sources.is_empty() {
         list = list.child(label("Drop videos or choose Import", 13., 500., 0xb5b7c5));
     }
-    col()
+    let mut panel = col()
         .w(272.)
         .h(h)
         .px(11.)
@@ -447,7 +669,7 @@ fn bin(s: &Editor, h: f32) -> El {
                 .h(42.)
                 .items_center()
                 .child(label(
-                    format!("Media   {}", s.library.len()),
+                    format!("Media   {}", s.project.sources.len()),
                     14.,
                     600.,
                     0xebe9fa,
@@ -457,8 +679,54 @@ fn bin(s: &Editor, h: f32) -> El {
                     s.pause();
                     s.monitor = None;
                 })),
-        )
-        .child(list)
+        );
+    if has_offline {
+        panel = panel.child(
+            row()
+                .h(32.)
+                .mb(4.)
+                .px(8.)
+                .radius(5.)
+                .items_center()
+                .fill(Color::srgb(0x3a2028))
+                .child(label(
+                    format!("{} offline", s.offline.len()),
+                    11.,
+                    600.,
+                    0xffb8c6,
+                ))
+                .child(el().grow(1.))
+                .child(
+                    el().key("relink-folder")
+                        .label("Relink folder")
+                        .role("button")
+                        .focusable(true)
+                        .h(22.)
+                        .px(8.)
+                        .radius(4.)
+                        .fill(Color::srgb(0x7e3444))
+                        .hover(Color::srgb(0x9a4154))
+                        .center()
+                        .on_press(|_: &mut Editor, tx: &mut Tx| {
+                            tx.open_folder(
+                                FileDialogOptions {
+                                    title: "Select moved media folder".into(),
+                                    ..Default::default()
+                                },
+                                |s: &mut Editor, result, _| match result {
+                                    Ok(Some(folder)) => {
+                                        s.relink_folder(&folder);
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => s.notice = e.to_string(),
+                                },
+                            );
+                        })
+                        .child(label("Relink folder…", 11., 600., 0xfff0f3)),
+                ),
+        );
+    }
+    panel.child(list)
 }
 fn monitor(s: &Editor, w: f32, h: f32) -> El {
     let width = w - 272.;
@@ -468,7 +736,52 @@ fn monitor(s: &Editor, w: f32, h: f32) -> El {
         .center()
         .fill(Color::srgb(0x090a0e));
     if let Some(id) = s.current_id() {
-        if let Some(p) = s.previews.get(&id) {
+        if let Some(err) = s.offline.get(&id) {
+            let name = s.source_name(id);
+            let title = format!("Relink {name}");
+            area = area.child(
+                col()
+                    .key("offline-banner")
+                    .gap(10.)
+                    .items_center()
+                    .child(label("Media offline", 18., 600., 0xff9aaa))
+                    .child(label(name, 14., 600., 0xf0eef8))
+                    .child(label(short(err, 64), 12., 500., 0xb8a3aa))
+                    .child(
+                        el().key("viewer-relink")
+                            .label("Relink file")
+                            .role("button")
+                            .focusable(true)
+                            .h(30.)
+                            .px(14.)
+                            .radius(6.)
+                            .fill(Color::srgb(0x8e3a4c))
+                            .hover(Color::srgb(0xa8475c))
+                            .center()
+                            .on_press(move |_: &mut Editor, tx: &mut Tx| {
+                                tx.open_file(
+                                    FileDialogOptions {
+                                        title: title.clone(),
+                                        ..Default::default()
+                                    },
+                                    move |s: &mut Editor, result, _| match result {
+                                        Ok(Some(path)) => s.relink_source(id, path),
+                                        Ok(None) => {}
+                                        Err(e) => s.notice = e.to_string(),
+                                    },
+                                );
+                            })
+                            .child(label("Relink file…", 12., 600., 0xfff0f3)),
+                    ),
+            );
+        } else if s.is_source_loading(id) && !s.library.contains_key(&id) {
+            area = area.child(label(
+                format!("Loading {}…", s.source_name(id)),
+                14.,
+                500.,
+                0xb5b7c5,
+            ));
+        } else if let Some(p) = s.previews.get(&id) {
             if let Some(e) = &p.error {
                 area = area.child(label(e.clone(), 13., 500., 0xff9999));
             } else if p.shown.is_some() {
@@ -497,7 +810,9 @@ fn monitor(s: &Editor, w: f32, h: f32) -> El {
     row().h(h).child(bin(s, h)).child(area)
 }
 fn source_controls(s: &Editor, id: crate::SourceId, w: f32) -> El {
-    let m = &s.library[&id];
+    let Some(m) = s.library.get(&id) else {
+        return el().key("source-controls-empty").h(54.);
+    };
     let count = m.timing.count();
     let width = w - 36.;
     let bar = el()
@@ -567,21 +882,28 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .h(48.)
         .w_full()
         .items_center()
-        .gap(12.)
-        .px(18.)
+        .gap(8.)
+        .px(16.)
         .fill(dark)
         .child(canvas(logo).size(24., 22.))
         .child(label("Crocus", 16., 600., 0xf3eeff))
         .child(el().w(1.).h(16.).fill(Color::srgb(0x41414c)))
-        .child(button("project", "New project", |s| {
-            s.show_panel(Panel::Project)
+        .child(button("project", "New", Editor::request_new))
+        .child(tx_button("open", "Open", |s, tx| s.request_open(None, tx)))
+        .child(tx_button(
+            "save",
+            if s.is_dirty() { "Save •" } else { "Save" },
+            |s, tx| s.request_save(tx, false, None),
+        ))
+        .child(tx_button("save-as", "Save As", |s, tx| {
+            s.request_save(tx, true, None)
         }))
         .child(
             el().key("import")
                 .label("Import videos")
                 .role("button")
                 .h(29.)
-                .px(13.)
+                .px(12.)
                 .center()
                 .radius(6.)
                 .fill(Color::srgb(0xbca9ff))
@@ -611,8 +933,8 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
             .child(label(
                 format!(
                     "{}  {}  {}%  (+{})",
-                    short(&job.name, 18),
-                    short(job.preview.opening, 23),
+                    short(&job.name, 16),
+                    short(job.preview.opening, 20),
                     percent,
                     s.queue.len()
                 ),
@@ -626,9 +948,18 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
             }));
     } else {
         let p = s.project.settings;
+        let doc = if s.project_path.is_some() || s.is_dirty() {
+            format!(
+                "{}{}   •   ",
+                short(&s.project_title(), 18),
+                if s.is_dirty() { " *" } else { "" }
+            )
+        } else {
+            String::new()
+        };
         header = header.child(label(
             format!(
-                "{} × {}    /    {:.3} fps    /    {} Hz",
+                "{doc}{} × {}  /  {:.3} fps  /  {} Hz",
                 p.width,
                 p.height,
                 p.fps(),
@@ -640,7 +971,17 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         ));
     }
     let preview_h = h - 48. - 54. - 44. - 148. - 30.;
-    let viewer = if let Some(next) = &s.edit.pending {
+    let viewer = if let Some(intent) = &s.unsaved_prompt {
+        el().key("unsaved-panel")
+            .size(w, preview_h)
+            .center()
+            .child(unsaved_prompt_view(s, intent))
+    } else if s.recovery_offer.is_some() {
+        el().key("recovery-overlay")
+            .size(w, preview_h)
+            .center()
+            .child(recovery_view(s))
+    } else if let Some(next) = &s.edit.pending {
         placement_review(s, next, w, preview_h)
     } else {
         match s.panel {
@@ -684,20 +1025,25 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .child(el().grow(1.))
         .child(el().w(182.).center().child(label(
             match (
+                s.current_id(),
                 s.source(),
                 s.current_id().and_then(|id| s.previews.get(&id)?.shown),
             ) {
-                (None, _) => "Gap".into(),
-                (Some(n), Some(shown)) if n == shown || s.playing => {
+                (Some(id), None, _) if s.offline.contains_key(&id) => "Media offline".into(),
+                (Some(id), None, _) if s.is_source_loading(id) => "Loading…".into(),
+                (_, None, _) => "Gap".into(),
+                (_, Some(n), Some(shown)) if n == shown || s.playing => {
                     format!("Source frame   {shown}")
                 }
-                (Some(n), _) => format!("Seeking   {n}"),
+                (_, Some(n), _) => format!("Seeking   {n}"),
             },
             13.,
             500.,
             0xdedee8,
         )));
-    let transport = if s.edit.pending.is_some() {
+    let transport = if s.unsaved_prompt.is_some() || s.recovery_offer.is_some() {
+        el().key("panel-spacer").h(54.)
+    } else if s.edit.pending.is_some() {
         row()
             .key("placement-review")
             .h(54.)
@@ -779,7 +1125,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .w_full()
         .h_full()
         .fill(dark)
-        .on_drop_files(|s: &mut Editor, files, _| s.enqueue(files.iter().cloned()))
+        .on_drop_files(|s: &mut Editor, files, tx| s.drop_paths(files.to_vec(), tx))
         .child(if s.edit.pending.is_some() {
             row().h(48.).px(18.).items_center().child(label(
                 format!(

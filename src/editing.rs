@@ -491,16 +491,16 @@ impl Editor {
                 }
                 end = o.end();
                 if let ObjectKind::Video(p) | ObjectKind::Audio(p) = &o.kind {
-                    let timing = &self
-                        .library
-                        .get(&p.source)
-                        .ok_or("Source is offline")?
-                        .timing;
-                    if p.source_start < Rational::from_integer(0)
-                        || p.time(o.duration - 1, self.project.settings.rate)
-                            >= timing.time(timing.count())
-                    {
+                    if p.source_start < Rational::from_integer(0) {
                         return Err("Trim exceeds available source frames");
+                    }
+                    if let Some(media) = self.library.get(&p.source) {
+                        let timing = &media.timing;
+                        if p.time(o.duration - 1, self.project.settings.rate)
+                            >= timing.time(timing.count())
+                        {
+                            return Err("Trim exceeds available source frames");
+                        }
                     }
                 }
             }

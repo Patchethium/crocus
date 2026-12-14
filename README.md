@@ -14,7 +14,8 @@ Wanna check where we are? Please refer to [ROADMAP.md](docs/ROADMAP.md).
 The Rune editor previews multiple videos on an editable stack of tracks. Move clips
 between tracks, drag their edges to trim, or split them at the playhead.
 The upper track takes priority where clips overlap. Gaps display black.
-Edits last for the session. Audio, saving and export are still in development.
+Save, reopen and recover `.crocus` projects with relative media paths and offline
+relinking. Audio, still images and export are still in development.
 
 - [x] Rune timeline with zoom, snapping and frame stepping
 - [ ] Cross-platform (Windows, macOS, Linux)
@@ -64,10 +65,17 @@ do not download the movie. Release builds exclude the sample loader.
 
 ### Project setup and import
 
-- Choose **New project** to set width, height, frame rate (for example
+- Choose **New** (`Ctrl+N`) to set width, height, frame rate (for example
   `30000/1001`) and audio sample rate in Hz. The first video sets the defaults
   unless you already created a project. **Match first video** restores those
   settings. Creating a project keeps the bin and asks before clearing clips.
+- Use **Open** (`Ctrl+O`), **Save** (`Ctrl+S`) and **Save As** (`Ctrl+Shift+S`)
+  to save and reopen `.crocus` projects (or pass a `.crocus` file on the command
+  line or drop it onto the window). Saves write atomically and store relative
+  media paths when possible. Missing media appears as offline clips that can be
+  relinked individually or via **Relink folder…** without losing edits. Unsaved
+  changes prompt before closing or replacing a project, and periodic autosaves
+  offer recovery after an interrupted session.
 - Click **Import** or drop multiple videos into the editor. **Cancel** skips
   the current import and lets the queue continue. BestSource reports progress
   during indexing. The first command-line video goes straight to the timeline.

@@ -1,9 +1,9 @@
 # Crocus project document, version 1
 
-[Project](../src/project.rs) is the editor's in-memory document. It has a
-Serde JSON representation for a future UTF-8 `.crocus` file. Save, reopen,
-validation of external files and migration belong to [milestone 3](ROADMAP.md).
-Closing the editor still discards the session.
+[Project](../src/project.rs) is the editor's in-memory document and the
+versioned UTF-8 JSON `.crocus` file format handled by
+[storage.rs](../src/storage.rs). Saves write atomically with relative media
+paths when possible, and opening validates schema, references and versions.
 
 The editor currently imports and renders video. The model also represents
 audio, images, text, shapes, adjustment objects and effects so they can share
