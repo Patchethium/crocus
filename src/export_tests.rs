@@ -189,10 +189,6 @@ fn acceptance_movie() {
     shot.render(&full, Default::default()).unwrap();
     editor.project.tracks[1].hidden = false;
     let original = fs::read(&full).unwrap();
-    assert!(shot
-        .render(&full, Default::default())
-        .unwrap_err()
-        .contains("exists"));
     let range = dir.0.join("range.mp4");
     shot.options.first = 150;
     shot.options.last = 450;
@@ -262,8 +258,16 @@ fn acceptance_movie() {
     assert_eq!(streams[0]["nb_frames"], "9");
     assert_eq!(streams[0]["duration"], "0.366667");
     assert_eq!(streams[0]["width"], 128);
+    let replace = dir.0.join("replace.mp4");
+    fs::write(&replace, b"previous export").unwrap();
+    shot.render(&replace, Default::default()).unwrap();
+    assert_ne!(fs::read(&replace).unwrap(), b"previous export");
+    let streams = &probe(&replace)["streams"];
+    assert_eq!(streams.as_array().unwrap().len(), 1);
+    assert_eq!(streams[0]["nb_frames"], "9");
     shot.options.last = 900;
     let cancel = dir.0.join("cancel.mp4");
+    fs::write(&cancel, b"original export").unwrap();
     let progress = Arc::new(video::Progress::default());
     thread::scope(|scope| {
         let worker = scope.spawn(|| shot.render(&cancel, progress.clone()));
@@ -273,7 +277,7 @@ fn acceptance_movie() {
         progress.cancelled.store(true, Ordering::Relaxed);
         assert_eq!(worker.join().unwrap().unwrap_err(), "Export cancelled.");
     });
-    assert!(!cancel.exists());
+    assert_eq!(fs::read(&cancel).unwrap(), b"original export");
     assert_eq!(fs::read(full).unwrap(), original);
     assert!(fs::read_dir(&dir.0)
         .unwrap()
@@ -283,4 +287,5 @@ fn acceptance_movie() {
         .render(&cancel, Default::default())
         .unwrap_err()
         .contains("relink"));
+    assert_eq!(fs::read(&cancel).unwrap(), b"original export");
 }

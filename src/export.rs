@@ -129,7 +129,7 @@ impl Editor {
         let snapshot = self.export_snapshot(options);
         tx.save_file(
             FileDialogOptions {
-                title: "Export to a new MP4 file".into(),
+                title: "Export MP4".into(),
                 file_name: Some("movie.mp4".into()),
                 filters: vec![("MP4".into(), vec!["mp4".into()])],
                 ..Default::default()
@@ -297,8 +297,11 @@ impl Snapshot {
         {
             return Err("Choose a filename ending in .mp4.".into());
         }
-        if fs::symlink_metadata(path).is_ok() {
-            return Err("File exists. Choose a new name to keep the original.".into());
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+            return Err(format!(
+                "Choose a file name instead of the folder {}.",
+                path.display()
+            ));
         }
         check(&progress)?;
         let encoders = Command::new("ffmpeg")
@@ -450,9 +453,13 @@ impl Snapshot {
             return Err("FFmpeg failed. Check encoder settings and free space.".into());
         }
         result?;
-        // Atomic no-clobber publication even if another writer won the race.
-        fs::hard_link(movie, path)
-            .map_err(|e| format!("Choose a new name on a drive supporting hard links. {e}"))
+        // Publish atomically so failed or cancelled exports leave an existing destination intact.
+        fs::rename(&movie, path).map_err(|e| {
+            format!(
+                "Could not replace {}. Check destination permissions and free space. {e}",
+                path.display()
+            )
+        })
     }
 }
 

@@ -85,8 +85,8 @@ commands in sync with the pinned Rune revision and its required dx version.
 | [src/compositor_tests.rs](src/compositor_tests.rs) | Image decoding, compositing, transform/fit/fill, still stretching and save/reopen tests |
 | [src/audio.rs](src/audio.rs) | WAV/MP3/AAC & embedded audio decode/resample, waveform peaks, shared multi-track mixer and `AudioOutput` playback |
 | [src/audio_tests.rs](src/audio_tests.rs) | Audio decode/resample, mixing, fades, mute/solo, clipping, A/V sync and save/reopen tests |
-| [src/export.rs](src/export.rs) | Export options, worker snapshots, FFmpeg encoding and no-overwrite publication |
-| [src/export_tests.rs](src/export_tests.rs) | Reopened acceptance project, stream timing, pixels, audio, cancellation and conflicts |
+| [src/export.rs](src/export.rs) | Export options, worker snapshots, FFmpeg encoding and atomic replacement |
+| [src/export_tests.rs](src/export_tests.rs) | Reopened acceptance project, stream timing, pixels, audio, cancellation and replacement |
 | [src/media.rs](src/media.rs) | Runtime bin metadata, presentation timestamps and settings fields |
 | [src/main.rs](src/main.rs) | Rune AppSpec, Editor, playback clock, import queue and track management |
 | [src/editing.rs](src/editing.rs) | Edit commands, clipboard, placement review, validation and timeline history |

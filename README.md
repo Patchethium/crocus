@@ -36,9 +36,10 @@ For example, 150 to 450 at 30 fps exports ten seconds starting at five seconds.
   The project canvas and output are limited to 8192 pixels per side for export.
 - H.264 quality defaults to CRF 18. Lower numbers give higher quality and
   generally larger files. Click **AAC stereo** to switch to **Silent** and omit audio.
-- Choose a new filename on a drive that supports hard links. Existing files
-  are never replaced. Allow space for the movie and a temporary stereo mix
-  (about 23 MB per minute at 48 kHz).
+- Choose a destination filename. An existing file is replaced atomically only
+  after the export completes successfully; failed or cancelled exports leave it
+  intact. Allow space for the movie and a temporary stereo mix (about 23 MB per
+  minute at 48 kHz).
 - The editor takes a snapshot when you choose the destination. You can keep
   editing while the header shows progress. Keep source files in place until
   export finishes. **Cancel** discards the unfinished movie.

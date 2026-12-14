@@ -128,9 +128,10 @@ project and confirm fades, muted tracks and silence in gaps are preserved.
 - [x] Export the whole timeline or a marked range. Start with an MP4 preset
       using H.264 video and AAC audio where available. Support silent exports.
 - [x] Choose the destination, resolution, frame rate and quality. Check
-      encoder availability, missing media and overwrite conflicts before starting.
+      encoder availability, missing media and destination validity before starting.
 - [x] Encode and mux with FFmpeg on a worker thread. Report progress, allow
-      cancellation and clean up partial files without replacing existing output.
+      cancellation, clean up partial files and replace an existing destination
+      only after successful completion.
 - [x] Preserve exact range boundaries, flush delayed frames and keep audio
       aligned through the last frame. Report errors with a useful recovery step.
 
