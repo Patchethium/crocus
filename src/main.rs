@@ -51,7 +51,6 @@ enum Panel {
     Monitor,
     Project,
     Tracks,
-    Edit,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SliderParam {
@@ -150,6 +149,7 @@ struct Editor {
     still_duration: f64,
     still_field: TextEdit,
     project_menu: bool,
+    context_menu: Option<(f32, f32)>,
     inspector_open: bool,
     inspector_target: Option<String>,
     inspector_fields: [TextEdit; 6],
@@ -212,6 +212,7 @@ impl Editor {
             still_duration: DEFAULT_STILL_SECONDS,
             still_field: TextEdit::new("5"),
             project_menu: false,
+            context_menu: None,
             inspector_open: false,
             inspector_target: None,
             inspector_fields: Transform::default().fields(1920.0, 1080.0),
@@ -539,6 +540,7 @@ impl Editor {
         self.monitor = None;
         self.confirm = false;
         self.unsaved_prompt = None;
+        self.context_menu = None;
         self.panel = Panel::Monitor;
         self.notice.clear();
 
@@ -724,6 +726,7 @@ impl Editor {
     fn show_panel(&mut self, panel: Panel) {
         self.pause();
         self.project_menu = false;
+        self.context_menu = None;
         self.notice.clear();
         self.confirm = false;
         self.panel = panel;
@@ -1868,7 +1871,7 @@ fn key(s: &mut Editor, event: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    if s.panel != Panel::Monitor && s.panel != Panel::Edit {
+    if s.panel != Panel::Monitor {
         if event.key == Key::Escape {
             s.show_panel(Panel::Monitor);
             return true;
@@ -1876,12 +1879,12 @@ fn key(s: &mut Editor, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if event.key == Key::Escape {
-        if s.project_menu {
+        if s.context_menu.is_some() {
+            s.context_menu = None;
+        } else if s.project_menu {
             s.project_menu = false;
         } else if s.edit.gesture.is_some() {
             s.cancel()
-        } else if s.panel == Panel::Edit {
-            s.show_panel(Panel::Monitor)
         } else {
             s.timeline.clear_selection();
         }
@@ -1900,7 +1903,6 @@ fn key(s: &mut Editor, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Left => s.step(-1),
         Key::Right => s.step(1),
         Key::Text(t) if t == " " => s.toggle(),
-        Key::Text(t) if t == "e" => s.show_panel(Panel::Edit),
         Key::Text(t) if t == "t" => s.toggle_inspector(),
         Key::Text(t) if t == "+" || t == "=" => s.zoom(2.),
         Key::Text(t) if t == "-" => s.zoom(0.5),

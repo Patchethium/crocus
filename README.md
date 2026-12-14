@@ -143,8 +143,9 @@ do not download the movie. Release builds exclude the sample loader.
 
 ### Timeline controls
 
-Open **Edit** (E) for commands and their shortcuts. Use Command in place of
-Ctrl on macOS. The menu dims commands that cannot run on the current selection.
+Right-click the timeline to open the **Edit** menu for commands and their
+shortcuts. Use Command in place of Ctrl on macOS. The menu dims commands that
+cannot run on the current selection.
 
 | Action | Control |
 | --- | --- |

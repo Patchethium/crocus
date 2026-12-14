@@ -117,8 +117,8 @@ commands in sync with the pinned Rune revision and its required dx version.
   the document. Create tracks on the staged snapshot for drops and header clicks.
   Poll drives edge scrolling and follows playback. Anchor drags in project
   frames and track coordinates. Double-click a track name to rename it inline.
-  Enter or blur commits one edit and Escape cancels. E opens Edit. See the
-  [controls](README.md#timeline-controls) for
+  Enter or blur commits one edit and Escape cancels. Right-click the timeline
+  for the Edit menu. See the [controls](README.md#timeline-controls) for
   commands, placement modes and grouping. Keep toolbar actions and shortcuts
   on the same command path. Confirm affected ranges before applying changes.
 - Timeline callbacks call `Editor::edited` to pause and request a poll.

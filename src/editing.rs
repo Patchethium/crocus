@@ -321,11 +321,9 @@ impl Editor {
         }
     }
     pub fn command(&mut self, action: Action) {
+        self.context_menu = None;
         if self.edit.pending.is_some() || self.edit.gesture.is_some() {
             return;
-        }
-        if self.panel == Panel::Edit {
-            self.panel = Panel::Monitor;
         }
         if !self.available(action) {
             self.notice = "Check the selection, locked tracks and playhead position".into();

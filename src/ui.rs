@@ -2,7 +2,9 @@ use crate::{
     audio::AudioMix, compositor::FitMode, editing::Action, media::MediaKind, Editor, Panel,
     PendingIntent, RenameLocation, SliderParam,
 };
-use rune::{canvas, col, el, row, text, Color, Cx, El, LineCap, Shape, SurfaceFit, TextStyle};
+use rune::{
+    canvas, col, el, row, text, Color, Cx, El, LineCap, PointerPress, Shape, SurfaceFit, TextStyle,
+};
 use rune::{text_input, FileDialogOptions, ScrollSpec, TextEdit, Tx};
 use rune_kit_core::{format_timecode, Kit, Timeline};
 
@@ -111,74 +113,133 @@ fn placement_review(s: &Editor, next: &crate::editing::Snapshot, w: f32, h: f32)
         .child(column(true))
 }
 
-fn edit_menu(s: &Editor) -> El {
-    use Action::*;
-    let commands = [
-        [
-            ("undo", "Undo    Ctrl Z", Undo),
-            ("redo", "Redo    Ctrl Shift Z", Redo),
-            ("all", "Select all    Ctrl A", All),
-            ("clear", "Clear    Esc", Clear),
-        ],
-        [
-            ("cut", "Cut    Ctrl X", Cut),
-            ("copy", "Copy    Ctrl C", Copy),
-            ("paste", "Paste    Ctrl V", Paste),
-            ("duplicate", "Duplicate    Ctrl D", Duplicate),
-        ],
-        [
-            ("delete", "Delete    Del", Delete),
-            ("ripple", "Ripple    Shift Del", Ripple),
-            ("group", "Group    Ctrl G", Group),
-            ("ungroup", "Ungroup    Ctrl Shift G", Ungroup),
-        ],
-        [
-            ("trim-start", "Trim start    [", TrimStart),
-            ("trim-end", "Trim end    ]", TrimEnd),
-            ("marker", "Toggle marker    M", Marker),
-            (
-                "link",
-                if s.edit.independent {
-                    "Link edits    L"
-                } else {
-                    "Independent edits    L"
-                },
-                Independent,
-            ),
-        ],
-    ];
-    let mut menu = col().gap(8.).child(
-        row()
-            .items_center()
-            .gap(12.)
-            .child(label(
-                format!(
-                    "Edit    /    {} selected",
-                    s.timeline.selected_clips().len()
-                ),
-                15.,
-                600.,
-                0xe8e4f9,
-            ))
-            .child(el().grow(1.))
-            .child(label(
-                "Ctrl-click to extend    •    Drag empty space to select",
-                12.,
-                500.,
-                0xbbbace,
-            ))
-            .child(button("close-edit", "Done", |s| {
-                s.show_panel(Panel::Monitor)
-            })),
-    );
-    for line in commands {
-        let mut bar = row().gap(8.);
-        for (key, name, action) in line {
-            bar = bar.child(command(s, key, name, action).w(176.));
-        }
-        menu = menu.child(bar);
+fn edit_menu_row(
+    s: &Editor,
+    key: &'static str,
+    title: &'static str,
+    shortcut: &'static str,
+    action: Action,
+) -> El {
+    let enabled = s.available(action) && s.edit.pending.is_none();
+    let item = row()
+        .key(key)
+        .label(title)
+        .role("menuitem")
+        .disabled(!enabled)
+        .focusable(enabled)
+        .w(228.)
+        .h(28.)
+        .px(10.)
+        .radius(5.)
+        .items_center()
+        .fill(Color::srgb(0x232430))
+        .child(label(
+            title,
+            12.,
+            500.,
+            if enabled { 0xeeeeff } else { 0x707286 },
+        ))
+        .child(el().grow(1.))
+        .child(label(
+            shortcut,
+            11.,
+            500.,
+            if enabled { 0x989aae } else { 0x5a5c6c },
+        ));
+    if enabled {
+        item.hover(Color::srgb(0x3a3654))
+            .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                tx.instant();
+                s.command(action);
+            })
+    } else {
+        item
     }
-    menu
+}
+fn edit_menu_separator() -> El {
+    el().w(228.).h(1.).my(3.).fill(Color::srgb(0x383a4a))
+}
+fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
+    use Action::*;
+    const MENU_W: f32 = 240.;
+    const MENU_H: f32 = 504.;
+    const MARGIN: f32 = 8.;
+    let (px, py) = s.context_menu.unwrap_or((MARGIN, MARGIN));
+    let max_x = (w - MENU_W - MARGIN).max(MARGIN);
+    let x = px.clamp(MARGIN, max_x);
+    let y = if py + MENU_H <= h - MARGIN {
+        py
+    } else if py - MENU_H >= MARGIN {
+        py - MENU_H
+    } else {
+        (h - MENU_H - MARGIN).max(MARGIN)
+    };
+    let menu = col()
+        .key("edit-menu")
+        .label("Edit")
+        .role("menu")
+        .absolute(x, y)
+        .w(MENU_W)
+        .px(6.)
+        .py(6.)
+        .gap(1.)
+        .radius(8.)
+        .fill(Color::srgb(0x232430))
+        .border(1., Color::srgb(0x44465a))
+        .on_press(|_: &mut Editor| {})
+        .child(edit_menu_row(s, "undo", "Undo", "Ctrl Z", Undo))
+        .child(edit_menu_row(s, "redo", "Redo", "Ctrl Shift Z", Redo))
+        .child(edit_menu_row(s, "all", "Select all", "Ctrl A", All))
+        .child(edit_menu_row(s, "clear", "Clear", "Esc", Clear))
+        .child(edit_menu_separator())
+        .child(edit_menu_row(s, "cut", "Cut", "Ctrl X", Cut))
+        .child(edit_menu_row(s, "copy", "Copy", "Ctrl C", Copy))
+        .child(edit_menu_row(s, "paste", "Paste", "Ctrl V", Paste))
+        .child(edit_menu_row(
+            s,
+            "duplicate",
+            "Duplicate",
+            "Ctrl D",
+            Duplicate,
+        ))
+        .child(edit_menu_separator())
+        .child(edit_menu_row(s, "delete", "Delete", "Del", Delete))
+        .child(edit_menu_row(s, "ripple", "Ripple", "Shift Del", Ripple))
+        .child(edit_menu_row(s, "group", "Group", "Ctrl G", Group))
+        .child(edit_menu_row(
+            s,
+            "ungroup",
+            "Ungroup",
+            "Ctrl Shift G",
+            Ungroup,
+        ))
+        .child(edit_menu_separator())
+        .child(edit_menu_row(s, "trim-start", "Trim start", "[", TrimStart))
+        .child(edit_menu_row(s, "trim-end", "Trim end", "]", TrimEnd))
+        .child(edit_menu_row(s, "marker", "Toggle marker", "M", Marker))
+        .child(edit_menu_row(
+            s,
+            "link",
+            if s.edit.independent {
+                "Link edits"
+            } else {
+                "Independent edits"
+            },
+            "L",
+            Independent,
+        ));
+    el().absolute(0., 0.)
+        .size(w, h)
+        .child(
+            el().key("edit-menu-backdrop")
+                .absolute(0., 0.)
+                .size(w, h)
+                .on_press(|s: &mut Editor| s.context_menu = None)
+                .on_secondary_press(|s: &mut Editor, _: PointerPress, _: &mut Tx| {
+                    s.context_menu = None
+                }),
+        )
+        .child(menu)
 }
 fn track_name_editor(s: &Editor, id: &str, location: RenameLocation) -> Option<El> {
     let (target, active_location) = s.rename_target.as_ref()?;
@@ -1671,7 +1732,10 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                 } else {
                     "Project  ▾"
                 },
-                |s| s.project_menu = !s.project_menu,
+                |s| {
+                    s.context_menu = None;
+                    s.project_menu = !s.project_menu
+                },
             )
             .fill(Color::srgb(if s.project_menu {
                 0x49406c
@@ -1750,11 +1814,6 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         placement_review(s, next, w, preview_h)
     } else {
         match s.panel {
-            Panel::Edit => el()
-                .key("edit-panel")
-                .size(w, preview_h)
-                .center()
-                .child(edit_menu(s)),
             Panel::Monitor => monitor(s, w, preview_h).key("monitor"),
             Panel::Export => el()
                 .key("export-panel")
@@ -1908,7 +1967,6 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
             500.,
             0xbaa8ff,
         ))
-        .child(button("edit", "Edit   E", |s| s.show_panel(Panel::Edit)))
         .child(
             button("layer", "Layer   T", Editor::toggle_inspector).fill(Color::srgb(
                 if s.inspector_open { 0x49406c } else { 0x2a2b34 },
@@ -1948,7 +2006,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .read_only(true)
         .build(&s.timeline, [w, 148.], &kit);
     let footer=row().h(30.).w_full().px(16.).items_center().fill(dark)
-        .child(if s.notice.is_empty(){label("Space   Play / pause      ←  →   Step      X   Split      Ctrl + wheel   Zoom      0   Fit",11.,500.,muted)}else{label(short(&s.notice,92),12.,500.,0xff9999)})
+        .child(if s.notice.is_empty(){label("Space   Play / pause      ←  →   Step      X   Split      Right-click   Edit      Ctrl + wheel   Zoom      0   Fit",11.,500.,muted)}else{label(short(&s.notice,92),12.,500.,0xff9999)})
         .child(el().grow(1.)).child(label(format!("{} selected   •   {}",s.timeline.selected_clips().len(),if s.edit.independent{"Independent"}else{"Linked"}),11.,500.,muted));
     let mut root = col()
         .w_full()
@@ -1983,6 +2041,12 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         })
         .child(
             el().size(w, 148.)
+                .on_secondary_press(|s: &mut Editor, press: PointerPress, tx: &mut Tx| {
+                    tx.instant();
+                    s.pause();
+                    s.project_menu = false;
+                    s.context_menu = Some((press.x, press.y));
+                })
                 .child(timeline)
                 .child(track_rows(s, w))
                 .child(lanes(s, w)),
@@ -1990,6 +2054,13 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .child(footer);
     if s.project_menu && s.edit.pending.is_none() {
         root = root.child(project_dropdown(s, w, h));
+    }
+    if s.context_menu.is_some()
+        && s.edit.pending.is_none()
+        && s.unsaved_prompt.is_none()
+        && s.recovery_offer.is_none()
+    {
+        root = root.child(timeline_menu(s, w, h));
     }
     root
 }

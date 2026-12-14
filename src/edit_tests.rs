@@ -183,10 +183,15 @@ fn marquee_bin_drop_and_menu() {
     rt.pointer_up(x + 80., y + 95.);
     rt.frame(0.04);
     assert_eq!(rt.state.selected().len(), 2);
-    rt.click("edit");
+    assert!(rt.find("edit").is_none());
+    let (ex, ey) = rt.find("edit-lanes").unwrap();
+    rt.secondary_down(ex, ey);
+    rt.secondary_up(ex, ey);
     rt.frame(0.06);
+    assert!(rt.find("edit-menu").is_some());
     rt.click("copy");
     rt.frame(0.08);
+    assert!(rt.find("edit-menu").is_none());
     assert!(rt.state.available(Paste));
     let (a, b) = rt.find("media-1").unwrap();
     rt.pointer_down(a, b);
@@ -196,6 +201,55 @@ fn marquee_bin_drop_and_menu() {
     assert_eq!(rt.state.project.tracks[0].objects.len(), 2);
     assert_eq!(rt.state.project.tracks[0].objects[1].start, 40);
 }
+#[test]
+fn timeline_context_menu_is_available_from_right_click_and_closes_on_escape() {
+    let mut s = pair();
+    s.command(Clear);
+    let mut rt = runtime(s);
+    rt.frame(0.0);
+    assert!(rt.find("edit").is_none());
+    let (rx, ry) = rt.find("sequence:ruler").unwrap();
+    rt.secondary_down(rx, ry);
+    rt.secondary_up(rx, ry);
+    rt.frame(0.02);
+    assert!(rt.find("edit-menu").is_some());
+    // With an empty selection Copy is disabled and leaves the menu open.
+    rt.click("copy");
+    rt.frame(0.04);
+    assert!(rt.find("edit-menu").is_some());
+    rt.update(|s, tx| {
+        assert!(crate::key(
+            s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+            tx,
+        ));
+    });
+    rt.frame(0.06);
+    assert!(rt.find("edit-menu").is_none());
+    // Right-click over the lanes and pick Select all.
+    let (lx, ly) = rt.find("edit-lanes").unwrap();
+    rt.secondary_down(lx, ly);
+    rt.secondary_up(lx, ly);
+    rt.frame(0.08);
+    assert!(rt.find("edit-menu").is_some());
+    rt.click("all");
+    rt.frame(0.10);
+    assert!(rt.find("edit-menu").is_none());
+    assert_eq!(rt.state.selected().len(), 2);
+    // A primary press outside dismisses the menu.
+    rt.secondary_down(lx, ly);
+    rt.secondary_up(lx, ly);
+    rt.frame(0.12);
+    assert!(rt.find("edit-menu").is_some());
+    rt.pointer_down(10.0, 10.0);
+    rt.pointer_up(10.0, 10.0);
+    rt.frame(0.14);
+    assert!(rt.find("edit-menu").is_none());
+}
+
 #[test]
 fn keyboard_commands_and_markers() {
     let mut s = pair();
