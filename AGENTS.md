@@ -107,7 +107,12 @@ submodules, and the parent repository records their commit IDs.
   returns to timeline time. Tracks controls choose the destination for edits.
 - Space toggles playback, arrows step, X splits, +/− zoom and 0 fits the
   sequence. The ruler scrubs, Ctrl + wheel zooms, clip bodies move and edges
-  trim. E opens Edit. See the [controls](README.md#timeline-controls) for
+  trim. Shift+wheel pans past the last clip. The wheel scrolls vertically
+  beyond the last track. A single Rune spacer represents empty lanes outside
+  the document. Create tracks on the staged snapshot for drops and header clicks.
+  Poll drives edge scrolling and follows playback. Anchor drags in project
+  frames and track coordinates. E opens Edit. See the
+  [controls](README.md#timeline-controls) for
   commands, placement modes and grouping. Keep toolbar actions and shortcuts
   on the same command path. Confirm affected ranges before applying changes.
 - Timeline callbacks call `Editor::edited` to pause and request a poll.

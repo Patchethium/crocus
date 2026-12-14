@@ -316,3 +316,252 @@ fn collision_preview_recovers_before_release_and_rejected_drops_never_commit() {
     rt.state.command(Undo);
     assert_eq!(rt.state.project, before);
 }
+
+#[test]
+fn wheel_scrolls_beyond_content_without_changing_the_edit() {
+    let mut rt = runtime(pair());
+    let (x, y) = rt.find("edit-lanes").unwrap();
+    let before = rt.state.project.clone();
+    let end = rt.state.timeline.content_end_frame();
+    let zoom = rt.state.timeline.px_per_frame();
+    for i in 1..=15 {
+        rt.wheel_event(rune::WheelEvent::new(-100., 0.).at(x, y));
+        rt.frame(i as f64 * 0.02);
+    }
+    assert!(
+        rt.state.timeline.scroll_frame() > end as f64,
+        "{:?}",
+        rt.state.timeline.viewport()
+    );
+    assert_eq!(rt.state.timeline.px_per_frame(), zoom);
+    assert_eq!(rt.state.timeline.content_end_frame(), end);
+    assert_eq!(rt.state.project, before);
+    rt.wheel_event(rune::WheelEvent::new(3000., 0.).at(x, y));
+    rt.frame(0.4);
+    assert_eq!(rt.state.timeline.scroll_frame(), 0.);
+    rt.state.add_track();
+    rt.state.timeline.set_scroll_y(0.);
+    rt.frame(0.5);
+    rt.wheel_event(rune::WheelEvent::new(0., -50.).at(x, y));
+    rt.frame(0.6);
+    assert!(rt.state.timeline.scroll_y() > 0.);
+    assert_eq!(rt.state.timeline.scroll_frame(), 0.);
+}
+
+#[test]
+fn holding_drag_at_edge_keeps_scrolling_and_releases_as_one_edit() {
+    let mut editor = pair();
+    editor.timeline.set_px_per_frame(10.);
+    editor.timeline.set_snap_enabled(false);
+    let mut rt = runtime(editor);
+    let [x, y, w, ..] = rt.presented("edit-lanes").unwrap().0;
+    let before = rt.state.project.clone();
+    let right = x + w - 2.;
+    let y = y + 22.;
+    rt.pointer_down(x + 80., y);
+    rt.pointer_move(right, y);
+    rt.frame(0.01);
+    let mut tx = rune::Tx::default();
+    for i in 0..=60 {
+        rt.state.scroll_drag(i as f64 / 60., &mut tx);
+    }
+    let offset = rt.state.timeline.scroll_frame();
+    assert!(offset > 70., "{offset}");
+    assert_eq!(rt.state.project, before);
+    rt.pointer_up(right, y);
+    rt.frame(1.1);
+    assert!(!rt.state.scroll_drag(1.2, &mut tx));
+    let start = (offset + (w as f64 - 82.) / 10.).round() as i64;
+    assert_eq!(rt.state.project.tracks[0].objects[0].start, start);
+    assert_eq!(rt.state.project.tracks[1].objects[0].start, start + 4);
+    rt.state.command(Undo);
+    assert_eq!(rt.state.project, before);
+    rt.pointer_down(x + 400., y);
+    rt.pointer_move(x + 1., y);
+    rt.frame(1.3);
+    for i in 0..=40 {
+        rt.state.scroll_drag(1.3 + i as f64 * 0.05, &mut tx);
+    }
+    assert_eq!(rt.state.timeline.scroll_frame(), 0.);
+    rt.cancel_pointer();
+    rt.frame(3.5);
+    assert!(rt.state.edit.marquee.is_none());
+    assert!(rt.state.edit.edge_scroll.is_none());
+    assert_eq!(rt.state.project, before);
+}
+
+#[test]
+fn playback_follows_the_playhead_across_viewports() {
+    let mut s = Editor::new();
+    let id = s.import(media(30, 600));
+    s.drop_excerpt(id, 0, 0);
+    s.timeline.set_px_per_frame(10.);
+    s.toggle();
+    for now in [0., 4., 8., 12.] {
+        crate::poll(&mut s, now, &mut rune::Tx::default());
+        assert!((0.0..930.).contains(&s.timeline.frame_to_x(s.timeline.playhead() as f64)));
+    }
+    assert!(s.timeline.scroll_frame() > 270.);
+    s.pause();
+    s.timeline.set_playhead(599);
+    s.toggle();
+    assert_eq!(s.timeline.scroll_frame(), 0.);
+}
+
+#[test]
+fn bin_drop_past_end_keeps_the_scrolled_view() {
+    let mut s = pair();
+    s.timeline.set_px_per_frame(10.);
+    s.timeline.set_snap_enabled(false);
+    let mut rt = runtime(s);
+    let [x, y, w, ..] = rt.presented("edit-lanes").unwrap().0;
+    let (a, b) = rt.find("media-1").unwrap();
+    let right = x + w - 5.;
+    rt.pointer_down(a, b);
+    rt.pointer_move(right, y + 20.);
+    rt.frame(0.02);
+    for i in 0..=40 {
+        rt.state
+            .scroll_drag(i as f64 * 0.025, &mut rune::Tx::default());
+    }
+    let offset = rt.state.timeline.scroll_frame();
+    assert!(offset > 60.);
+    let target = rt.state.timeline.x_to_frame(w - 5.);
+    rt.pointer_up(right, y + 20.);
+    rt.frame(1.1);
+    assert_eq!(rt.state.project.tracks[0].objects[1].start, target);
+    assert_eq!(rt.state.timeline.scroll_frame(), offset);
+    assert_eq!(rt.state.timeline.px_per_frame(), 10.);
+    assert!(rt.state.edit.edge_scroll.is_none());
+}
+
+#[test]
+fn empty_rows_scroll_without_edits_and_create_through_header() {
+    let mut rt = runtime(Editor::new());
+    let (x, y) = rt.find("edit-lanes").unwrap();
+    for i in 1..=10 {
+        rt.wheel_event(rune::WheelEvent::new(0., -5800.).at(x, y));
+        rt.frame(i as f64 * 0.02);
+    }
+    assert_eq!(rt.state.timeline.scroll_y(), 58000.);
+    assert_eq!(rt.state.project.tracks.len(), 2);
+    assert_eq!(rt.state.timeline.tracks().len(), 3);
+    assert!(!rt.state.is_dirty());
+    assert!(rt.find("new-lane-1001").is_some());
+    rt.wheel_event(rune::WheelEvent::new(0., 58000. - 232.).at(85., y));
+    rt.frame(0.25);
+    assert_eq!(rt.state.timeline.scroll_y(), 232.);
+    rt.click("new-lane-5");
+    rt.frame(0.3);
+    assert_eq!(rt.state.project.tracks.len(), 6);
+    assert_eq!(rt.state.track, rt.state.project.tracks[5].id);
+    assert_eq!(rt.state.timeline.scroll_y(), 232.);
+    assert_eq!(rt.state.timeline.tracks().len(), 6);
+    rt.state.command(Undo);
+    assert!(!rt.state.is_dirty());
+    assert_eq!(rt.state.project.tracks.len(), 2);
+    rt.state.command(Redo);
+    assert_eq!(rt.state.project.tracks.len(), 6);
+    rt.state.fit_sequence();
+    assert_eq!(rt.state.timeline.scroll_y(), 0.);
+}
+
+#[test]
+fn vertical_edge_drag_preserves_group_offsets_and_cancels_cleanly() {
+    let mut s = pair();
+    s.timeline.set_px_per_frame(10.);
+    s.timeline.set_snap_enabled(false);
+    let mut rt = runtime(s);
+    let [x, y, _, h] = rt.presented("edit-lanes").unwrap().0;
+    let before = rt.state.project.clone();
+    for cancel in [true, false] {
+        rt.state.scroll_tracks(0.);
+        rt.frame(0.01);
+        rt.pointer_down(x + 100., y + 22.);
+        rt.pointer_move(x + 100., y + h - 2.);
+        rt.frame(0.02);
+        let mut tx = rune::Tx::default();
+        for i in 0..=40 {
+            rt.state.scroll_drag(i as f64 * 0.025, &mut tx);
+        }
+        let offset = rt.state.timeline.scroll_y();
+        assert!(offset > 300.);
+        let row = ((offset + h - 2.) / crate::LANE_HEIGHT).floor() as usize;
+        assert_eq!(rt.state.project, before);
+        if cancel {
+            rt.cancel_pointer();
+            rt.frame(1.1);
+            assert_eq!(rt.state.project, before);
+        } else {
+            rt.pointer_up(x + 100., y + h - 2.);
+            rt.frame(1.2);
+            assert_eq!(rt.state.project.tracks.len(), row + 2);
+            assert_eq!(rt.state.timeline.scroll_y(), offset);
+            for i in 0..2 {
+                assert_eq!(
+                    rt.state.project.tracks[row + i].objects,
+                    before.tracks[i].objects
+                );
+            }
+            let after = rt.state.project.clone();
+            rt.state.command(Undo);
+            assert_eq!(rt.state.project, before);
+            rt.state.command(Redo);
+            assert_eq!(rt.state.project, after);
+        }
+        assert!(rt.state.edit.edge_scroll.is_none());
+    }
+}
+
+#[test]
+fn bin_drop_creates_linked_tracks_in_one_edit_and_survives_reopen() {
+    let mut editor = Editor::new();
+    let id = editor.import(media(24, 24));
+    editor.audio_buffers.insert(
+        id,
+        crate::AudioBuffer::from_stereo(48000, 1, "wav".into(), vec![0.; 96000]),
+    );
+    editor.scroll_tracks(58. * 7.);
+    let mut rt = runtime(editor);
+    let before = rt.state.project.clone();
+    let [x, y, ..] = rt.presented("edit-lanes").unwrap().0;
+    let (a, b) = rt.find("media-1").unwrap();
+    rt.pointer_down(a, b);
+    rt.pointer_move(x + 100., y + 24.);
+    rt.frame(0.05);
+    assert_eq!(rt.state.project, before);
+    rt.pointer_up(x + 100., y + 24.);
+    rt.frame(0.1);
+    let after = rt.state.project.clone();
+    assert_eq!(after.tracks.len(), 9);
+    let video = &after.tracks[7].objects[0];
+    let audio = &after.tracks[8].objects[0];
+    assert_eq!(video.group, audio.group);
+    assert!(video.group.is_some());
+    assert!(matches!(audio.kind, ObjectKind::Audio(_)));
+    let doc = serde_json::to_string(&after).unwrap();
+    assert_eq!(crate::storage::parse_project(&doc).unwrap(), after);
+    rt.state.command(Undo);
+    assert_eq!(rt.state.project, before);
+    rt.state.command(Redo);
+    assert_eq!(rt.state.project, after);
+}
+
+#[test]
+fn rejected_linked_drop_does_not_append_an_audio_track() {
+    let mut s = Editor::new();
+    let id = s.import(media(24, 24));
+    s.drop_excerpt(id, 1, 0);
+    s.audio_buffers.insert(
+        id,
+        crate::AudioBuffer::from_stereo(48000, 1, "wav".into(), vec![0.; 96000]),
+    );
+    let before = s.project.clone();
+    s.drop_excerpt(id, 1, 0);
+    assert_eq!(s.project, before);
+    s.edit.mode = Mode::Overwrite;
+    s.drop_excerpt(id, 1, 0);
+    assert!(s.edit.pending.is_some());
+    s.cancel();
+    assert_eq!(s.project, before);
+}

@@ -11,7 +11,9 @@ in suggested delivery order. Each milestone ends with a way to verify it.
 
 - [x] Import multiple videos and preview individual source frames.
 - [x] Play, pause, step by frame and scrub with the Rune timeline.
-- [x] Zoom, scroll, fit the sequence and toggle snapping.
+- [x] Zoom, scroll past the last clip, fit the sequence and toggle snapping.
+- [x] Scroll below the last track and create tracks by clicking an empty header or dropping clips.
+- [x] Auto-scroll at the edges during timeline drags and follow playback.
 - [x] Move and trim clips across video tracks. Split the top clip at the playhead.
 - [x] Show the upper video where clips overlap and black where all visible tracks are empty.
 

@@ -44,7 +44,9 @@ fn placement_review(s: &Editor, next: &crate::editing::Snapshot, w: f32, h: f32)
             .h(h - 72.)
             .gap(5.)
             .scroll(ScrollSpec::default());
-        for (old, new) in s.project.tracks.iter().zip(&next.tracks) {
+        let empty = crate::Track::default();
+        for (index, new) in next.tracks.iter().enumerate() {
+            let old = s.project.tracks.get(index).unwrap_or(&empty);
             let (track, other) = if after { (new, old) } else { (old, new) };
             let mut changed = track
                 .objects
@@ -178,6 +180,55 @@ fn edit_menu(s: &Editor) -> El {
     }
     menu
 }
+fn empty_rows(s: &Editor, w: f32) -> El {
+    let height = crate::LANE_HEIGHT;
+    let offset = s.timeline.scroll_y();
+    let start = s
+        .project
+        .tracks
+        .len()
+        .max((offset / height).floor() as usize);
+    let mut headers = el()
+        .key("track-scroll")
+        .absolute(0., 32.)
+        .size(190., 116.)
+        .clip_soft(0.)
+        .on_wheel(Editor::lane_wheel);
+    let mut lines = Shape::new();
+    for index in start..start + 3 {
+        let top = index as f32 * height - offset;
+        if top >= 116. {
+            break;
+        }
+        headers = headers.child(
+            row()
+                .key(format!("new-lane-{index}"))
+                .absolute(0., top)
+                .size(189., height)
+                .items_center()
+                .px(10.)
+                .fill(Color::srgb(0x1a1b24))
+                .hover(Color::srgb(0x302d42))
+                .border_sides([0., 0., 1., 0.], Color::srgb(0x30303d))
+                .role("button")
+                .label(format!("Create track {}", index + 1))
+                .on_press(move |s: &mut Editor| s.create_through(index))
+                .child(label(
+                    format!("+  Track {}", index + 1),
+                    12.,
+                    500.,
+                    0xb2a7d8,
+                )),
+        );
+        lines = lines.rect([0., top, w - 190., 1.], Color::srgb(0x30303d));
+    }
+    el().absolute(0., 0.).size(w, 148.).child(headers).child(
+        el().absolute(190., 32.)
+            .size(w - 190., 116.)
+            .clip_soft(0.)
+            .child(canvas(lines).size(w - 190., 116.)),
+    )
+}
 fn lanes(s: &Editor, w: f32) -> El {
     el().absolute(190., 32.)
         .size(w - 190., 116.)
@@ -185,7 +236,7 @@ fn lanes(s: &Editor, w: f32) -> El {
         .focusable(true)
         .clip_soft(0.)
         .on_drag(Editor::lane_drag)
-        .on_wheel(|s: &mut Editor, ev, tx| s.timeline.handle_wheel(ev, tx))
+        .on_wheel(Editor::lane_wheel)
         .on_magnify(|s: &mut Editor, ev, tx| s.timeline.handle_magnify(ev, tx))
         .child(canvas(s.overlay()).size(w - 190., 116.))
 }
@@ -1839,7 +1890,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .child(el().grow(1.))
         .child(button("zoom-out", "−", |s| s.zoom(0.5)))
         .child(button("fit", "Fit", |s| {
-            s.timeline.fit_content(12.);
+            s.fit_sequence();
         }))
         .child(button("zoom-in", "+", |s| s.zoom(2.)));
     let mut kit = Kit::neutral(true);
@@ -1889,7 +1940,12 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         } else {
             tools
         })
-        .child(el().size(w, 148.).child(timeline).child(lanes(s, w)))
+        .child(
+            el().size(w, 148.)
+                .child(timeline)
+                .child(empty_rows(s, w))
+                .child(lanes(s, w)),
+        )
         .child(footer);
     if s.project_menu && s.edit.pending.is_none() {
         root = root.child(project_dropdown(s, w, h));

@@ -71,6 +71,7 @@ pub struct Editing {
     pub independent: bool,
     pub mode: Mode,
     pub pending: Option<Snapshot>,
+    pub edge_scroll: Option<crate::gesture::EdgeScroll>,
     pub gesture: Option<crate::gesture::Gesture>,
     pub preview: Option<crate::gesture::DragPreview>,
     pub marquee: Option<[f32; 4]>,
@@ -132,6 +133,26 @@ impl Editor {
             at: self.timeline.playhead(),
         }
     }
+    pub fn extend_tracks(&mut self, state: &mut Snapshot, index: usize) {
+        while state.tracks.len() <= index {
+            let id = format!("track-{}", self.id());
+            state
+                .tracks
+                .push(Track::new(id, format!("Track {}", state.tracks.len() + 1)));
+        }
+    }
+    pub fn create_through(&mut self, index: usize) {
+        if index < self.project.tracks.len()
+            || self.edit.pending.is_some()
+            || self.edit.gesture.is_some()
+        {
+            return;
+        }
+        let mut state = self.snapshot();
+        self.extend_tracks(&mut state, index);
+        state.track = state.tracks[index].id.clone();
+        self.commit(state);
+    }
     pub fn remember(&mut self, before: Snapshot) {
         if self.project.tracks == before.tracks && self.project.markers == before.markers {
             return;
@@ -147,8 +168,10 @@ impl Editor {
         self.monitor = None;
         self.notice.clear();
         self.edit.pending = None;
+        self.edit.edge_scroll = None;
         self.edit.preview = None;
         self.panel = Panel::Monitor;
+        let y = self.timeline.scroll_y();
         // Keep Rune's clip order when a clip changes tracks.
         if self
             .project
@@ -157,8 +180,8 @@ impl Editor {
             .map(|t| &t.id)
             .ne(state.tracks.iter().map(|t| &t.id))
         {
-            for t in &self.project.tracks {
-                self.timeline.remove_track(&t.id.clone().into());
+            for t in self.timeline.tracks().to_vec() {
+                self.timeline.remove_track(&t.id);
             }
         }
         let keep: BTreeSet<_> = state
@@ -194,6 +217,7 @@ impl Editor {
                 self.sync_object(&id, i);
             }
         }
+        self.scroll_tracks(y);
         self.select_track(state.track);
         self.select(state.selected);
         self.timeline.set_playhead(state.at);
@@ -204,14 +228,24 @@ impl Editor {
         self.restore(state);
         self.remember(before);
     }
+    fn commit_placement(&mut self, state: Snapshot) {
+        // A drop into a scrolled viewport should stay under the pointer.
+        let x = self.timeline.frame_to_x(state.at as f64);
+        let keep_view = self.timeline.scroll_frame() > 0.
+            && (0.0..=self.timeline.viewport().viewport_size[0]).contains(&x);
+        self.commit(state);
+        if !keep_view {
+            self.timeline.fit_content(12.);
+        }
+    }
     pub fn accept(&mut self) {
         if let Some(state) = self.edit.pending.take() {
-            self.commit(state);
-            self.timeline.fit_content(12.);
+            self.commit_placement(state);
         }
     }
     pub fn cancel(&mut self) {
         self.edit.pending = None;
+        self.edit.edge_scroll = None;
         self.edit.preview = None;
         self.edit.marquee = None;
         self.edit.gesture = None;
@@ -249,7 +283,7 @@ impl Editor {
                         .edit
                         .clipboard
                         .iter()
-                        .all(|(i, _)| self.project.tracks.get(*i).is_some_and(|t| !t.locked))
+                        .all(|(i, _)| self.project.tracks.get(*i).is_none_or(|t| !t.locked))
             }
             Clear | Copy => n > 0,
             All => !self.timeline.clips().is_empty(),
@@ -564,7 +598,7 @@ impl Editor {
         };
         self.drop_excerpt(id, index, at);
     }
-    pub fn drop_excerpt(&mut self, id: SourceId, index: usize, at: i64) {
+    pub fn excerpt_items(&mut self, id: SourceId, index: usize, at: i64) -> Items {
         let mut object = self.excerpt(id, at);
         let mut items = Vec::with_capacity(2);
         let has_embedded_audio =
@@ -579,27 +613,29 @@ impl Editor {
                 p.stream = audio_stream;
                 audio_obj.kind = ObjectKind::Audio(p);
             }
-            let audio_track_idx = if index + 1 < self.project.tracks.len() {
-                index + 1
-            } else {
-                let tid = format!("audio-{}", self.id());
-                let tname = format!("Audio {}", self.project.tracks.len());
-                self.project.tracks.push(Track::new(&tid, tname));
-                self.timeline
-                    .add_track(lane(self.project.tracks.last().unwrap()));
-                self.project.tracks.len() - 1
-            };
+            let audio_track_idx = index + 1;
             items.push((index, object));
             items.push((audio_track_idx, audio_obj));
         } else {
             items.push((index, object));
         }
+        items
+    }
+    pub fn drop_excerpt(&mut self, id: SourceId, index: usize, at: i64) {
+        let items = self.excerpt_items(id, index, at);
         if let Err(reason) = self.place_items(items, false) {
             self.notice = reason.into();
         }
     }
     fn place_items(&mut self, items: Items, select: bool) -> Result<()> {
         let mut state = self.snapshot();
+        if let Some(last) = items.iter().map(|(i, _)| *i).max() {
+            self.extend_tracks(&mut state, last);
+            // Preserve the existing name for a new embedded soundtrack lane.
+            if !select && items.len() == 2 && last >= self.project.tracks.len() {
+                state.tracks[last].name = format!("Audio {last}");
+            }
+        }
         let (start, end) = span(&items);
         state.at = start;
         state.selected.clear();
@@ -607,10 +643,7 @@ impl Editor {
         let mut affected = Selection::new();
         let lanes: BTreeSet<_> = items.iter().map(|(i, _)| *i).collect();
         for index in lanes {
-            let t = state
-                .tracks
-                .get_mut(index)
-                .ok_or("Missing destination track. Add a track before pasting.")?;
+            let t = &mut state.tracks[index];
             if t.locked {
                 return Err("Unlock the destination track first");
             }
@@ -685,8 +718,7 @@ impl Editor {
         self.validate(&state)?;
         self.pause();
         if affected.is_empty() {
-            self.commit(state);
-            self.timeline.fit_content(12.);
+            self.commit_placement(state);
         } else {
             self.notice = format!(
                 "{} at frame {}   •   {} affected",

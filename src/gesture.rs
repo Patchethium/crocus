@@ -2,7 +2,7 @@
 use crate::{
     editing::{members, Mode, Selection, Snapshot},
     project::Object,
-    Editor, Panel, SourceId,
+    Editor, Panel, SourceId, TimelineTrack, LANE_HEIGHT,
 };
 use rune::{Color, Drag, Phase, Shape, Tx};
 use rune_kit_core::TimelineHit;
@@ -18,7 +18,18 @@ pub struct DragPreview {
     state: Snapshot,
     pub error: Option<&'static str>,
 }
+#[derive(Clone, Copy)]
+pub struct EdgeScroll {
+    x: f32,
+    y: f32,
+    bypass: bool,
+    source: Option<SourceId>,
+    last_tick: Option<f64>,
+}
+
 pub struct Gesture {
+    anchor_frame: f64,
+    anchor_y: f32,
     initial: Selection,
     handle: Option<(Handle, usize)>,
     additive: bool,
@@ -26,12 +37,59 @@ pub struct Gesture {
     pan: Option<(f64, f32)>,
 }
 impl Editor {
+    // Rune clamps vertical scrolling to the height of its tracks. A single
+    // view-only spacer covers the empty rows, however far down we scroll.
+    pub fn remove_spacer(&mut self) {
+        if let Some(spacer) = self.timeline.tracks().get(self.project.tracks.len()) {
+            self.timeline.remove_track(&spacer.id.clone());
+        }
+    }
+    pub fn scroll_tracks(&mut self, y: f32) {
+        if !y.is_finite() {
+            return;
+        }
+        let height = self.timeline.viewport().viewport_size[1];
+        let count = self.project.tracks.len();
+        let extra = y + height - count as f32 * LANE_HEIGHT;
+        if extra > 0. {
+            if let Some(spacer) = self.timeline.tracks().get(count) {
+                if extra > spacer.height {
+                    let id = spacer.id.clone();
+                    self.timeline.track_mut(&id).unwrap().height = extra + height;
+                }
+            } else {
+                let mut id = "empty-lanes".to_owned();
+                while self.timeline.track(&id.clone().into()).is_some() {
+                    id.push('-');
+                }
+                self.timeline
+                    .add_track(TimelineTrack::new(id, "").height(extra + height));
+            }
+        } else {
+            self.remove_spacer();
+        }
+        self.timeline.set_scroll_y(y);
+    }
+    pub fn fit_sequence(&mut self) {
+        self.scroll_tracks(0.);
+        self.timeline.fit_content(12.);
+    }
+    pub fn lane_wheel(&mut self, ev: rune::WheelEvent, tx: &mut Tx) -> bool {
+        if ev.mods.ctrl || ev.mods.cmd || ev.mods.shift {
+            return self.timeline.handle_wheel(ev, tx);
+        }
+        self.scroll_tracks(self.timeline.scroll_y() - ev.dy);
+        self.timeline.pan_by_px(ev.dx, 0.);
+        tx.instant();
+        true
+    }
     fn lane_at(&self, y: f32) -> Option<usize> {
-        let lane = self.timeline.track_at_y(y)?;
-        self.project
-            .tracks
-            .iter()
-            .position(|t| t.id == lane.id.as_str())
+        let height = self.timeline.viewport().viewport_size[1];
+        if !y.is_finite() {
+            return None;
+        }
+        let y = y.clamp(0., height - 0.01) + self.timeline.scroll_y();
+        Some((y / LANE_HEIGHT).floor() as usize)
     }
     fn snap(&self, edges: &[i64], exclude: &Selection, delta: i64) -> i64 {
         let cfg = self.timeline.snap_config();
@@ -65,7 +123,7 @@ impl Editor {
         }
         delta + closest.unwrap_or(0)
     }
-    fn shifted(&self, kind: Handle, rows: isize, delta: i64, bypass: bool) -> DragPreview {
+    fn shifted(&mut self, kind: Handle, rows: isize, delta: i64, bypass: bool) -> DragPreview {
         let mut state = self.snapshot();
         let ids = self.expand(state.selected.clone());
         let selected = members(&state.tracks, &ids);
@@ -95,7 +153,7 @@ impl Editor {
                 Handle::Body => {
                     o.start += dx;
                     match i.checked_add_signed(rows) {
-                        Some(j) if j < state.tracks.len() => j,
+                        Some(j) => j,
                         _ => {
                             error = Some("Move exceeds the available tracks");
                             continue;
@@ -113,6 +171,7 @@ impl Editor {
                     i
                 }
             };
+            self.extend_tracks(&mut state, target);
             state.tracks[target].objects.push(o);
         }
         let error = error.or_else(|| self.validate(&state).err());
@@ -138,6 +197,8 @@ impl Editor {
                 _ => None,
             };
             let mut gesture = Gesture {
+                anchor_frame: self.timeline.x_to_frame_f64(d.start_x),
+                anchor_y: d.start_y + self.timeline.scroll_y(),
                 initial: initial.clone(),
                 on_click: None,
                 handle: None,
@@ -172,6 +233,7 @@ impl Editor {
             self.edit.gesture = Some(gesture);
             return;
         }
+        let previous = self.edit.edge_scroll.take();
         let Some(g) = &self.edit.gesture else { return };
         let done = matches!(d.phase, Phase::Up);
         if done && d.cancelled() {
@@ -182,40 +244,14 @@ impl Editor {
         if let Some((x, y)) = g.pan {
             self.timeline
                 .set_scroll_frame(x - d.dx as f64 / self.timeline.px_per_frame());
-            self.timeline.set_scroll_y(y - d.dy);
+            self.scroll_tracks(y - d.dy);
         } else if d.dx.abs().max(d.dy.abs()) >= 3. {
-            if let Some((kind, row)) = g.handle {
-                let delta = (d.dx as f64 / self.timeline.px_per_frame()).round() as i64;
-                let rows = self
-                    .lane_at(d.start_y + d.dy)
-                    .map_or(0, |i| i as isize - row as isize);
-                let preview = self.shifted(kind, rows, delta, tx.mods().alt || d.press_mods().alt);
-                self.notice = preview.error.unwrap_or_default().into();
-                self.edit.preview = Some(preview);
-            } else {
-                let (x, y) = (d.start_x + d.dx.min(0.), d.start_y + d.dy.min(0.));
-                let (w, h) = (d.dx.abs(), d.dy.abs());
-                self.edit.marquee = Some([x, y, w, h]);
-                let mut ids = if g.additive {
-                    g.initial.clone()
-                } else {
-                    Selection::new()
-                };
-                for (i, t) in self.project.tracks.iter().enumerate() {
-                    let top = i as f32 * 58. - self.timeline.scroll_y();
-                    if y + h < top || y > top + 58. {
-                        continue;
-                    }
-                    for o in &t.objects {
-                        if self.timeline.frame_to_x(o.start as f64) < x + w
-                            && self.timeline.frame_to_x(o.end() as f64) > x
-                        {
-                            ids.insert(o.id.clone());
-                        }
-                    }
-                }
-                self.select(self.expand(ids));
+            let (x, y) = (d.start_x + d.dx, d.start_y + d.dy);
+            let bypass = tx.mods().alt || d.press_mods().alt;
+            if !done {
+                self.arm_scroll(x, y, bypass, None, previous, tx);
             }
+            self.preview_lane(x, y, bypass);
         } else {
             self.edit.preview = None;
             if done {
@@ -238,6 +274,7 @@ impl Editor {
             return;
         }
         tx.instant();
+        let previous = self.edit.edge_scroll.take();
         if d.cancelled() {
             self.edit.preview = None;
             return;
@@ -266,31 +303,152 @@ impl Editor {
             if x < left || x >= left + w || y < top || y >= top + h {
                 return;
             }
-            let Some(i) = s.lane_at(y - top) else { return };
-            let mut at = s.timeline.x_to_frame(x - left).max(0);
-            if !bypass {
-                at = s
-                    .snap(&[at], &Selection::new(), 0)
-                    .saturating_add(at)
-                    .max(0);
+            if !done {
+                s.arm_scroll(x - left, y - top, bypass, Some(id), previous, tx);
             }
-            if done {
-                s.drop_excerpt(id, i, at);
-            } else {
-                let mut state = s.snapshot();
-                let o = s.excerpt(id, at);
-                state.tracks[i].objects.push(o);
-                // Insert and overwrite resolve overlaps in the review step.
-                let error = if state.tracks[i].locked {
-                    Some("Unlock the destination track first")
-                } else if s.edit.mode == Mode::Protect {
-                    s.validate(&state).err()
-                } else {
-                    None
-                };
-                s.edit.preview = Some(DragPreview { state, error });
-            }
+            s.preview_bin(id, x - left, y - top, bypass, done);
         });
+    }
+    fn preview_bin(&mut self, id: SourceId, x: f32, y: f32, bypass: bool, done: bool) {
+        let Some(i) = self.lane_at(y) else { return };
+        let mut at = self.timeline.x_to_frame(x).max(0);
+        if !bypass {
+            at = self
+                .snap(&[at], &Selection::new(), 0)
+                .saturating_add(at)
+                .max(0);
+        }
+        if done {
+            self.drop_excerpt(id, i, at);
+        } else {
+            let mut state = self.snapshot();
+            let mut locked = false;
+            for (index, obj) in self.excerpt_items(id, i, at) {
+                self.extend_tracks(&mut state, index);
+                locked |= state.tracks[index].locked;
+                state.tracks[index].objects.push(obj);
+            }
+            // Insert and overwrite resolve overlaps in the review step.
+            let error = if locked {
+                Some("Unlock the destination track first")
+            } else if self.edit.mode == Mode::Protect {
+                self.validate(&state).err()
+            } else {
+                None
+            };
+            self.edit.preview = Some(DragPreview { state, error });
+        }
+    }
+    fn preview_lane(&mut self, px: f32, py: f32, bypass: bool) {
+        let Some(g) = &self.edit.gesture else { return };
+        if let Some((kind, row)) = g.handle {
+            let delta = (self.timeline.x_to_frame_f64(px) - g.anchor_frame).round() as i64;
+            let rows = self.lane_at(py).map_or(0, |i| i as isize - row as isize);
+            let preview = self.shifted(kind, rows, delta, bypass);
+            self.notice = preview.error.unwrap_or_default().into();
+            self.edit.preview = Some(preview);
+        } else {
+            let anchor = self.timeline.frame_to_x(g.anchor_frame);
+            let anchor_y = g.anchor_y - self.timeline.scroll_y();
+            let (x, y) = (anchor.min(px), anchor_y.min(py));
+            let (w, h) = ((px - anchor).abs(), (py - anchor_y).abs());
+            self.edit.marquee = Some([x, y, w, h]);
+            let mut ids = if g.additive {
+                g.initial.clone()
+            } else {
+                Selection::new()
+            };
+            for (i, t) in self.project.tracks.iter().enumerate() {
+                let top = i as f32 * LANE_HEIGHT - self.timeline.scroll_y();
+                if y + h < top || y > top + LANE_HEIGHT {
+                    continue;
+                }
+                for o in &t.objects {
+                    if self.timeline.frame_to_x(o.start as f64) < x + w
+                        && self.timeline.frame_to_x(o.end() as f64) > x
+                    {
+                        ids.insert(o.id.clone());
+                    }
+                }
+            }
+            self.select(self.expand(ids));
+        }
+    }
+
+    // The pointer can stay still for many frames while the timeline moves beneath it.
+    fn arm_scroll(
+        &mut self,
+        x: f32,
+        y: f32,
+        bypass: bool,
+        source: Option<SourceId>,
+        previous: Option<EdgeScroll>,
+        tx: &mut Tx,
+    ) {
+        if self.edge_speed(x, y) != [0., 0.] {
+            self.edit.edge_scroll = Some(EdgeScroll {
+                x,
+                y,
+                bypass,
+                source,
+                last_tick: previous.and_then(|p| p.last_tick),
+            });
+            tx.request_poll();
+        }
+    }
+    fn edge_speed(&self, x: f32, y: f32) -> [f32; 2] {
+        let [w, h] = self.timeline.viewport().viewport_size;
+        let axis = |pos: f32, size: f32, band: f32, offset: f64| {
+            let band = band.min(size / 2.);
+            let delta = (pos - size + band).clamp(0., band) - (band - pos).clamp(0., band);
+            if delta < 0. && offset == 0. {
+                0.
+            } else {
+                delta * 20.
+            }
+        };
+        let vertical = if self
+            .edit
+            .gesture
+            .as_ref()
+            .is_some_and(|g| matches!(g.handle, Some((Handle::Left | Handle::Right, _))))
+        {
+            0.
+        } else {
+            axis(y, h, 18., self.timeline.scroll_y() as f64)
+        };
+        [axis(x, w, 40., self.timeline.scroll_frame()), vertical]
+    }
+    pub fn scroll_drag(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(mut edge) = self.edit.edge_scroll.take() else {
+            return false;
+        };
+        if self.panel != Panel::Monitor || self.edit.pending.is_some() {
+            return false;
+        }
+        let [vx, vy] = self.edge_speed(edge.x, edge.y);
+        if vx == 0. && vy == 0. {
+            return false;
+        }
+        let elapsed = edge
+            .last_tick
+            .replace(now)
+            .map_or(0., |last| (now - last).clamp(0., 0.05));
+        self.edit.edge_scroll = Some(edge);
+        tx.wake_after(std::time::Duration::from_millis(16));
+        if elapsed == 0. {
+            return false;
+        }
+        self.timeline.pan_by_px(-vx * elapsed as f32, 0.);
+        if vy != 0. {
+            self.scroll_tracks(self.timeline.scroll_y() + vy * elapsed as f32);
+        }
+        if let Some(id) = edge.source {
+            self.preview_bin(id, edge.x, edge.y, edge.bypass, false);
+        } else {
+            self.preview_lane(edge.x, edge.y, edge.bypass);
+        }
+        true
     }
     pub fn overlay(&self) -> Shape {
         let mut shape = Shape::new();
@@ -350,22 +508,21 @@ impl Editor {
             _ => return shape,
         };
         let tint = Color::srgb(if invalid { 0xff565e } else { 0x68e6cc });
-        let mut top = -self.timeline.scroll_y();
-        for ((old, new), lane) in self
-            .project
-            .tracks
-            .iter()
-            .zip(&next.tracks)
-            .zip(self.timeline.tracks())
-        {
+        let empty = crate::Track::default();
+        for (i, new) in next.tracks.iter().enumerate() {
+            let top = i as f32 * LANE_HEIGHT - self.timeline.scroll_y();
+            if top + LANE_HEIGHT < 0. || top > self.timeline.viewport().viewport_size[1] {
+                continue;
+            }
+            let old = self.project.tracks.get(i).unwrap_or(&empty);
             // Match Rune's clip inset. Draw originals first so a short move
             // still shows the complete destination over the shared area.
             let y = top + 4.;
-            top += lane.height;
+
             let rect = |o: &Object| {
                 let x = self.timeline.frame_to_x(o.start as f64);
                 let right = self.timeline.frame_to_x(o.end() as f64);
-                [x.min(right), y, (right - x).abs().max(2.), lane.height - 8.]
+                [x.min(right), y, (right - x).abs().max(2.), LANE_HEIGHT - 8.]
             };
             for o in &old.objects {
                 if !new.objects.contains(o) {

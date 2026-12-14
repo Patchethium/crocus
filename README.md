@@ -139,7 +139,20 @@ Ctrl on macOS. The menu dims commands that cannot run on the current selection.
 | Toggle independent editing of group members | L |
 | Undo or redo | Ctrl+Z or Ctrl+Shift+Z |
 | Cycle Protect, Insert and Overwrite | P or the mode button |
-| Pan, zoom or fit | Shift-drag empty space, +/− or Ctrl+wheel, 0 |
+| Scroll tracks | Wheel over the track headers or lanes, or Shift-drag empty space |
+| Pan through time | Shift+wheel, horizontal trackpad scroll or Shift-drag empty space |
+| Zoom or fit | +/− or Ctrl+wheel, 0 |
+
+Scroll down past the last track to see empty rows. Click **+ Track N** or
+drop a clip there to create tracks through that row. Linked clips keep their
+relative track positions. Undo removes the new tracks and reverses the drop
+together. Scrolling alone leaves the project and export length unchanged.
+
+Scroll right past the last clip to work in empty time. Hold a clip, bin item
+or selection rectangle near any edge to keep scrolling. Trim handles scroll
+horizontally. Moving closer to the edge scrolls faster. Playback and frame
+stepping keep the playhead in view. Press **0** to fit the edit and return
+to the top track.
 
 Drag a bin item onto a lane to place its marked range there. **Protect**
 rejects overlaps. **Insert** opens space for the full span on each affected

@@ -117,9 +117,10 @@ struct Import {
     place: bool,
     target: Option<SourceId>,
 }
+const LANE_HEIGHT: f32 = 58.;
 fn lane(track: &Track) -> TimelineTrack {
     let mut lane = TimelineTrack::new(track.id.clone(), track.name.clone())
-        .height(58.)
+        .height(LANE_HEIGHT)
         .locked(track.locked);
     lane.muted = track.hidden;
     lane
@@ -759,6 +760,7 @@ impl Editor {
     }
     fn add_track(&mut self) {
         let before = self.snapshot();
+        self.remove_spacer();
         let id = format!("track-{}", self.id());
         self.project.tracks.push(Track::new(
             &id,
@@ -781,8 +783,9 @@ impl Editor {
         tracks.swap(i, j);
         // Rune has no reorder operation. Restore the view in document order.
         let clips = self.timeline.clips().to_vec();
-        for t in tracks.iter() {
-            self.timeline.remove_track(&t.id.clone().into());
+        let y = self.timeline.scroll_y();
+        for t in self.timeline.tracks().to_vec() {
+            self.timeline.remove_track(&t.id);
         }
         for t in tracks {
             self.timeline.add_track(lane(t));
@@ -790,6 +793,7 @@ impl Editor {
         for c in clips {
             self.timeline.add_clip(c);
         }
+        self.scroll_tracks(y);
         self.confirm = false;
         self.remember(before);
     }
@@ -804,6 +808,7 @@ impl Editor {
             return;
         }
         let before = self.snapshot();
+        self.remove_spacer();
         self.timeline.remove_track(&self.track.clone().into());
         self.project.tracks.retain(|t| t.id != self.track);
         self.select_track(self.project.tracks[0].id.clone());
@@ -1566,7 +1571,16 @@ impl Editor {
                 engine.play_from(start_sample);
             }
         }
+        self.follow_playhead();
         self.playing = true;
+    }
+    fn follow_playhead(&mut self) {
+        let width = self.timeline.viewport().viewport_size[0];
+        let x = self.timeline.frame_to_x(self.timeline.playhead() as f64);
+        let target = x.clamp(width * 0.1, width * 0.9);
+        if x != target {
+            self.timeline.pan_by_px(target - x, 0.);
+        }
     }
     fn step(&mut self, delta: i64) {
         self.pause();
@@ -1578,10 +1592,16 @@ impl Editor {
         self.timeline.set_playhead(
             (self.timeline.playhead() + delta).min(self.timeline.content_end_frame() - 1),
         );
+        self.follow_playhead();
     }
     fn zoom(&mut self, factor: f64) {
         let x = self.timeline.frame_to_x(self.timeline.playhead() as f64);
-        self.timeline.zoom_around_x(factor, x);
+        let width = self.timeline.viewport().viewport_size[0];
+        if (0.0..=width).contains(&x) {
+            self.timeline.zoom_around_x(factor, x);
+        } else {
+            self.timeline.zoom_by(factor);
+        }
     }
 }
 
@@ -1628,6 +1648,7 @@ fn setup(s: &mut Editor, wake: Waker) {
 fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.update_import(tx);
     changed |= s.poll_export(tx);
+    changed |= s.scroll_drag(now, tx);
     let before = s.timeline.playhead();
     let playing = s.playing;
     if let Some(id) = s.monitor {
@@ -1664,6 +1685,9 @@ fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
             frame + ((now - start) * s.timeline.fps()).floor() as i64
         };
         s.timeline.set_playhead(next.min(last));
+        if next != before {
+            s.follow_playhead();
+        }
         if next >= last {
             s.pause();
         } else {
@@ -1821,7 +1845,7 @@ fn key(s: &mut Editor, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) if t == "+" || t == "=" => s.zoom(2.),
         Key::Text(t) if t == "-" => s.zoom(0.5),
         Key::Text(t) if t == "0" => {
-            s.timeline.fit_content(12.);
+            s.fit_sequence();
         }
         _ => return false,
     }
@@ -1976,7 +2000,7 @@ fn native_menu_items() -> Vec<MenuItem<Editor>> {
         .menu("View"),
         MenuItem::separator().menu("View"),
         MenuItem::new("Fit sequence", |s: &mut Editor, _| {
-            s.timeline.fit_content(12.);
+            s.fit_sequence();
         })
         .id("view.fit")
         .menu("View"),
