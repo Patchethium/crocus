@@ -15,8 +15,9 @@ The Rune editor previews videos, PNG/JPEG still images and WAV/MP3/AAC audio on
 an editable stack of tracks. Move clips between tracks, drag their edges to trim
 or stretch stills, split at the playhead, composite transparent overlays, and
 mix audio with waveforms, volume, pan, mute, solo, fades and stereo level meters.
-Gaps display black and output silence. Save, reopen and recover `.crocus`
-projects with relative media paths and offline relinking. Export a finished edit or a frame range to MP4.
+Gaps display black and output silence. Image and layer scaling use bicubic
+interpolation. Save, reopen and recover `.crocus` projects with relative media
+paths and offline relinking. Export a finished edit or a frame range to MP4.
 
 - [x] Rune timeline with zoom, snapping and frame stepping
 - [ ] Cross-platform (Windows, macOS, Linux)

@@ -423,7 +423,7 @@ pub fn composite(canvas_w: u32, canvas_h: u32, layers: &[(&ImageFrame, Transform
                 if sx < 0.0 || sx >= sw_f || sy < 0.0 || sy >= sh_f {
                     continue;
                 }
-                let [sb, sg, sr, sa] = sample_bilinear(&src.bgra, sw, sh, sx, sy);
+                let [sb, sg, sr, sa] = sample_bicubic(&src.bgra, sw, sh, sx, sy);
                 let alpha = (sa / 255.0) * opacity;
                 if alpha <= 0.0 {
                     continue;
@@ -447,33 +447,65 @@ pub fn composite(canvas_w: u32, canvas_h: u32, layers: &[(&ImageFrame, Transform
     dst
 }
 
+fn cubic_weight(t: f64) -> f64 {
+    const A: f64 = -0.5;
+    let t = t.abs();
+    if t <= 1.0 {
+        (A + 2.0) * t * t * t - (A + 3.0) * t * t + 1.0
+    } else if t < 2.0 {
+        A * t * t * t - 5.0 * A * t * t + 8.0 * A * t - 4.0 * A
+    } else {
+        0.0
+    }
+}
+
 #[inline]
-fn sample_bilinear(bgra: &[u8], w: usize, h: usize, sx: f64, sy: f64) -> [f64; 4] {
-    let fx = (sx - 0.5).clamp(0.0, (w - 1) as f64);
-    let fy = (sy - 0.5).clamp(0.0, (h - 1) as f64);
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
+fn sample_bicubic(bgra: &[u8], w: usize, h: usize, sx: f64, sy: f64) -> [f64; 4] {
+    let fx = sx - 0.5;
+    let fy = sy - 0.5;
+    let x0 = fx.floor() as isize;
+    let y0 = fy.floor() as isize;
     let tx = fx - x0 as f64;
     let ty = fy - y0 as f64;
-
-    let i00 = (y0 * w + x0) * 4;
-    let i10 = (y0 * w + x1) * 4;
-    let i01 = (y1 * w + x0) * 4;
-    let i11 = (y1 * w + x1) * 4;
-
-    let w00 = (1.0 - tx) * (1.0 - ty);
-    let w10 = tx * (1.0 - ty);
-    let w01 = (1.0 - tx) * ty;
-    let w11 = tx * ty;
-
+    let wx = [
+        cubic_weight(tx + 1.0),
+        cubic_weight(tx),
+        cubic_weight(1.0 - tx),
+        cubic_weight(2.0 - tx),
+    ];
+    let wy = [
+        cubic_weight(ty + 1.0),
+        cubic_weight(ty),
+        cubic_weight(1.0 - ty),
+        cubic_weight(2.0 - ty),
+    ];
+    let max_x = (w - 1) as isize;
+    let max_y = (h - 1) as isize;
+    let xs = [
+        (x0 - 1).clamp(0, max_x) as usize,
+        x0.clamp(0, max_x) as usize,
+        (x0 + 1).clamp(0, max_x) as usize,
+        (x0 + 2).clamp(0, max_x) as usize,
+    ];
+    let ys = [
+        (y0 - 1).clamp(0, max_y) as usize,
+        y0.clamp(0, max_y) as usize,
+        (y0 + 1).clamp(0, max_y) as usize,
+        (y0 + 2).clamp(0, max_y) as usize,
+    ];
     let mut out = [0.0; 4];
-    for c in 0..4 {
-        out[c] = bgra[i00 + c] as f64 * w00
-            + bgra[i10 + c] as f64 * w10
-            + bgra[i01 + c] as f64 * w01
-            + bgra[i11 + c] as f64 * w11;
+    for (j, &sy_idx) in ys.iter().enumerate() {
+        let row = sy_idx * w;
+        for (i, &sx_idx) in xs.iter().enumerate() {
+            let weight = wx[i] * wy[j];
+            let idx = (row + sx_idx) * 4;
+            for c in 0..4 {
+                out[c] += bgra[idx + c] as f64 * weight;
+            }
+        }
+    }
+    for c in &mut out {
+        *c = c.clamp(0.0, 255.0);
     }
     out
 }
