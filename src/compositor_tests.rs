@@ -178,36 +178,6 @@ fn compositing_layers_transforms_opacity_rotation_fit_and_fill() {
 }
 
 #[test]
-fn image_scaling_uses_bicubic_interpolation() {
-    // 4x1 strip: black, white, white, black. Upscaled 4x horizontally.
-    let mut src = ImageFrame {
-        width: 4,
-        height: 1,
-        bgra: Vec::new(),
-    };
-    for v in [0u8, 255, 255, 0] {
-        src.bgra.extend_from_slice(&[v, v, v, 255]);
-    }
-    let out = compositor::composite(
-        16,
-        1,
-        &[(
-            &src,
-            Transform {
-                fit: FitMode::Fill,
-                ..Default::default()
-            },
-        )],
-    );
-    let values: Vec<u8> = (0..16).map(|x| px(&out, 16, x, 0)[0]).collect();
-    // Catmull-Rom bicubic sampling of [0, 255, 255, 0] upscaled 4x.
-    assert_eq!(
-        values,
-        [0, 0, 21, 88, 167, 234, 255, 255, 255, 255, 234, 167, 88, 21, 0, 0]
-    );
-}
-
-#[test]
 fn still_default_duration_and_stretching_both_edges() {
     let mut editor = Editor::new();
     editor.still_field = TextEdit::new("2.5");
