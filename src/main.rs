@@ -32,7 +32,7 @@ use rune::{
 use rune_kit_core::{TimelineClip, TimelineMarker, TimelineState, TimelineTrack};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
@@ -88,127 +88,10 @@ struct ViewerDrag {
     base_size: (f64, f64),
     start_angle: f64,
 }
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 struct CompositeKey {
     canvas: (u32, u32),
     layers: Vec<(SourceId, Option<i64>, Transform)>,
-}
-struct CompositeJob {
-    width: u32,
-    height: u32,
-    layers: Vec<(Arc<ImageFrame>, Transform, compositor::LayerKey)>,
-    key: CompositeKey,
-    wake: Option<Waker>,
-}
-struct CompositeResult {
-    width: u32,
-    height: u32,
-    bgra: Vec<u8>,
-    key: CompositeKey,
-}
-struct CompositeShared {
-    pending: Option<CompositeJob>,
-    result: Option<CompositeResult>,
-    stop: bool,
-}
-struct CompositeWorker {
-    shared: Arc<(Mutex<CompositeShared>, Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-impl CompositeWorker {
-    fn new() -> Self {
-        let shared = Arc::new((
-            Mutex::new(CompositeShared {
-                pending: None,
-                result: None,
-                stop: false,
-            }),
-            Condvar::new(),
-        ));
-        let thread_shared = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("crocus-composite".into())
-            .spawn(move || {
-                let mut cache = compositor::CompositeCache::new();
-                loop {
-                    let job = {
-                        let (lock, ready) = &*thread_shared;
-                        let mut state = lock.lock().unwrap();
-                        loop {
-                            if state.stop {
-                                return;
-                            }
-                            if let Some(job) = state.pending.take() {
-                                break job;
-                            }
-                            state = ready.wait(state).unwrap();
-                        }
-                    };
-                    let bgra = {
-                        let layers: Vec<_> = job
-                            .layers
-                            .iter()
-                            .map(|(frame, transform, key)| compositor::CompositeLayer {
-                                frame: frame.as_ref(),
-                                transform: *transform,
-                                key: Some(*key),
-                            })
-                            .collect();
-                        cache.composite(job.width, job.height, &layers)
-                    };
-                    let wake = job.wake.clone();
-                    {
-                        let (lock, _) = &*thread_shared;
-                        let mut state = lock.lock().unwrap();
-                        if state.stop {
-                            return;
-                        }
-                        state.result = Some(CompositeResult {
-                            width: job.width,
-                            height: job.height,
-                            bgra,
-                            key: job.key,
-                        });
-                    }
-                    if let Some(wake) = wake {
-                        wake();
-                    }
-                }
-            })
-            .expect("spawn composite worker");
-        Self {
-            shared,
-            thread: Some(thread),
-        }
-    }
-    fn submit(&self, job: CompositeJob) {
-        let (lock, ready) = &*self.shared;
-        let mut state = lock.lock().unwrap();
-        state.pending = Some(job);
-        ready.notify_one();
-    }
-    fn clear_pending(&self) {
-        let (lock, _) = &*self.shared;
-        lock.lock().unwrap().pending = None;
-    }
-    fn take_result(&self) -> Option<CompositeResult> {
-        let (lock, _) = &*self.shared;
-        lock.lock().unwrap().result.take()
-    }
-}
-impl Drop for CompositeWorker {
-    fn drop(&mut self) {
-        {
-            let (lock, ready) = &*self.shared;
-            let mut state = lock.lock().unwrap();
-            state.stop = true;
-            state.pending = None;
-            ready.notify_all();
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
 #[derive(Clone, PartialEq, Eq)]
 enum PendingIntent {
@@ -270,8 +153,6 @@ struct Editor {
     composite_surface: NativeSurface,
     composite_serial: u64,
     composite_key: Option<CompositeKey>,
-    composite_requested: Option<CompositeKey>,
-    composite_worker: Option<CompositeWorker>,
     composite_active: bool,
     configured: bool,
     panel: Panel,
@@ -283,7 +164,6 @@ struct Editor {
     offline: BTreeMap<SourceId, String>,
 
     previews: HashMap<SourceId, Preview>,
-    preview_epoch: u64,
     queue: VecDeque<QueueItem>,
     opening: Option<Import>,
     monitor: Option<SourceId>,
@@ -337,8 +217,6 @@ impl Editor {
             composite_surface: NativeSurface::new(),
             composite_serial: 0,
             composite_key: None,
-            composite_requested: None,
-            composite_worker: None,
             composite_active: false,
             configured: false,
             panel: Panel::Monitor,
@@ -350,7 +228,6 @@ impl Editor {
             offline: BTreeMap::new(),
 
             previews: HashMap::new(),
-            preview_epoch: 0,
             queue: VecDeque::new(),
             opening: None,
             monitor: None,
@@ -479,7 +356,6 @@ impl Editor {
         self.library.remove(&id);
         self.audio_buffers.remove(&id);
         self.previews.remove(&id);
-        self.preview_epoch = self.preview_epoch.wrapping_add(1);
         self.notice.clear();
         if !new_path.is_file() {
             self.offline
@@ -654,8 +530,6 @@ impl Editor {
         self.library.clear();
         self.audio_buffers.clear();
         self.previews.clear();
-        self.preview_epoch = self.preview_epoch.wrapping_add(1);
-        self.clear_composite();
         self.offline.clear();
         self.queue.clear();
         self.opening = None;
@@ -1118,24 +992,16 @@ impl Editor {
             ((ph as f64 * scale).round() as u32).max(1),
         )
     }
-    fn clear_composite(&mut self) {
-        self.composite_active = false;
-        self.composite_key = None;
-        self.composite_requested = None;
-        if let Some(worker) = &self.composite_worker {
-            worker.clear_pending();
-            let _ = worker.take_result();
-        }
-    }
     fn update_composite(&mut self) -> bool {
         if self.monitor.is_some() {
-            self.clear_composite();
+            self.composite_active = false;
             return false;
         }
         let playhead = self.timeline.playhead();
         let visible = self.project.visible_layers(playhead);
         if visible.is_empty() {
-            self.clear_composite();
+            self.composite_active = false;
+            self.composite_key = None;
             return false;
         }
         let needs_composite = visible.len() > 1
@@ -1144,15 +1010,14 @@ impl Editor {
                     || !Transform::from_effects(&o.effects).is_default()
             });
         if !needs_composite {
-            self.clear_composite();
+            self.composite_active = false;
             return false;
         }
 
         let (cw, ch) = self.preview_canvas_size();
         let ratio = cw as f64 / self.project.settings.width.max(1) as f64;
         let mut key_layers = Vec::with_capacity(visible.len());
-        let mut job_layers: Vec<(Arc<ImageFrame>, Transform, compositor::LayerKey)> =
-            Vec::with_capacity(visible.len());
+        let mut owned_frames: Vec<(Arc<ImageFrame>, Transform)> = Vec::with_capacity(visible.len());
 
         // Iterate back-to-front so upper tracks composite over lower tracks.
         for &(_, obj) in visible.iter().rev() {
@@ -1169,77 +1034,41 @@ impl Editor {
                 .get(&src_id)
                 .and_then(|p| p.last_frame.clone())
             {
-                let ptr = Arc::as_ptr(&frame) as usize;
-                job_layers.push((
-                    frame,
-                    t.scaled_for_canvas(ratio),
-                    compositor::LayerKey {
-                        source: src_id.0,
-                        frame: shown.unwrap_or(-1),
-                        ptr,
-                        epoch: self.preview_epoch,
-                    },
-                ));
+                owned_frames.push((frame, t.scaled_for_canvas(ratio)));
             }
         }
-        if job_layers.is_empty() {
-            self.clear_composite();
+        if owned_frames.is_empty() {
+            self.composite_active = false;
             return false;
         }
         let key = CompositeKey {
             canvas: (cw, ch),
             layers: key_layers,
         };
-        let mut changed = false;
-        let done = self
-            .composite_worker
-            .as_ref()
-            .and_then(|worker| worker.take_result());
-        if let Some(done) = done {
-            if done.key == key {
-                self.composite_serial += 1;
-                let byte_frame = ByteFrame {
-                    width: done.width,
-                    height: done.height,
-                    format: Format::Bgra,
-                    color: Default::default(),
-                    planes: [done.bgra, Vec::new()],
-                };
-                if self
-                    .composite_surface
-                    .push_bytes(byte_frame, self.composite_serial)
-                    .is_ok()
-                {
-                    self.composite_key = Some(key.clone());
-                    self.composite_active = true;
-                    changed = true;
-                    if let Some(worker) = &self.composite_worker {
-                        worker.clear_pending();
-                    }
-                }
-            }
+        if self.composite_key.as_ref() == Some(&key) && self.composite_active {
+            return false;
         }
-        if self.composite_active && self.composite_key.as_ref() == Some(&key) {
-            return changed;
+        let refs: Vec<(&ImageFrame, Transform)> =
+            owned_frames.iter().map(|(f, t)| (f.as_ref(), *t)).collect();
+        let bgra = compositor::composite(cw, ch, &refs);
+        self.composite_serial += 1;
+        let byte_frame = ByteFrame {
+            width: cw,
+            height: ch,
+            format: Format::Bgra,
+            color: Default::default(),
+            planes: [bgra, Vec::new()],
+        };
+        if self
+            .composite_surface
+            .push_bytes(byte_frame, self.composite_serial)
+            .is_ok()
+        {
+            self.composite_key = Some(key);
+            self.composite_active = true;
+            return true;
         }
-        if self.composite_requested.as_ref() != Some(&key) {
-            if self.composite_worker.is_none() {
-                self.composite_worker = Some(CompositeWorker::new());
-            }
-            let wake = self.wake.clone();
-            self.composite_worker
-                .as_ref()
-                .unwrap()
-                .submit(CompositeJob {
-                    width: cw,
-                    height: ch,
-                    layers: job_layers,
-                    key: key.clone(),
-                    wake,
-                });
-            self.composite_requested = Some(key);
-        }
-        changed
+        false
     }
     fn object_source_size(&self, obj: &Object) -> (u32, u32) {
         let src_id = match &obj.kind {
@@ -1327,6 +1156,7 @@ impl Editor {
         {
             t.write_to_effects(&mut obj.effects);
         }
+        self.composite_key = None;
         self.edited = true;
         if let Some(before) = before {
             self.remember(before);
@@ -2261,71 +2091,6 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Mods, Runtime};
-
-    #[test]
-    fn composite_worker_returns_latest_job() {
-        let worker = CompositeWorker::new();
-        let mut bgra = Vec::new();
-        for _ in 0..16 {
-            bgra.extend_from_slice(&[10, 20, 30, 255]);
-        }
-        let frame = Arc::new(ImageFrame {
-            width: 4,
-            height: 4,
-            bgra,
-        });
-        let layers = vec![(
-            frame,
-            Transform::default(),
-            compositor::LayerKey {
-                source: 1,
-                frame: 0,
-                ptr: 7,
-                epoch: 0,
-            },
-        )];
-        let key = |x: f64| CompositeKey {
-            canvas: (4, 4),
-            layers: vec![(
-                SourceId(1),
-                Some(0),
-                Transform {
-                    x,
-                    ..Default::default()
-                },
-            )],
-        };
-        let first = key(0.0);
-        let latest = key(1.0);
-        worker.submit(CompositeJob {
-            width: 4,
-            height: 4,
-            layers: layers.clone(),
-            key: first,
-            wake: None,
-        });
-        worker.submit(CompositeJob {
-            width: 4,
-            height: 4,
-            layers,
-            key: latest.clone(),
-            wake: None,
-        });
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(result) = worker.take_result() {
-                if result.key == latest {
-                    assert_eq!(result.bgra.len(), 4 * 4 * 4);
-                    break;
-                }
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "composite worker timed out"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
 
     #[test]
     fn explicit_input_wins_over_debug_sample() {

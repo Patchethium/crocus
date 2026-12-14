@@ -3,11 +3,7 @@ use crate::project::Effect;
 use ffmpeg_next as ff;
 use rune::TextEdit;
 use serde_json::json;
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, path::Path};
 
 pub const TRANSFORM_EFFECT: &str = "crocus.transform";
 pub const OPACITY_EFFECT: &str = "crocus.opacity";
@@ -345,275 +341,145 @@ pub fn thumbnail_bgra(frame: &ImageFrame) -> Vec<u8> {
     out
 }
 
-/// Identity of a source frame for the prefilter cache. `ptr` distinguishes decoded images
-/// that reuse a source/frame pair after a relink.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LayerKey {
-    pub source: u64,
-    pub frame: i64,
-    pub ptr: usize,
-    pub epoch: u64,
-}
-
-/// One layer to composite. `key` enables caching of the prefiltered downscale.
-#[derive(Clone, Copy)]
-pub struct CompositeLayer<'a> {
-    pub frame: &'a ImageFrame,
-    pub transform: Transform,
-    pub key: Option<LayerKey>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct CacheKey {
-    layer: LayerKey,
-    sw: u32,
-    sh: u32,
-    dw: u32,
-    dh: u32,
-    scale_x: u64,
-    scale_y: u64,
-}
-
-struct CacheEntry {
-    frame: Arc<ImageFrame>,
-    used: u64,
-}
-
-/// Caches prefiltered downscaled source frames across composites so moving, rotating or
-/// fading a layer does not re-filter the full-resolution source every time.
-pub struct CompositeCache {
-    entries: HashMap<CacheKey, CacheEntry>,
-    tick: u64,
-}
-
-impl Default for CompositeCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CompositeCache {
-    const MAX_ENTRIES: usize = 8;
-
-    pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            tick: 0,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn cached_entries(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn filtered(
-        &mut self,
-        src: &ImageFrame,
-        key: Option<LayerKey>,
-        scale_x: f64,
-        scale_y: f64,
-        dw: usize,
-        dh: usize,
-    ) -> Arc<ImageFrame> {
-        let Some(layer) = key else {
-            return Arc::new(resample_bicubic(src, dw, dh));
-        };
-        let cache_key = CacheKey {
-            layer,
-            sw: src.width,
-            sh: src.height,
-            dw: dw as u32,
-            dh: dh as u32,
-            scale_x: scale_x.to_bits(),
-            scale_y: scale_y.to_bits(),
-        };
-        self.tick = self.tick.wrapping_add(1);
-        if let Some(entry) = self.entries.get_mut(&cache_key) {
-            entry.used = self.tick;
-            return entry.frame.clone();
-        }
-        let frame = Arc::new(resample_bicubic(src, dw, dh));
-        self.entries.insert(
-            cache_key,
-            CacheEntry {
-                frame: frame.clone(),
-                used: self.tick,
-            },
-        );
-        while self.entries.len() > Self::MAX_ENTRIES {
-            if let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| *key)
-            {
-                self.entries.remove(&oldest);
-            }
-        }
-        frame
-    }
-
-    /// Composites `layers` in back-to-front order onto an opaque black BGRA canvas.
-    pub fn composite(
-        &mut self,
-        canvas_w: u32,
-        canvas_h: u32,
-        layers: &[CompositeLayer<'_>],
-    ) -> Vec<u8> {
-        let cw = canvas_w as usize;
-        let ch = canvas_h as usize;
-        let mut dst = vec![0u8; cw * ch * 4];
-        for px in dst.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        let cw_f = canvas_w as f64;
-        let ch_f = canvas_h as f64;
-
-        for layer in layers {
-            let src = layer.frame;
-            let transform = layer.transform;
-            if src.width == 0
-                || src.height == 0
-                || transform.scale_x <= 0.0
-                || transform.scale_y <= 0.0
-                || transform.opacity <= 0.0
-            {
-                continue;
-            }
-            let sw_f = src.width as f64;
-            let sh_f = src.height as f64;
-            let base = match transform.fit {
-                FitMode::Fit => (cw_f / sw_f).min(ch_f / sh_f),
-                FitMode::Fill => (cw_f / sw_f).max(ch_f / sh_f),
-            };
-            let scale_x = base * transform.scale_x;
-            let scale_y = base * transform.scale_y;
-            if scale_x <= 0.0 || scale_y <= 0.0 {
-                continue;
-            }
-
-            let cx = cw_f * 0.5 + transform.x;
-            let cy = ch_f * 0.5 + transform.y;
-            let rad = transform.rotation.to_radians();
-            let (sin_r, cos_r) = rad.sin_cos();
-
-            // Compute tight axis-aligned bounding box of the transformed source corners.
-            let hw = sw_f * 0.5 * scale_x;
-            let hh = sh_f * 0.5 * scale_y;
-            let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            for (px, py) in corners {
-                let rx = cx + px * cos_r - py * sin_r;
-                let ry = cy + px * sin_r + py * cos_r;
-                min_x = min_x.min(rx);
-                max_x = max_x.max(rx);
-                min_y = min_y.min(ry);
-                max_y = max_y.max(ry);
-            }
-
-            let x0 = (min_x.floor() as isize).clamp(0, cw as isize) as usize;
-            let x1 = (max_x.ceil() as isize).clamp(0, cw as isize) as usize;
-            let y0 = (min_y.floor() as isize).clamp(0, ch as isize) as usize;
-            let y1 = (max_y.ceil() as isize).clamp(0, ch as isize) as usize;
-            if x0 >= x1 || y0 >= y1 {
-                continue;
-            }
-
-            let inv_scale_x = 1.0 / scale_x;
-            let inv_scale_y = 1.0 / scale_y;
-            let sw = src.width as usize;
-            let sh = src.height as usize;
-            let half_sw = sw_f * 0.5;
-            let half_sh = sh_f * 0.5;
-            let opacity = transform.opacity.clamp(0.0, 1.0);
-
-            // Prefilter layers that are shrunk so the bicubic sampler does not alias.
-            let filtered = if scale_x < 1.0 || scale_y < 1.0 {
-                let dw = if scale_x < 1.0 {
-                    ((sw_f * scale_x).ceil() as usize).max(1)
-                } else {
-                    sw
-                };
-                let dh = if scale_y < 1.0 {
-                    ((sh_f * scale_y).ceil() as usize).max(1)
-                } else {
-                    sh
-                };
-                Some(self.filtered(src, layer.key, scale_x, scale_y, dw, dh))
-            } else {
-                None
-            };
-            let (pixels, sample_w, sample_h, sample_scale_x, sample_scale_y) =
-                if let Some(frame) = &filtered {
-                    (
-                        frame.bgra.as_slice(),
-                        frame.width as usize,
-                        frame.height as usize,
-                        frame.width as f64 / sw_f,
-                        frame.height as f64 / sh_f,
-                    )
-                } else {
-                    (src.bgra.as_slice(), sw, sh, 1.0, 1.0)
-                };
-
-            for dy in y0..y1 {
-                let ry = (dy as f64 + 0.5) - cy;
-                let row_offset = dy * cw;
-                for dx in x0..x1 {
-                    let rx = (dx as f64 + 0.5) - cx;
-                    // Inverse rotate by -rad and scale back to source pixel coordinates.
-                    let sx = (rx * cos_r + ry * sin_r) * inv_scale_x + half_sw;
-                    let sy = (-rx * sin_r + ry * cos_r) * inv_scale_y + half_sh;
-                    if sx < 0.0 || sx >= sw_f || sy < 0.0 || sy >= sh_f {
-                        continue;
-                    }
-                    let [sb, sg, sr, sa] = sample_bicubic(
-                        pixels,
-                        sample_w,
-                        sample_h,
-                        sx * sample_scale_x,
-                        sy * sample_scale_y,
-                    );
-                    let alpha = (sa / 255.0) * opacity;
-                    if alpha <= 0.0 {
-                        continue;
-                    }
-                    let di = (row_offset + dx) * 4;
-                    if alpha >= 0.9999 {
-                        dst[di] = sb.round() as u8;
-                        dst[di + 1] = sg.round() as u8;
-                        dst[di + 2] = sr.round() as u8;
-                        dst[di + 3] = 255;
-                    } else {
-                        let inv = 1.0 - alpha;
-                        dst[di] = (sb * alpha + dst[di] as f64 * inv).round() as u8;
-                        dst[di + 1] = (sg * alpha + dst[di + 1] as f64 * inv).round() as u8;
-                        dst[di + 2] = (sr * alpha + dst[di + 2] as f64 * inv).round() as u8;
-                        dst[di + 3] = 255;
-                    }
-                }
-            }
-        }
-        dst
-    }
-}
-
 /// Composites `layers` in back-to-front order onto an opaque black BGRA canvas.
 /// Shared by both interactive preview and video export.
 pub fn composite(canvas_w: u32, canvas_h: u32, layers: &[(&ImageFrame, Transform)]) -> Vec<u8> {
-    let inputs: Vec<_> = layers
-        .iter()
-        .map(|&(frame, transform)| CompositeLayer {
-            frame,
-            transform,
-            key: None,
-        })
-        .collect();
-    CompositeCache::new().composite(canvas_w, canvas_h, &inputs)
+    let cw = canvas_w as usize;
+    let ch = canvas_h as usize;
+    let mut dst = vec![0u8; cw * ch * 4];
+    for px in dst.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    let cw_f = canvas_w as f64;
+    let ch_f = canvas_h as f64;
+
+    for &(src, transform) in layers {
+        if src.width == 0
+            || src.height == 0
+            || transform.scale_x <= 0.0
+            || transform.scale_y <= 0.0
+            || transform.opacity <= 0.0
+        {
+            continue;
+        }
+        let sw_f = src.width as f64;
+        let sh_f = src.height as f64;
+        let base = match transform.fit {
+            FitMode::Fit => (cw_f / sw_f).min(ch_f / sh_f),
+            FitMode::Fill => (cw_f / sw_f).max(ch_f / sh_f),
+        };
+        let scale_x = base * transform.scale_x;
+        let scale_y = base * transform.scale_y;
+        if scale_x <= 0.0 || scale_y <= 0.0 {
+            continue;
+        }
+
+        let cx = cw_f * 0.5 + transform.x;
+        let cy = ch_f * 0.5 + transform.y;
+        let rad = transform.rotation.to_radians();
+        let (sin_r, cos_r) = rad.sin_cos();
+
+        // Compute tight axis-aligned bounding box of the transformed source corners.
+        let hw = sw_f * 0.5 * scale_x;
+        let hh = sh_f * 0.5 * scale_y;
+        let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (px, py) in corners {
+            let rx = cx + px * cos_r - py * sin_r;
+            let ry = cy + px * sin_r + py * cos_r;
+            min_x = min_x.min(rx);
+            max_x = max_x.max(rx);
+            min_y = min_y.min(ry);
+            max_y = max_y.max(ry);
+        }
+
+        let x0 = (min_x.floor() as isize).clamp(0, cw as isize) as usize;
+        let x1 = (max_x.ceil() as isize).clamp(0, cw as isize) as usize;
+        let y0 = (min_y.floor() as isize).clamp(0, ch as isize) as usize;
+        let y1 = (max_y.ceil() as isize).clamp(0, ch as isize) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+
+        let inv_scale_x = 1.0 / scale_x;
+        let inv_scale_y = 1.0 / scale_y;
+        let sw = src.width as usize;
+        let sh = src.height as usize;
+        let half_sw = sw_f * 0.5;
+        let half_sh = sh_f * 0.5;
+        let opacity = transform.opacity.clamp(0.0, 1.0);
+
+        // Prefilter layers that are shrunk so the bicubic sampler does not alias.
+        let filtered = if scale_x < 1.0 || scale_y < 1.0 {
+            let dw = if scale_x < 1.0 {
+                ((sw_f * scale_x).ceil() as usize).max(1)
+            } else {
+                sw
+            };
+            let dh = if scale_y < 1.0 {
+                ((sh_f * scale_y).ceil() as usize).max(1)
+            } else {
+                sh
+            };
+            Some(resample_bicubic(src, dw, dh))
+        } else {
+            None
+        };
+        let (pixels, sample_w, sample_h, sample_scale_x, sample_scale_y) =
+            if let Some(frame) = &filtered {
+                (
+                    frame.bgra.as_slice(),
+                    frame.width as usize,
+                    frame.height as usize,
+                    frame.width as f64 / sw_f,
+                    frame.height as f64 / sh_f,
+                )
+            } else {
+                (src.bgra.as_slice(), sw, sh, 1.0, 1.0)
+            };
+
+        for dy in y0..y1 {
+            let ry = (dy as f64 + 0.5) - cy;
+            let row_offset = dy * cw;
+            for dx in x0..x1 {
+                let rx = (dx as f64 + 0.5) - cx;
+                // Inverse rotate by -rad and scale back to source pixel coordinates.
+                let sx = (rx * cos_r + ry * sin_r) * inv_scale_x + half_sw;
+                let sy = (-rx * sin_r + ry * cos_r) * inv_scale_y + half_sh;
+                if sx < 0.0 || sx >= sw_f || sy < 0.0 || sy >= sh_f {
+                    continue;
+                }
+                let [sb, sg, sr, sa] = sample_bicubic(
+                    pixels,
+                    sample_w,
+                    sample_h,
+                    sx * sample_scale_x,
+                    sy * sample_scale_y,
+                );
+                let alpha = (sa / 255.0) * opacity;
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let di = (row_offset + dx) * 4;
+                if alpha >= 0.9999 {
+                    dst[di] = sb.round() as u8;
+                    dst[di + 1] = sg.round() as u8;
+                    dst[di + 2] = sr.round() as u8;
+                    dst[di + 3] = 255;
+                } else {
+                    let inv = 1.0 - alpha;
+                    dst[di] = (sb * alpha + dst[di] as f64 * inv).round() as u8;
+                    dst[di + 1] = (sg * alpha + dst[di + 1] as f64 * inv).round() as u8;
+                    dst[di + 2] = (sr * alpha + dst[di + 2] as f64 * inv).round() as u8;
+                    dst[di + 3] = 255;
+                }
+            }
+        }
+    }
+    dst
 }
 
 /// Builds the normalized horizontal/vertical filter taps for a separable bicubic
