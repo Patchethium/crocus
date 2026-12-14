@@ -341,12 +341,74 @@ pub fn thumbnail_bgra(frame: &ImageFrame) -> Vec<u8> {
     out
 }
 
+/// True when the layer maps its pixels one-for-one across the whole canvas at full opacity.
+pub fn identity_canvas_transform(
+    canvas_w: u32,
+    canvas_h: u32,
+    src_w: u32,
+    src_h: u32,
+    transform: Transform,
+) -> bool {
+    src_w == canvas_w
+        && src_h == canvas_h
+        && transform.rotation == 0.0
+        && transform.x == 0.0
+        && transform.y == 0.0
+        && transform.opacity >= 1.0
+        && transform.scale_x > 0.0
+        && transform.scale_y > 0.0
+        && (transform.scale_x - 1.0).abs() <= 1e-9
+        && (transform.scale_y - 1.0).abs() <= 1e-9
+}
+
+pub fn rgb_to_bgra_into(frame: &crate::video::Frame<'_>, dst: &mut Vec<u8>) {
+    let pixels = frame.width * frame.height;
+    let len = pixels * 4;
+    let rgb = &frame.rgb[..pixels * 3];
+    dst.clear();
+    dst.reserve(len);
+    let spare = &mut dst.spare_capacity_mut()[..len];
+    for (src, out) in rgb.chunks_exact(3).zip(spare.chunks_exact_mut(4)) {
+        out[0].write(src[2]);
+        out[1].write(src[1]);
+        out[2].write(src[0]);
+        out[3].write(255);
+    }
+    // Every byte in `len` was initialized by the loop above.
+    unsafe { dst.set_len(len) };
+}
+
 /// Composites `layers` in back-to-front order onto an opaque black BGRA canvas.
 /// Shared by both interactive preview and video export.
 pub fn composite(canvas_w: u32, canvas_h: u32, layers: &[(&ImageFrame, Transform)]) -> Vec<u8> {
+    let mut dst = Vec::new();
+    composite_into(canvas_w, canvas_h, layers, &mut dst);
+    dst
+}
+
+/// Composites into `dst`, reusing its allocation. The output is opaque black where no layer
+/// covers the canvas.
+pub fn composite_into(
+    canvas_w: u32,
+    canvas_h: u32,
+    layers: &[(&ImageFrame, Transform)],
+    dst: &mut Vec<u8>,
+) {
     let cw = canvas_w as usize;
     let ch = canvas_h as usize;
-    let mut dst = vec![0u8; cw * ch * 4];
+    let len = cw * ch * 4;
+    if layers.len() == 1 {
+        let (src, transform) = layers[0];
+        if identity_canvas_transform(canvas_w, canvas_h, src.width, src.height, transform)
+            && src.bgra.chunks_exact(4).all(|p| p[3] == 255)
+        {
+            dst.clear();
+            dst.extend_from_slice(&src.bgra);
+            return;
+        }
+    }
+    dst.clear();
+    dst.resize(len, 0);
     for px in dst.chunks_exact_mut(4) {
         px[3] = 255;
     }
@@ -378,6 +440,36 @@ pub fn composite(canvas_w: u32, canvas_h: u32, layers: &[(&ImageFrame, Transform
         let cy = ch_f * 0.5 + transform.y;
         let rad = transform.rotation.to_radians();
         let (sin_r, cos_r) = rad.sin_cos();
+        let opacity = transform.opacity.clamp(0.0, 1.0);
+        let sw = src.width as usize;
+        let sh = src.height as usize;
+
+        // Fast path: no rotation, 1:1 pixels, and an integer destination offset.
+        if (cos_r - 1.0).abs() <= 1e-12
+            && sin_r.abs() <= 1e-12
+            && (scale_x - 1.0).abs() <= 1e-9
+            && (scale_y - 1.0).abs() <= 1e-9
+        {
+            let off_x = cx - sw_f * 0.5;
+            let off_y = cy - sh_f * 0.5;
+            let round_x = off_x.round();
+            let round_y = off_y.round();
+            if (off_x - round_x).abs() <= 1e-9 && (off_y - round_y).abs() <= 1e-9 {
+                let opaque =
+                    opacity >= 1.0 && src.bgra.chunks_exact(4).all(|pixel| pixel[3] == 255);
+                draw_one_to_one(
+                    dst,
+                    cw,
+                    ch,
+                    src,
+                    round_x as i64,
+                    round_y as i64,
+                    opacity,
+                    opaque,
+                );
+                continue;
+            }
+        }
 
         // Compute tight axis-aligned bounding box of the transformed source corners.
         let hw = sw_f * 0.5 * scale_x;
@@ -406,87 +498,179 @@ pub fn composite(canvas_w: u32, canvas_h: u32, layers: &[(&ImageFrame, Transform
 
         let inv_scale_x = 1.0 / scale_x;
         let inv_scale_y = 1.0 / scale_y;
-        let sw = src.width as usize;
-        let sh = src.height as usize;
         let half_sw = sw_f * 0.5;
         let half_sh = sh_f * 0.5;
-        let opacity = transform.opacity.clamp(0.0, 1.0);
+        let step_x = (cos_r * inv_scale_x * FIXED_ONE as f64).round() as i64;
+        let step_y = (-sin_r * inv_scale_y * FIXED_ONE as f64).round() as i64;
+        let sw_limit = (sw as i64) << FIXED_SHIFT;
+        let sh_limit = (sh as i64) << FIXED_SHIFT;
+        let opaque = opacity >= 1.0 && src.bgra.chunks_exact(4).all(|pixel| pixel[3] == 255);
+        let opacity_q = (opacity * 256.0).round() as u32;
 
-        for dy in y0..y1 {
-            let ry = (dy as f64 + 0.5) - cy;
-            let row_offset = dy * cw;
-            for dx in x0..x1 {
-                let rx = (dx as f64 + 0.5) - cx;
-                // Inverse rotate by -rad and scale back to source pixel coordinates.
-                let sx = (rx * cos_r + ry * sin_r) * inv_scale_x + half_sw;
-                let sy = (-rx * sin_r + ry * cos_r) * inv_scale_y + half_sh;
-                if sx < 0.0 || sx >= sw_f || sy < 0.0 || sy >= sh_f {
-                    continue;
+        if opacity >= 1.0 && opaque {
+            for dy in y0..y1 {
+                let ry = (dy as f64 + 0.5) - cy;
+                let rx0 = (x0 as f64 + 0.5) - cx;
+                let mut sx = (((rx0 * cos_r + ry * sin_r) * inv_scale_x + half_sw)
+                    * FIXED_ONE as f64)
+                    .round() as i64;
+                let mut sy = (((-rx0 * sin_r + ry * cos_r) * inv_scale_y + half_sh)
+                    * FIXED_ONE as f64)
+                    .round() as i64;
+                let row_offset = dy * cw;
+                for dx in x0..x1 {
+                    if sx >= 0 && sx < sw_limit && sy >= 0 && sy < sh_limit {
+                        let [sb, sg, sr, _] = sample_bilinear::<true>(&src.bgra, sw, sh, sx, sy);
+                        let di = (row_offset + dx) * 4;
+                        dst[di] = sb;
+                        dst[di + 1] = sg;
+                        dst[di + 2] = sr;
+                        dst[di + 3] = 255;
+                    }
+                    sx += step_x;
+                    sy += step_y;
                 }
-                let [sb, sg, sr, sa] = sample_bilinear(&src.bgra, sw, sh, sx, sy);
-                let alpha = (sa / 255.0) * opacity;
-                if alpha <= 0.0 {
-                    continue;
-                }
-                let di = (row_offset + dx) * 4;
-                if alpha >= 0.9999 {
-                    dst[di] = sb.round() as u8;
-                    dst[di + 1] = sg.round() as u8;
-                    dst[di + 2] = sr.round() as u8;
-                    dst[di + 3] = 255;
-                } else {
-                    let inv = 1.0 - alpha;
-                    dst[di] = (sb * alpha + dst[di] as f64 * inv).round() as u8;
-                    dst[di + 1] = (sg * alpha + dst[di + 1] as f64 * inv).round() as u8;
-                    dst[di + 2] = (sr * alpha + dst[di + 2] as f64 * inv).round() as u8;
-                    dst[di + 3] = 255;
+            }
+        } else {
+            for dy in y0..y1 {
+                let ry = (dy as f64 + 0.5) - cy;
+                let rx0 = (x0 as f64 + 0.5) - cx;
+                let mut sx = (((rx0 * cos_r + ry * sin_r) * inv_scale_x + half_sw)
+                    * FIXED_ONE as f64)
+                    .round() as i64;
+                let mut sy = (((-rx0 * sin_r + ry * cos_r) * inv_scale_y + half_sh)
+                    * FIXED_ONE as f64)
+                    .round() as i64;
+                let row_offset = dy * cw;
+                for dx in x0..x1 {
+                    if sx >= 0 && sx < sw_limit && sy >= 0 && sy < sh_limit {
+                        let [sb, sg, sr, sa] = sample_bilinear::<false>(&src.bgra, sw, sh, sx, sy);
+                        let aw = ((sa as u32 * opacity_q + 127) / 255).min(256);
+                        if aw > 0 {
+                            let di = (row_offset + dx) * 4;
+                            if aw >= 256 {
+                                dst[di] = sb;
+                                dst[di + 1] = sg;
+                                dst[di + 2] = sr;
+                                dst[di + 3] = 255;
+                            } else {
+                                blend_pixel(&mut dst[di..di + 4], [sb, sg, sr], aw);
+                            }
+                        }
+                    }
+                    sx += step_x;
+                    sy += step_y;
                 }
             }
         }
     }
-    dst
 }
 
-#[inline]
-fn sample_bilinear(bgra: &[u8], w: usize, h: usize, sx: f64, sy: f64) -> [f64; 4] {
-    let fx = (sx - 0.5).clamp(0.0, (w - 1) as f64);
-    let fy = (sy - 0.5).clamp(0.0, (h - 1) as f64);
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
+fn draw_one_to_one(
+    dst: &mut [u8],
+    cw: usize,
+    ch: usize,
+    src: &ImageFrame,
+    off_x: i64,
+    off_y: i64,
+    opacity: f64,
+    opaque: bool,
+) {
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let x0 = off_x.clamp(0, cw as i64) as usize;
+    let x1 = (off_x + sw as i64).clamp(x0 as i64, cw as i64) as usize;
+    let y0 = off_y.clamp(0, ch as i64) as usize;
+    let y1 = (off_y + sh as i64).clamp(y0 as i64, ch as i64) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let src_x = (x0 as i64 - off_x) as usize;
+    let row_bytes = (x1 - x0) * 4;
+    let opacity_q = (opacity * 256.0).round() as u32;
+    for dy in y0..y1 {
+        let sy = (dy as i64 - off_y) as usize;
+        let sp = (sy * sw + src_x) * 4;
+        let dp = (dy * cw + x0) * 4;
+        if opaque {
+            dst[dp..dp + row_bytes].copy_from_slice(&src.bgra[sp..sp + row_bytes]);
+        } else {
+            let src_row = &src.bgra[sp..sp + row_bytes];
+            let dst_row = &mut dst[dp..dp + row_bytes];
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let aw = ((s[3] as u32 * opacity_q + 127) / 255).min(256);
+                if aw == 0 {
+                    continue;
+                }
+                if aw >= 256 {
+                    d.copy_from_slice(s);
+                    d[3] = 255;
+                } else {
+                    blend_pixel(d, [s[0], s[1], s[2]], aw);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn blend_pixel(dst: &mut [u8], src: [u8; 3], alpha_256: u32) {
+    let inv = 256 - alpha_256;
+    dst[0] = ((src[0] as u32 * alpha_256 + dst[0] as u32 * inv + 128) >> 8) as u8;
+    dst[1] = ((src[1] as u32 * alpha_256 + dst[1] as u32 * inv + 128) >> 8) as u8;
+    dst[2] = ((src[2] as u32 * alpha_256 + dst[2] as u32 * inv + 128) >> 8) as u8;
+    dst[3] = 255;
+}
+
+const FIXED_SHIFT: i32 = 16;
+const FIXED_ONE: i64 = 1 << FIXED_SHIFT;
+const FIXED_HALF: i64 = 1 << (FIXED_SHIFT - 1);
+
+#[inline(always)]
+fn sample_bilinear<const OPAQUE: bool>(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+    sx: i64,
+    sy: i64,
+) -> [u8; 4] {
+    let fx = (sx - FIXED_HALF).clamp(0, ((w - 1) as i64) << FIXED_SHIFT);
+    let fy = (sy - FIXED_HALF).clamp(0, ((h - 1) as i64) << FIXED_SHIFT);
+    let x0 = (fx >> FIXED_SHIFT) as usize;
+    let y0 = (fy >> FIXED_SHIFT) as usize;
     let x1 = (x0 + 1).min(w - 1);
     let y1 = (y0 + 1).min(h - 1);
-    let tx = fx - x0 as f64;
-    let ty = fy - y0 as f64;
+    let tx = (((fx & (FIXED_ONE - 1)) as u32) * 256 + 0x8000) >> FIXED_SHIFT;
+    let ty = (((fy & (FIXED_ONE - 1)) as u32) * 256 + 0x8000) >> FIXED_SHIFT;
 
     let i00 = (y0 * w + x0) * 4;
     let i10 = (y0 * w + x1) * 4;
     let i01 = (y1 * w + x0) * 4;
     let i11 = (y1 * w + x1) * 4;
 
-    let w00 = (1.0 - tx) * (1.0 - ty);
-    let w10 = tx * (1.0 - ty);
-    let w01 = (1.0 - tx) * ty;
-    let w11 = tx * ty;
-
-    let mut out = [0.0; 4];
-    for c in 0..4 {
-        out[c] = bgra[i00 + c] as f64 * w00
-            + bgra[i10 + c] as f64 * w10
-            + bgra[i01 + c] as f64 * w01
-            + bgra[i11 + c] as f64 * w11;
-    }
-    out
+    let channel = |c: usize| -> u8 {
+        let wx = 256 - tx;
+        let wy = 256 - ty;
+        let top = bgra[i00 + c] as u32 * wx + bgra[i10 + c] as u32 * tx;
+        let bottom = bgra[i01 + c] as u32 * wx + bgra[i11 + c] as u32 * tx;
+        ((top * wy + bottom * ty + 0x8000) >> 16) as u8
+    };
+    let b = channel(0);
+    let g = channel(1);
+    let r = channel(2);
+    let a = if OPAQUE { 255 } else { channel(3) };
+    [b, g, r, a]
 }
 
 impl ImageFrame {
     pub fn from_rgb(frame: crate::video::Frame<'_>) -> Self {
-        let mut bgra = Vec::with_capacity(frame.width * frame.height * 4);
-        for pixel in frame.rgb.chunks_exact(3) {
-            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-        }
+        let width = frame.width as u32;
+        let height = frame.height as u32;
+        let mut bgra = Vec::new();
+        rgb_to_bgra_into(&frame, &mut bgra);
         Self {
-            width: frame.width as u32,
-            height: frame.height as u32,
+            width,
+            height,
             bgra,
         }
     }

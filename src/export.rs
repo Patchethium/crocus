@@ -246,15 +246,63 @@ impl Sources {
         Ok(Self { images, videos })
     }
 
-    fn frame(
+    fn frame_into(
         &mut self,
         p: &Project,
         timings: &BTreeMap<SourceId, media::Timing>,
         frame: i64,
-    ) -> Result<Vec<u8>, String> {
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let visible = p.visible_layers(frame);
+        if visible.len() == 1 {
+            let obj = visible[0].1;
+            let transform = Transform::from_effects(&obj.effects);
+            match &obj.kind {
+                ObjectKind::Video(v) => {
+                    let index = obj
+                        .video_frame(frame, p.settings.rate, &timings[&v.source])
+                        .unwrap();
+                    let rgb = self
+                        .videos
+                        .get_mut(&v.source)
+                        .unwrap()
+                        .seek(index)
+                        .map_err(|e| format!("Check video at frame {frame}. {e}"))?;
+                    if compositor::identity_canvas_transform(
+                        p.settings.width,
+                        p.settings.height,
+                        rgb.width as u32,
+                        rgb.height as u32,
+                        transform,
+                    ) {
+                        compositor::rgb_to_bgra_into(&rgb, out);
+                        return Ok(());
+                    }
+                    let image = ImageFrame::from_rgb(rgb);
+                    compositor::composite_into(
+                        p.settings.width,
+                        p.settings.height,
+                        &[(&image, transform)],
+                        out,
+                    );
+                    return Ok(());
+                }
+                ObjectKind::Image { source } => {
+                    let image = &self.images[source];
+                    compositor::composite_into(
+                        p.settings.width,
+                        p.settings.height,
+                        &[(image, transform)],
+                        out,
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         use std::borrow::Cow;
         let mut frames = Vec::new();
-        for (_, obj) in p.visible_layers(frame).into_iter().rev() {
+        for (_, obj) in visible.into_iter().rev() {
             let image = match &obj.kind {
                 ObjectKind::Video(v) => {
                     let index = obj
@@ -277,11 +325,8 @@ impl Sources {
             .iter()
             .map(|(image, t)| (image.as_ref(), *t))
             .collect();
-        Ok(compositor::composite(
-            p.settings.width,
-            p.settings.height,
-            &layers,
-        ))
+        compositor::composite_into(p.settings.width, p.settings.height, &layers, out);
+        Ok(())
     }
 }
 impl Snapshot {
@@ -425,10 +470,11 @@ impl Snapshot {
             .map_err(|_| "Check the FFmpeg installation.")?;
         let result = (|| {
             let mut input = child.stdin.take().unwrap();
+            let mut pixels = Vec::new();
             for i in 0..count {
                 check(&progress)?;
                 let frame = o.first + (i * step / base) as i64;
-                let pixels = sources.frame(p, &self.timings, frame)?;
+                sources.frame_into(p, &self.timings, frame, &mut pixels)?;
                 input.write_all(&pixels).map_err(disk)?;
                 progress
                     .percent

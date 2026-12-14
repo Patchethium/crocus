@@ -466,3 +466,74 @@ fn width_height_chain_lock_sliders_and_on_screen_anchor_drag() {
     assert!(t_moved.x > before_xy.0 + 70.0, "x={}", t_moved.x);
     assert!(t_moved.y > before_xy.1 + 35.0, "y={}", t_moved.y);
 }
+
+#[test]
+fn composite_fast_paths_reuse_buffer_and_convert_rgb() {
+    let mut src = ImageFrame {
+        width: 4,
+        height: 4,
+        bgra: vec![0; 4 * 4 * 4],
+    };
+    for y in 0..4 {
+        for x in 0..4 {
+            let i = (y * 4 + x) * 4;
+            src.bgra[i..i + 4].copy_from_slice(&[
+                (x * 10) as u8,
+                (y * 10) as u8,
+                (x + y) as u8,
+                255,
+            ]);
+        }
+    }
+
+    // Full-canvas identity copy is exact and reuses the destination allocation.
+    let mut dst = vec![9u8; 17];
+    compositor::composite_into(4, 4, &[(&src, Transform::default())], &mut dst);
+    assert_eq!(dst, src.bgra);
+
+    // A 1:1 layer at an integer offset keeps background opaque black and copies pixels.
+    let small = ImageFrame {
+        width: 2,
+        height: 2,
+        bgra: vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
+    };
+    // Fit base is 2 on the 4x4 canvas; scale 0.5 makes the layer map 1:1 at (2, 0).
+    let offset = Transform {
+        x: 1.0,
+        y: -1.0,
+        scale_x: 0.5,
+        scale_y: 0.5,
+        ..Default::default()
+    };
+    compositor::composite_into(4, 4, &[(&small, offset)], &mut dst);
+    assert_eq!(dst.len(), 4 * 4 * 4);
+    assert_eq!(px(&dst, 4, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(px(&dst, 4, 2, 0), [1, 2, 3, 255]);
+    assert_eq!(px(&dst, 4, 3, 1), [10, 11, 12, 255]);
+    assert_eq!(px(&dst, 4, 1, 0), [0, 0, 0, 255]);
+
+    // Transparent full-canvas pixels blend against the opaque black canvas.
+    let mut clear = ImageFrame {
+        width: 2,
+        height: 2,
+        bgra: vec![0; 2 * 2 * 4],
+    };
+    clear.bgra[4..8].copy_from_slice(&[0, 0, 200, 255]);
+    let out = compositor::composite(2, 2, &[(&clear, Transform::default())]);
+    assert_eq!(px(&out, 2, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(px(&out, 2, 1, 0), [0, 0, 200, 255]);
+
+    // RGB24 conversion writes BGRA in one pass and preserves dimensions.
+    let rgb = [10u8, 20, 30, 40, 50, 60];
+    let frame = crate::video::Frame {
+        width: 2,
+        height: 1,
+        rgb: &rgb,
+    };
+    let mut converted = Vec::new();
+    compositor::rgb_to_bgra_into(&frame, &mut converted);
+    assert_eq!(converted, [30, 20, 10, 255, 60, 50, 40, 255]);
+    let image = ImageFrame::from_rgb(frame);
+    assert_eq!((image.width, image.height), (2, 1));
+    assert_eq!(image.bgra, converted);
+}
