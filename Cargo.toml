@@ -3,6 +3,12 @@ name = "crocus"
 version = "0.1.0"
 edition = "2021"
 
+[package.metadata.rune.dev]
+patch = ["src/ui.rs"]
+
+[features]
+hot = ["rune/hot"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,6 +31,13 @@ debug = 0
 
 [profile.dev.package.crocus]
 opt-level = 2
+
+[profile.rune-hot]
+inherits = "dev"
+incremental = true
+
+[profile.rune-hot.package.crocus]
+opt-level = 0
 
 [profile.release]
 strip = true

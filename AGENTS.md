@@ -50,6 +50,11 @@ both timeline interactions and actual rendering. Keep changes inside
 `third_party/` separate from first-party edits. These directories are Git
 submodules, and the parent repository records their commit IDs.
 
+For [live UI editing](README.md#live-ui-editing), run `rune doctor` and
+`CROCUS_VIDEO="/absolute/path/to/video.mp4" rune dev --mode hot`. Only function bodies
+in `src/ui.rs` are eligible for live patches. Keep the README installation
+commands in sync with the pinned Rune revision and its required dx version.
+
 ## Media selection and caches
 
 1. `setup` in [src/main.rs](src/main.rs) reads the first argument left by

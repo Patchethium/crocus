@@ -72,6 +72,30 @@ A video path on the command line takes precedence over `CROCUS_VIDEO`.
 When neither is set, release builds open an empty viewer. Drop a video
 onto it to start editing.
 
+### Live UI editing
+
+On x86-64 Linux, install LLVM’s `lld` alongside mold for hot builds.
+On Linux or macOS, install the CLI matching the Rune revision in
+`Cargo.toml` and the Dioxus CLI version it expects. Run these commands
+from the checkout with the submodules initialized.
+
+```sh
+cargo install --locked --git https://github.com/anomalyco/rune --rev 89d88abc837098700409a1cd22e58a345934b136 rune-cli
+cargo install --locked --version 0.7.10 dioxus-cli
+rune doctor
+CROCUS_VIDEO="/absolute/path/to/video.mp4" rune dev --mode hot
+```
+
+Edit a function body in `src/ui.rs` and save it. The window should update
+with the current edit still open. Save your project before changing types,
+function signatures or files outside the patch list. Those changes can
+restart the editor. Press Ctrl+C to stop.
+
+Plain `rune dev` falls back to rebuilding and restarting if live patching
+is unavailable. The optional `hot` feature and `rune-hot` profile leave
+normal Cargo builds unchanged. Rune builds in a local mirror, so use
+absolute media paths and keep large footage outside the source tree.
+
 ### Debug sample
 
 With no input, a debug run opens [Big Buck Bunny](https://www.bigbuckbunny.org/).
