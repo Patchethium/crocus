@@ -333,6 +333,71 @@ fn invalid_trim_does_not_change_selection_or_history() {
 }
 
 #[test]
+fn dragging_before_start_snaps_selection_start_to_zero() {
+    let mut editor = Editor::new();
+    let id = editor.import(media(24, 24));
+    editor.drop_excerpt(id, 0, 10);
+    editor.drop_excerpt(id, 1, 14);
+    editor.command(All);
+    editor.command(Group);
+    editor.timeline.set_px_per_frame(10.);
+    editor.timeline.set_scroll_frame(0.);
+    editor.timeline.set_scroll_y(0.);
+    editor.timeline.set_snap_enabled(false);
+    let mut rt = runtime(editor);
+    let [x, y, ..] = rt.presented("edit-lanes").unwrap().0;
+    rt.pointer_down(x + 150., y + 27.);
+    rt.pointer_move(x + 1., y + 27.);
+    rt.frame(0.02);
+    let preview = rt.state.edit.preview.as_ref().unwrap();
+    assert!(preview.error.is_none(), "{}", rt.state.notice);
+    rt.pointer_up(x + 1., y + 27.);
+    rt.frame(0.04);
+    assert_eq!(rt.state.project.tracks[0].objects[0].start, 0);
+    assert_eq!(rt.state.project.tracks[1].objects[0].start, 4);
+    for track in &rt.state.project.tracks {
+        assert_eq!(track.objects[0].duration, 24);
+    }
+    assert_eq!(
+        rt.state.project.tracks[0].objects[0].group,
+        rt.state.project.tracks[1].objects[0].group
+    );
+}
+
+#[test]
+fn trimming_before_start_snaps_start_edge_to_zero() {
+    let mut editor = Editor::new();
+    let mut source = media(24, 48);
+    source.first = 10;
+    source.end = 34;
+    let id = editor.import(source);
+    editor.drop_excerpt(id, 0, 10);
+    editor.timeline.set_px_per_frame(10.);
+    editor.timeline.set_scroll_frame(0.);
+    editor.timeline.set_scroll_y(0.);
+    editor.timeline.set_snap_enabled(false);
+    let mut rt = runtime(editor);
+    let [x, y, ..] = rt.presented("edit-lanes").unwrap().0;
+    rt.pointer_down(x + 101., y + 27.);
+    rt.pointer_move(x + 1., y + 27.);
+    rt.frame(0.02);
+    assert!(
+        rt.state.edit.preview.as_ref().unwrap().error.is_none(),
+        "{}",
+        rt.state.notice
+    );
+    rt.pointer_up(x + 1., y + 27.);
+    rt.frame(0.04);
+    let object = &rt.state.project.tracks[0].objects[0];
+    assert_eq!(object.start, 0);
+    assert_eq!(object.duration, 34);
+    let ObjectKind::Video(playback) = &object.kind else {
+        panic!()
+    };
+    assert_eq!(playback.source_start, frame_time(0, (24, 1)));
+}
+
+#[test]
 fn collision_preview_recovers_before_release_and_rejected_drops_never_commit() {
     let mut editor = Editor::new();
     let id = editor.import(media(24, 24));

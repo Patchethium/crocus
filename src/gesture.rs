@@ -136,11 +136,15 @@ impl Editor {
                 edges.push(o.end())
             }
         }
-        let dx = if bypass {
+        let mut dx = if bypass {
             delta
         } else {
             self.snap(&edges, &ids, delta)
         };
+        if matches!(kind, Handle::Body | Handle::Left) {
+            let min_start = selected.iter().map(|(_, o)| o.start).min().unwrap_or(0);
+            dx = dx.max(-min_start);
+        }
         if dx == 0 && (kind != Handle::Body || rows == 0) {
             return DragPreview { state, error: None };
         }
