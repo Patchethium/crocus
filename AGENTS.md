@@ -11,12 +11,14 @@ for the project license. The README specifies GPLv2 or later.
   Check `git status --short` and `git submodule status` before editing. Preserve
   unrelated local changes, including untracked files.
 - The main Cargo package builds the Rune editor. Projects start with two video tracks.
-  Import videos and PNG/JPEG still images into the media bin and place excerpts on
-  editable tracks. Visible layers composite in track order with PNG transparency,
-  position, scale, rotation, opacity and fit/fill framing via `compositor::composite`.
-  Projects save and reopen as versioned `.crocus` JSON files with atomic writes,
-  relative media paths, offline relinking, unsaved-change prompts and autosave
-  recovery. Audio playback, export, additional effects and scripting are unfinished.
+  Import videos, PNG/JPEG still images and WAV/MP3/AAC audio into the media bin and
+  place excerpts on editable tracks (embedded video audio links to its video by
+  default). Visible layers composite in track order via `compositor::composite`, and
+  audio tracks mix via `audio::mix_range` with waveforms, volume, pan, mute, solo,
+  fades, stereo level meters and real-time `rune::AudioOutput` playback. Projects
+  save and reopen as versioned `.crocus` JSON files with atomic writes, relative
+  media paths, offline relinking, unsaved-change prompts and autosave recovery.
+  Video export, additional effects and scripting are unfinished.
 - The source of truth for current behavior is the code and its tests. Keep the
   README, roadmap, this guide and the headless script consistent when changing
   input handling, editing semantics or controls.
@@ -76,6 +78,8 @@ submodules, and the parent repository records their commit IDs.
 | [src/storage_tests.rs](src/storage_tests.rs) | Persistence, validation, atomic failure, autosave recovery, unsaved prompt and relink tests |
 | [src/compositor.rs](src/compositor.rs) | PNG/JPEG decoding with alpha, transform/opacity effects and shared multi-layer compositing |
 | [src/compositor_tests.rs](src/compositor_tests.rs) | Image decoding, compositing, transform/fit/fill, still stretching and save/reopen tests |
+| [src/audio.rs](src/audio.rs) | WAV/MP3/AAC & embedded audio decode/resample, waveform peaks, shared multi-track mixer and `AudioOutput` playback |
+| [src/audio_tests.rs](src/audio_tests.rs) | Audio decode/resample, mixing, fades, mute/solo, clipping, A/V sync and save/reopen tests |
 | [src/media.rs](src/media.rs) | Runtime bin metadata, presentation timestamps and settings fields |
 | [src/main.rs](src/main.rs) | Rune AppSpec, Editor, playback clock, import queue and track management |
 | [src/editing.rs](src/editing.rs) | Edit commands, clipboard, placement review, validation and timeline history |

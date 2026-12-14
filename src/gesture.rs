@@ -294,6 +294,53 @@ impl Editor {
     }
     pub fn overlay(&self) -> Shape {
         let mut shape = Shape::new();
+        // Draw waveforms inside visible audio objects.
+        let mut wave_top = -self.timeline.scroll_y();
+        let fps = self.project.settings.fps();
+        let wave_color = Color::srgb(0x2a1c08).alpha(0.65);
+        for (track, lane) in self.project.tracks.iter().zip(self.timeline.tracks()) {
+            let y_mid = wave_top + lane.height * 0.5;
+            let max_half_h = (lane.height - 16.0).max(4.0) * 0.44;
+            wave_top += lane.height;
+            if y_mid < -lane.height || y_mid > 260.0 {
+                continue;
+            }
+            for o in &track.objects {
+                let crate::project::ObjectKind::Audio(p) = &o.kind else {
+                    continue;
+                };
+                let Some(buf) = self.audio_buffers.get(&p.source) else {
+                    continue;
+                };
+                if buf.peaks.is_empty() {
+                    continue;
+                }
+                let x0 = self.timeline.frame_to_x(o.start as f64);
+                let x1 = self.timeline.frame_to_x(o.end() as f64);
+                let left = x0.max(0.0);
+                let right = x1.min(2000.0);
+                if right - left < 3.0 {
+                    continue;
+                }
+                let src_start_sec =
+                    *p.source_start.numer() as f64 / (*p.source_start.denom() as f64);
+                let speed = *p.speed.numer() as f64 / (*p.speed.denom() as f64);
+                let step = 3.0f32;
+                let mut x = left + 1.0;
+                while x < right - 1.0 {
+                    let frac = ((x - x0) / (x1 - x0).max(1.0)) as f64;
+                    let local_sec = frac * (o.duration as f64 / fps);
+                    let src_sec = src_start_sec + local_sec * speed;
+                    let idx = (src_sec * crate::audio::PEAKS_PER_SEC as f64).floor() as isize;
+                    if idx >= 0 && (idx as usize) < buf.peaks.len() {
+                        let amp = buf.peaks[idx as usize];
+                        let h = (amp * max_half_h * 2.0).max(2.0);
+                        shape = shape.rect([x, y_mid - h * 0.5, 2.0, h], wave_color);
+                    }
+                    x += step;
+                }
+            }
+        }
         if let Some(rect) = self.edit.marquee {
             shape = shape.rect(rect, Color::srgb(0xbfaaff).alpha(0.4));
         }

@@ -1,4 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod audio;
+#[cfg(test)]
+mod audio_tests;
 mod compositor;
 #[cfg(test)]
 mod compositor_tests;
@@ -17,6 +20,7 @@ mod storage_tests;
 mod ui;
 mod video;
 
+use audio::{AudioBuffer, AudioEngine, AudioMix};
 use compositor::{FitMode, ImageFrame, Transform};
 use preview::{Input, Preview};
 use rune::{
@@ -55,6 +59,10 @@ pub enum SliderParam {
     Y,
     Rotation,
     Opacity,
+    Volume,
+    Pan,
+    FadeIn,
+    FadeOut,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnchorKind {
@@ -145,6 +153,8 @@ struct Editor {
     notice: String,
     next_id: u64,
     library: BTreeMap<SourceId, Media>,
+    audio_buffers: BTreeMap<SourceId, AudioBuffer>,
+    audio_engine: Option<AudioEngine>,
     offline: BTreeMap<SourceId, String>,
 
     previews: HashMap<SourceId, Preview>,
@@ -201,6 +211,8 @@ impl Editor {
             notice: String::new(),
             next_id: 1,
             library: BTreeMap::new(),
+            audio_buffers: BTreeMap::new(),
+            audio_engine: None,
             offline: BTreeMap::new(),
 
             previews: HashMap::new(),
@@ -272,9 +284,10 @@ impl Editor {
             return;
         };
         if let Some(item) = self.queue.pop_front() {
+            let rate = self.project.settings.audio;
             self.opening = Some(Import {
                 name: item.input.name().to_owned(),
-                preview: Preview::start(item.input, wake),
+                preview: Preview::start(item.input, wake, rate),
                 place: item.place,
                 target: item.target,
             });
@@ -327,6 +340,7 @@ impl Editor {
         }
         self.offline.remove(&id);
         self.library.remove(&id);
+        self.audio_buffers.remove(&id);
         self.previews.remove(&id);
         self.notice.clear();
         if !new_path.is_file() {
@@ -396,7 +410,7 @@ impl Editor {
                 self.resync_source(target);
             }
             self.notice = format!("{}: {err}", job.name);
-        } else if let Some(media) = opened {
+        } else if let Some((media, audio_buf)) = opened {
             let job = self.opening.take().unwrap();
             let id = if let Some(target) = job.target {
                 self.offline.remove(&target);
@@ -404,11 +418,17 @@ impl Editor {
                     src.path = media.path.clone();
                 }
                 self.library.insert(target, media);
+                if let Some(buf) = audio_buf {
+                    self.audio_buffers.insert(target, buf);
+                }
                 self.previews.insert(target, job.preview);
                 self.resync_source(target);
                 target
             } else {
                 let id = self.import(media);
+                if let Some(buf) = audio_buf {
+                    self.audio_buffers.insert(id, buf);
+                }
                 self.previews.insert(id, job.preview);
                 if job.place && self.timeline.clips().is_empty() && self.edit.pending.is_none() {
                     self.place(id, false);
@@ -417,6 +437,7 @@ impl Editor {
                 }
                 id
             };
+            self.sync_audio_engine();
             let _ = id;
         } else {
             tx.wake_after(Duration::from_millis(150));
@@ -492,6 +513,7 @@ impl Editor {
         self.edit = Editing::default();
         self.timeline = Self::new().timeline;
         self.library.clear();
+        self.audio_buffers.clear();
         self.previews.clear();
         self.offline.clear();
         self.queue.clear();
@@ -1142,6 +1164,33 @@ impl Editor {
             });
         }
         let u = (d.x / width.max(1.0)).clamp(0.0, 1.0) as f64;
+        if matches!(
+            param,
+            SliderParam::Volume | SliderParam::Pan | SliderParam::FadeIn | SliderParam::FadeOut
+        ) {
+            self.mutate_audio_mix(false, |m| match param {
+                SliderParam::Volume => {
+                    m.volume_db = ((-60.0 + u * 72.0) * 2.0).round() / 2.0;
+                }
+                SliderParam::Pan => {
+                    m.pan = ((-1.0 + u * 2.0) * 20.0).round() / 20.0;
+                }
+                SliderParam::FadeIn => {
+                    m.fade_in = (u * 5.0 * 10.0).round() / 10.0;
+                }
+                SliderParam::FadeOut => {
+                    m.fade_out = (u * 5.0 * 10.0).round() / 10.0;
+                }
+                _ => {}
+            });
+            if matches!(d.phase, Phase::Up) {
+                if let Some(drag) = self.param_drag.take() {
+                    self.remember(drag.before);
+                }
+            }
+            tx.request_poll();
+            return;
+        }
         let pw = self.project.settings.width.max(1) as f64;
         let ph = self.project.settings.height.max(1) as f64;
         self.mutate_layer_transform(false, |t, (bw, bh)| match param {
@@ -1165,6 +1214,7 @@ impl Editor {
             SliderParam::Opacity => {
                 t.opacity = (u * 100.0).round() / 100.0;
             }
+            _ => {}
         });
         if matches!(d.phase, Phase::Up) {
             if let Some(drag) = self.param_drag.take() {
@@ -1369,6 +1419,87 @@ impl Editor {
             }
         }
     }
+    fn sync_audio_engine(&mut self) {
+        if let Some(engine) = &self.audio_engine {
+            if engine.sample_rate() != self.project.settings.audio.clamp(8_000, 192_000) {
+                self.audio_engine = Some(AudioEngine::new(self.project.settings.audio));
+            }
+        }
+        if let Some(engine) = &self.audio_engine {
+            engine.sync(&self.project, &self.audio_buffers);
+        }
+    }
+    fn ensure_audio_engine(&mut self) {
+        let target_rate = self.project.settings.audio.clamp(8_000, 192_000);
+        if self
+            .audio_engine
+            .as_ref()
+            .is_none_or(|e| e.sample_rate() != target_rate)
+        {
+            self.audio_engine = Some(AudioEngine::new(target_rate));
+        }
+        self.sync_audio_engine();
+    }
+    fn audio_levels(&self) -> (f32, f32, bool) {
+        self.audio_engine
+            .as_ref()
+            .map(AudioEngine::levels)
+            .unwrap_or((0.0, 0.0, false))
+    }
+    fn inspector_audio_info(&self) -> Option<(String, String, AudioMix)> {
+        let id = self.active_inspector_id()?;
+        let obj = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| &t.objects)
+            .find(|o| o.id == id)?;
+        let ObjectKind::Audio(p) = &obj.kind else {
+            return None;
+        };
+        let mix = AudioMix::from_effects(&obj.effects);
+        Some((id, self.source_name(p.source), mix))
+    }
+    fn mutate_audio_mix(&mut self, record_undo: bool, f: impl FnOnce(&mut AudioMix)) {
+        let Some((target_id, _, mut mix)) = self.inspector_audio_info() else {
+            return;
+        };
+        let before = record_undo.then(|| self.snapshot());
+        f(&mut mix);
+        if let Some(obj) = self
+            .project
+            .tracks
+            .iter_mut()
+            .flat_map(|tr| &mut tr.objects)
+            .find(|o| o.id == target_id)
+        {
+            mix.write_to_effects(&mut obj.effects);
+        }
+        self.sync_audio_engine();
+        self.edited = true;
+        if let Some(before) = before {
+            self.remember(before);
+        }
+    }
+    fn mutate_track_audio_mix(&mut self, f: impl FnOnce(&mut AudioMix)) {
+        let before = self.snapshot();
+        let track = self.project.track_mut(&self.track);
+        let mut mix = AudioMix::from_effects(&track.effects);
+        f(&mut mix);
+        mix.write_to_effects(&mut track.effects);
+        self.sync_audio_engine();
+        self.remember(before);
+        self.edited = true;
+    }
+    fn toggle_track_mute(&mut self) {
+        self.mutate_track_audio_mix(|m| m.mute = !m.mute);
+    }
+    fn toggle_track_solo(&mut self) {
+        self.mutate_track_audio_mix(|m| m.solo = !m.solo);
+    }
+    fn step_track_volume(&mut self, delta_db: f64) {
+        self.mutate_track_audio_mix(|m| m.volume_db = (m.volume_db + delta_db).clamp(-60.0, 12.0));
+    }
     fn apply_still_duration(&mut self) {
         match self.still_field.text.trim().parse::<f64>() {
             Ok(secs) if secs.is_finite() && (0.1..=3600.0).contains(&secs) => {
@@ -1395,6 +1526,9 @@ impl Editor {
     fn pause(&mut self) {
         self.playing = false;
         self.clock = None;
+        if let Some(engine) = &self.audio_engine {
+            engine.pause();
+        }
     }
     fn toggle(&mut self) {
         if self.playing {
@@ -1414,6 +1548,17 @@ impl Editor {
         }
         if self.timeline.playhead() >= self.timeline.content_end_frame() - 1 {
             self.timeline.set_playhead(0);
+        }
+        if !self.audio_buffers.is_empty() {
+            self.ensure_audio_engine();
+            let start_sample = audio::frame_to_sample(
+                self.timeline.playhead(),
+                self.project.settings.rate,
+                self.project.settings.audio,
+            );
+            if let Some(engine) = &self.audio_engine {
+                engine.play_from(start_sample);
+            }
         }
         self.playing = true;
     }
@@ -1500,9 +1645,17 @@ fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
             s.pause();
         }
     } else if playing {
-        let (start, frame) = *s.clock.get_or_insert((now, before));
-        let next = frame + ((now - start) * s.timeline.fps()).floor() as i64;
         let last = s.timeline.content_end_frame() - 1;
+        let next = if let Some(sample) = s
+            .audio_engine
+            .as_ref()
+            .and_then(AudioEngine::current_sample)
+        {
+            audio::sample_to_frame(sample, s.project.settings.rate, s.project.settings.audio)
+        } else {
+            let (start, frame) = *s.clock.get_or_insert((now, before));
+            frame + ((now - start) * s.timeline.fps()).floor() as i64
+        };
         s.timeline.set_playhead(next.min(last));
         if next >= last {
             s.pause();

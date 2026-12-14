@@ -11,12 +11,13 @@ Wanna check where we are? Please refer to [ROADMAP.md](docs/ROADMAP.md).
 
 ## Features
 
-The Rune editor previews videos and PNG/JPEG still images on an editable stack of
-tracks. Move clips between tracks, drag their edges to trim or stretch stills,
-split at the playhead, and composite transparent overlays with position, scale,
-rotation, opacity and fit/fill controls. Gaps display black. Save, reopen and
-recover `.crocus` projects with relative media paths and offline relinking.
-Audio and export are still in development.
+The Rune editor previews videos, PNG/JPEG still images and WAV/MP3/AAC audio on
+an editable stack of tracks. Move clips between tracks, drag their edges to trim
+or stretch stills, split at the playhead, composite transparent overlays, and
+mix audio with waveforms, volume, pan, mute, solo, fades and stereo level meters.
+Gaps display black and output silence. Save, reopen and recover `.crocus`
+projects with relative media paths and offline relinking. Video export is still
+in development.
 
 - [x] Rune timeline with zoom, snapping and frame stepping
 - [ ] Cross-platform (Windows, macOS, Linux)

@@ -1,6 +1,6 @@
 use crate::{
-    compositor::FitMode, editing::Action, media::MediaKind, Editor, Panel, PendingIntent,
-    SliderParam,
+    audio::AudioMix, compositor::FitMode, editing::Action, media::MediaKind, Editor, Panel,
+    PendingIntent, SliderParam,
 };
 use rune::{canvas, col, el, row, text, Color, Cx, El, LineCap, Shape, SurfaceFit, TextStyle};
 use rune::{text_input, FileDialogOptions, ScrollSpec, TextEdit, Tx};
@@ -535,6 +535,121 @@ fn inspector_sidebar(s: &Editor, h: f32) -> El {
                 .child(label("×", 14., 600., 0xd4d5e4)),
         );
 
+    if let Some((_, name, mix)) = s.inspector_audio_info() {
+        let slider_w = 244.;
+        let vol_norm = (mix.volume_db + 60.0) / 72.0;
+        let pan_norm = (mix.pan + 1.0) / 2.0;
+        let fi_norm = (mix.fade_in / 5.0).clamp(0.0, 1.0);
+        let fo_norm = (mix.fade_out / 5.0).clamp(0.0, 1.0);
+        let pan_label = if mix.pan.abs() < 0.03 {
+            "Center".into()
+        } else if mix.pan < 0.0 {
+            format!("L {:.0}%", -mix.pan * 100.0)
+        } else {
+            format!("R {:.0}%", mix.pan * 100.0)
+        };
+        let body = col()
+            .w(252.)
+            .h(h - 42.)
+            .gap(10.)
+            .scroll(ScrollSpec::default())
+            .child(
+                row()
+                    .items_center()
+                    .child(label("Audio Mix", 12., 600., 0xf1bd76))
+                    .child(el().grow(1.))
+                    .child(label(short(&name, 16), 11., 500., 0xd4d5e4)),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .child(label("Volume", 11., 500., 0xbfc1ce))
+                    .child(el().grow(1.))
+                    .child(label(
+                        if mix.volume_db <= -60.0 {
+                            "-∞ dB".into()
+                        } else {
+                            format!("{:+.1} dB", mix.volume_db)
+                        },
+                        11.,
+                        600.,
+                        0xeeeeff,
+                    )),
+            )
+            .child(param_slider(
+                "slider-volume",
+                SliderParam::Volume,
+                vol_norm,
+                slider_w,
+            ))
+            .child(
+                row()
+                    .items_center()
+                    .child(label("Pan", 11., 500., 0xbfc1ce))
+                    .child(el().grow(1.))
+                    .child(label(pan_label, 11., 600., 0xeeeeff)),
+            )
+            .child(param_slider(
+                "slider-pan",
+                SliderParam::Pan,
+                pan_norm,
+                slider_w,
+            ))
+            .child(
+                row()
+                    .items_center()
+                    .child(label("Fade in", 11., 500., 0xbfc1ce))
+                    .child(el().grow(1.))
+                    .child(label(format!("{:.1} s", mix.fade_in), 11., 600., 0xeeeeff)),
+            )
+            .child(param_slider(
+                "slider-fade-in",
+                SliderParam::FadeIn,
+                fi_norm,
+                slider_w,
+            ))
+            .child(
+                row()
+                    .items_center()
+                    .child(label("Fade out", 11., 500., 0xbfc1ce))
+                    .child(el().grow(1.))
+                    .child(label(format!("{:.1} s", mix.fade_out), 11., 600., 0xeeeeff)),
+            )
+            .child(param_slider(
+                "slider-fade-out",
+                SliderParam::FadeOut,
+                fo_norm,
+                slider_w,
+            ))
+            .child(
+                row()
+                    .gap(8.)
+                    .child(
+                        button(
+                            "audio-mute",
+                            if mix.mute { "Unmute" } else { "Mute" },
+                            |s| s.mutate_audio_mix(true, |m| m.mute = !m.mute),
+                        )
+                        .fill(Color::srgb(if mix.mute { 0x7c3140 } else { 0x2a2b34 }))
+                        .h(28.),
+                    )
+                    .child(
+                        button("audio-reset", "Reset", |s| {
+                            s.mutate_audio_mix(true, |m| *m = AudioMix::default())
+                        })
+                        .h(28.),
+                    ),
+            );
+        return col()
+            .key("inspector-panel")
+            .w(276.)
+            .h(h)
+            .px(12.)
+            .fill(Color::srgb(0x15161e))
+            .child(header)
+            .child(body);
+    }
+
     let Some((_, name, t, _, (pixel_w, pixel_h))) = s.inspector_info() else {
         return col()
             .key("inspector-panel")
@@ -848,11 +963,14 @@ fn tracks(s: &Editor, h: f32) -> El {
         .scroll(ScrollSpec::default());
     for t in &s.project.tracks {
         let id = t.id.clone();
+        let amix = AudioMix::from_effects(&t.effects);
         let title = format!(
-            "{}{}{}",
-            short(&t.name, 15),
-            if t.locked { "  • Locked" } else { "" },
-            if t.hidden { "  • Hidden" } else { "" }
+            "{}{}{}{}{}",
+            short(&t.name, 12),
+            if t.locked { " •L" } else { "" },
+            if t.hidden { " •H" } else { "" },
+            if amix.mute { " •M" } else { "" },
+            if amix.solo { " •S" } else { "" }
         );
         list = list.child(
             el().key(format!("track-{id}"))
@@ -866,6 +984,7 @@ fn tracks(s: &Editor, h: f32) -> El {
         );
     }
     let t = s.project.track(&s.track);
+    let t_mix = AudioMix::from_effects(&t.effects);
     let actions = col()
         .gap(10.)
         .child(label(
@@ -921,6 +1040,47 @@ fn tracks(s: &Editor, h: f32) -> El {
         .child(
             row()
                 .gap(6.)
+                .items_center()
+                .child(
+                    button(
+                        "track-mute",
+                        if t_mix.mute { "Unmute" } else { "Mute" },
+                        Editor::toggle_track_mute,
+                    )
+                    .fill(Color::srgb(if t_mix.mute {
+                        0x7c3140
+                    } else {
+                        0x2a2b34
+                    })),
+                )
+                .child(
+                    button(
+                        "track-solo",
+                        if t_mix.solo { "Unsolo" } else { "Solo" },
+                        Editor::toggle_track_solo,
+                    )
+                    .fill(Color::srgb(if t_mix.solo {
+                        0x7c6028
+                    } else {
+                        0x2a2b34
+                    })),
+                )
+                .child(button("track-vol-dec", "−3 dB", |s| {
+                    s.step_track_volume(-3.0)
+                }))
+                .child(label(
+                    format!("{:+.0} dB", t_mix.volume_db),
+                    11.,
+                    600.,
+                    0xd4d5e4,
+                ))
+                .child(button("track-vol-inc", "+3 dB", |s| {
+                    s.step_track_volume(3.0)
+                })),
+        )
+        .child(
+            row()
+                .gap(6.)
                 .child(button(
                     "remove",
                     if s.confirm {
@@ -948,13 +1108,20 @@ fn bin(s: &Editor, h: f32) -> El {
             if let Some(p) = s.previews.get(&id) {
                 thumb = thumb.native_surface(&p.thumbnail, SurfaceFit::Fit);
             }
-            let (meta, desc) = if m.kind == MediaKind::Image {
-                (
+            let (meta, desc) = match m.kind {
+                MediaKind::Image => (
                     format!("{} × {}   Still", m.settings.width, m.settings.height),
                     format!("{}   •   {:.1} s", m.format, s.still_duration),
-                )
-            } else {
-                (
+                ),
+                MediaKind::Audio => (
+                    format!("Audio   •   {} Hz", m.settings.audio),
+                    format!(
+                        "{}   •   {:.2} s",
+                        m.format,
+                        m.timing.seconds(m.timing.count())
+                    ),
+                ),
+                MediaKind::Video => (
                     format!(
                         "{} × {}   {:.2} fps",
                         m.settings.width,
@@ -966,7 +1133,7 @@ fn bin(s: &Editor, h: f32) -> El {
                         m.format,
                         m.timing.seconds(m.timing.count())
                     ),
-                )
+                ),
             };
             list = list.child(
                 row()
@@ -1153,7 +1320,10 @@ fn monitor(s: &Editor, w: f32, h: f32) -> El {
         .size(width, h)
         .center()
         .fill(Color::srgb(0x090a0e));
-    let show_anchors = s.inspector_open && s.monitor.is_none() && s.inspector_info().is_some();
+    let show_anchors = s.inspector_open
+        && s.monitor.is_none()
+        && s.inspector_audio_info().is_none()
+        && s.inspector_info().is_some();
     let attach_anchors = |canvas_el: El, vw: f32, vh: f32| -> El {
         if show_anchors {
             canvas_el.child(
@@ -1259,6 +1429,35 @@ fn source_controls(s: &Editor, id: crate::SourceId, w: f32) -> El {
     let Some(m) = s.library.get(&id) else {
         return el().key("source-controls-empty").h(54.);
     };
+    if m.kind == MediaKind::Audio {
+        return row()
+            .w_full()
+            .h(54.)
+            .px(18.)
+            .gap(8.)
+            .items_center()
+            .child(label(
+                format!(
+                    "Audio   •   {} Hz   •   {:.2} s",
+                    m.settings.audio,
+                    m.timing.seconds(m.timing.count())
+                ),
+                12.,
+                500.,
+                0xf1bd76,
+            ))
+            .child(el().grow(1.))
+            .child(button("place", "At playhead", |s| {
+                if let Some(id) = s.monitor {
+                    s.place(id, false)
+                }
+            }))
+            .child(button("append", "Append", |s| {
+                if let Some(id) = s.monitor {
+                    s.place(id, true)
+                }
+            }));
+    }
     if m.kind == MediaKind::Image {
         return row()
             .w_full()
@@ -1466,6 +1665,45 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                 .child(tracks(s, preview_h)),
         }
     };
+    let (peak_l, peak_r, clipped) = s.audio_levels();
+    let meter_bar = |peak: f32| {
+        let w = (peak.clamp(0.0, 1.0) * 68.0).max(1.0);
+        let color = if peak > 0.98 {
+            0xff5a66
+        } else if peak > 0.75 {
+            0xf2c85b
+        } else {
+            0x67d89a
+        };
+        el().size(68., 5.)
+            .radius(2.)
+            .fill(Color::srgb(0x272935))
+            .child(el().size(w, 5.).radius(2.).fill(Color::srgb(color)))
+    };
+    let mut meters = row().key("level-meter").items_center().gap(6.).child(
+        col()
+            .gap(3.)
+            .child(meter_bar(peak_l))
+            .child(meter_bar(peak_r)),
+    );
+    if clipped {
+        meters = meters.child(
+            el().key("clip-warning")
+                .label("Audio clipped — click to clear")
+                .role("button")
+                .h(20.)
+                .px(6.)
+                .radius(4.)
+                .fill(Color::srgb(0xc63442))
+                .center()
+                .on_press(|s: &mut Editor| {
+                    if let Some(engine) = &s.audio_engine {
+                        engine.clear_clip();
+                    }
+                })
+                .child(label("CLIP", 9., 700., 0xffffff)),
+        );
+    }
     let tc = |n| format_timecode(n, s.timeline.fps());
     let transport = row()
         .w_full()
@@ -1486,6 +1724,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .child(play(s.playing))
         .child(button("next", "+1 f", |s| s.step(1)))
         .child(el().grow(1.))
+        .child(meters)
         .child(
             el().w(182.).center().child(label(
                 match (

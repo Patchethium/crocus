@@ -17,6 +17,7 @@ in suggested delivery order. Each milestone ends with a way to verify it.
 
 - [x] Save, reopen and recover `.crocus` projects with relative paths, atomic writes and offline media relinking.
 - [x] Import PNG/JPEG stills (with transparency), edit default duration and stretch edges, and composite layers with position, scale, rotation, opacity and fit/fill controls.
+- [x] Import standalone and embedded audio (WAV, MP3, AAC), show waveforms, keep A/V synced, and mix tracks with volume, pan, mute, solo, fades, level meters and clipping warnings.
 
 See the [README](../README.md) for controls and the [agent guide](../AGENTS.md) for implementation details.
 
@@ -104,15 +105,15 @@ frame of each image.
 
 ## 5. Audio playback and mixing
 
-- [ ] Import standalone audio and embedded video audio. Start with WAV,
+- [x] Import standalone audio and embedded video audio. Start with WAV,
       MP3 and AAC. Link embedded audio to its video by default.
-- [ ] Show waveforms and support audio objects on any track, trimming, splitting,
+- [x] Show waveforms and support audio objects on any track, trimming, splitting,
       moving, unlinking and relinking.
-- [ ] Decode and resample to the project rate. Keep audio and video in sync
+- [x] Decode and resample to the project rate. Keep audio and video in sync
       across playback, seeks, pauses, cuts and gaps.
-- [ ] Mix overlapping clips with volume, pan, mute, solo, fades and level meters.
+- [x] Mix overlapping clips with volume, pan, mute, solo, fades and level meters.
       Output silence in audio gaps and warn about clipping.
-- [ ] Save mix settings and links. Use the same mix for playback and export.
+- [x] Save mix settings and links. Use the same mix for playback and export.
 
 **Verify** with a clip containing synchronized flashes and clicks. Check
 alignment after a split, a seek and several minutes of playback. Reopen the

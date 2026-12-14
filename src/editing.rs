@@ -531,12 +531,17 @@ impl Editor {
             source_start: media.timing.time(media.first),
             speed: Rational::from_integer(1),
         };
+        let kind = if media.kind == crate::media::MediaKind::Audio {
+            ObjectKind::Audio(playback)
+        } else {
+            ObjectKind::Video(playback)
+        };
         Object {
             id: format!("clip-{}", self.id()),
             group: None,
             start,
             duration,
-            kind: ObjectKind::Video(playback),
+            kind,
             effects: vec![],
         }
     }
@@ -560,8 +565,36 @@ impl Editor {
         self.drop_excerpt(id, index, at);
     }
     pub fn drop_excerpt(&mut self, id: SourceId, index: usize, at: i64) {
-        let object = self.excerpt(id, at);
-        if let Err(reason) = self.place_items(vec![(index, object)], false) {
+        let mut object = self.excerpt(id, at);
+        let mut items = Vec::with_capacity(2);
+        let has_embedded_audio =
+            matches!(object.kind, ObjectKind::Video(_)) && self.audio_buffers.contains_key(&id);
+        if has_embedded_audio {
+            let audio_stream = self.audio_buffers[&id].stream;
+            let group_id = format!("group-{}", self.id());
+            object.group = Some(group_id.clone());
+            let mut audio_obj = object.clone();
+            audio_obj.id = format!("clip-{}", self.id());
+            if let ObjectKind::Video(mut p) = audio_obj.kind {
+                p.stream = audio_stream;
+                audio_obj.kind = ObjectKind::Audio(p);
+            }
+            let audio_track_idx = if index + 1 < self.project.tracks.len() {
+                index + 1
+            } else {
+                let tid = format!("audio-{}", self.id());
+                let tname = format!("Audio {}", self.project.tracks.len());
+                self.project.tracks.push(Track::new(&tid, tname));
+                self.timeline
+                    .add_track(lane(self.project.tracks.last().unwrap()));
+                self.project.tracks.len() - 1
+            };
+            items.push((index, object));
+            items.push((audio_track_idx, audio_obj));
+        } else {
+            items.push((index, object));
+        }
+        if let Err(reason) = self.place_items(items, false) {
             self.notice = reason.into();
         }
     }

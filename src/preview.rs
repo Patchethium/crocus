@@ -1,4 +1,5 @@
 use crate::{
+    audio::{self, AudioBuffer},
     compositor::{self, ImageFrame},
     media::{Media, MediaKind, Timing},
     project::Settings,
@@ -46,7 +47,12 @@ impl Input {
 }
 
 enum Event {
-    Opened(Media, ByteFrame, Option<Arc<ImageFrame>>),
+    Opened(
+        Media,
+        ByteFrame,
+        Option<Arc<ImageFrame>>,
+        Option<AudioBuffer>,
+    ),
     Frame(i64, ByteFrame),
     Failed(String),
 }
@@ -67,8 +73,38 @@ pub struct Preview {
     deterministic: bool,
 }
 
+fn waveform_thumb(peaks: &[f32]) -> ByteFrame {
+    let tw = 96usize;
+    let th = 54usize;
+    let mut pixels = Vec::with_capacity(tw * th * 4);
+    for y in 0..th {
+        for x in 0..tw {
+            let amp = if peaks.is_empty() {
+                0.0
+            } else {
+                peaks[(x * peaks.len() / tw).min(peaks.len() - 1)]
+            };
+            let half = (amp * (th as f32 * 0.42)).max(1.0);
+            let dist = (y as f32 - (th as f32 * 0.5)).abs();
+            if dist <= half {
+                pixels.extend_from_slice(&[0x76, 0xbd, 0xf1, 255]); // warm gold BGRA
+            } else {
+                pixels.extend_from_slice(&[0x1f, 0x18, 0x16, 255]); // dark bg
+            }
+        }
+    }
+    ByteFrame {
+        width: tw as u32,
+        height: th as u32,
+        format: Format::Bgra,
+        color: Default::default(),
+        planes: [pixels, Vec::new()],
+    }
+}
+
 fn decode(
     input: Input,
+    sample_rate: u32,
     requests: Receiver<i64>,
     progress: &Arc<Progress>,
     send: impl Fn(Event),
@@ -80,6 +116,31 @@ fn decode(
     };
     ff::init()?;
     if progress.cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if audio::is_audio_file(&path) {
+        let buf = audio::decode_audio(&path, sample_rate)?;
+        let thumb = waveform_thumb(&buf.peaks);
+        let dur_frames = (buf.duration_seconds() * 30.0).ceil().max(1.0) as i64;
+        let timing = Timing::new((0..dur_frames).collect(), (1, 30), dur_frames, (30, 1));
+        let media = Media {
+            path,
+            kind: MediaKind::Audio,
+            stream: buf.stream,
+            format: buf.format.clone(),
+            settings: Settings {
+                width: 0,
+                height: 0,
+                rate: (30, 1),
+                audio: buf.sample_rate,
+            },
+            end: timing.count(),
+            timing,
+            cursor: 0,
+            first: 0,
+        };
+        send(Event::Opened(media, thumb, None, Some(buf)));
+        for _ in requests {}
         return Ok(());
     }
     if compositor::is_image_file(&path) {
@@ -109,7 +170,7 @@ fn decode(
             cursor: 0,
             first: 0,
         };
-        send(Event::Opened(media, thumb, Some(Arc::new(frame))));
+        send(Event::Opened(media, thumb, Some(Arc::new(frame)), None));
         // Keep the request channel open so the worker stays alive cleanly.
         for _ in requests {}
         return Ok(());
@@ -164,12 +225,20 @@ fn decode(
         .map(|a| a.rate())
         .filter(|r| *r > 0)
         .unwrap_or(48000);
+    let has_audio = input
+        .streams()
+        .any(|s| s.parameters().medium() == ff::media::Type::Audio);
     let base = stream.time_base();
     let (pts, base, duration) = video.timing((base.0, base.1), stream.duration());
     let timing = Timing::new(pts, base, duration, rate);
     let format = stream.parameters().id().name().to_owned();
     let stream = stream.index();
     drop(input);
+    let embedded_audio = if has_audio {
+        audio::decode_audio(&path, sample_rate).ok()
+    } else {
+        None
+    };
     send(Event::Opened(
         Media {
             path,
@@ -189,6 +258,7 @@ fn decode(
         },
         thumb,
         None,
+        embedded_audio,
     ));
     for n in requests {
         let frame = video.seek(n)?;
@@ -217,8 +287,9 @@ impl Drop for Preview {
 }
 
 impl Preview {
-    pub fn start(input: Input, wake: Waker) -> Self {
+    pub fn start(input: Input, wake: Waker, sample_rate: u32) -> Self {
         let opening = match &input {
+            Input::File(path) if audio::is_audio_file(path) => "Opening audio…",
             Input::File(path) if compositor::is_image_file(path) => "Opening image…",
             Input::File(_) => "Opening video…",
             #[cfg(debug_assertions)]
@@ -234,7 +305,7 @@ impl Preview {
                     wake();
                 }
             };
-            if let Err(err) = decode(input, rx, &worker, &send) {
+            if let Err(err) = decode(input, sample_rate, rx, &worker, &send) {
                 send(Event::Failed(err.to_string()));
             }
         });
@@ -263,7 +334,11 @@ impl Preview {
 
     // Exactly one outstanding decode. Paused scrubs discard stale frames;
     // during playback intermediate frames remain useful if decoding falls behind.
-    pub fn update(&mut self, target: Option<i64>, playing: bool) -> Option<Media> {
+    pub fn update(
+        &mut self,
+        target: Option<i64>,
+        playing: bool,
+    ) -> Option<(Media, Option<AudioBuffer>)> {
         if self.error.is_some() {
             return None;
         }
@@ -285,7 +360,7 @@ impl Preview {
         }
         self.pending = false;
         match event {
-            Ok(Event::Opened(media, thumb, still)) => {
+            Ok(Event::Opened(media, thumb, still, audio_buf)) => {
                 if let Err(e) = self.thumbnail.push_bytes(thumb, 1) {
                     self.error = Some(e);
                     return None;
@@ -306,7 +381,7 @@ impl Preview {
                         Err(err) => self.error = Some(err),
                     }
                 }
-                return Some(media);
+                return Some((media, audio_buf));
             }
             Ok(Event::Frame(n, frame)) if target == Some(n) || playing => {
                 self.size = (frame.width, frame.height);
