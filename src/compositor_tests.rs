@@ -208,43 +208,6 @@ fn image_scaling_uses_bicubic_interpolation() {
 }
 
 #[test]
-fn downscaling_prefilters_to_avoid_aliasing() {
-    // 16x16 one-pixel checkerboard shrunk 4x. Without a low-pass filter this aliases
-    // back to black and white; the filtered result should average to mid-gray.
-    let mut src = ImageFrame {
-        width: 16,
-        height: 16,
-        bgra: Vec::new(),
-    };
-    for y in 0..16 {
-        for x in 0..16 {
-            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
-            src.bgra.extend_from_slice(&[v, v, v, 255]);
-        }
-    }
-    let out = compositor::composite(
-        4,
-        4,
-        &[(
-            &src,
-            Transform {
-                fit: FitMode::Fill,
-                ..Default::default()
-            },
-        )],
-    );
-    for y in 0..4 {
-        for x in 0..4 {
-            let v = px(&out, 4, x, y)[0];
-            assert!(
-                (100..=155).contains(&v),
-                "aliased checkerboard at ({x},{y}): {v}"
-            );
-        }
-    }
-}
-
-#[test]
 fn still_default_duration_and_stretching_both_edges() {
     let mut editor = Editor::new();
     editor.still_field = TextEdit::new("2.5");

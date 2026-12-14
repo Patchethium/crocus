@@ -412,35 +412,6 @@ pub fn composite(canvas_w: u32, canvas_h: u32, layers: &[(&ImageFrame, Transform
         let half_sh = sh_f * 0.5;
         let opacity = transform.opacity.clamp(0.0, 1.0);
 
-        // Prefilter layers that are shrunk so the bicubic sampler does not alias.
-        let filtered = if scale_x < 1.0 || scale_y < 1.0 {
-            let dw = if scale_x < 1.0 {
-                ((sw_f * scale_x).ceil() as usize).max(1)
-            } else {
-                sw
-            };
-            let dh = if scale_y < 1.0 {
-                ((sh_f * scale_y).ceil() as usize).max(1)
-            } else {
-                sh
-            };
-            Some(resample_bicubic(src, dw, dh))
-        } else {
-            None
-        };
-        let (pixels, sample_w, sample_h, sample_scale_x, sample_scale_y) =
-            if let Some(frame) = &filtered {
-                (
-                    frame.bgra.as_slice(),
-                    frame.width as usize,
-                    frame.height as usize,
-                    frame.width as f64 / sw_f,
-                    frame.height as f64 / sh_f,
-                )
-            } else {
-                (src.bgra.as_slice(), sw, sh, 1.0, 1.0)
-            };
-
         for dy in y0..y1 {
             let ry = (dy as f64 + 0.5) - cy;
             let row_offset = dy * cw;
@@ -452,13 +423,7 @@ pub fn composite(canvas_w: u32, canvas_h: u32, layers: &[(&ImageFrame, Transform
                 if sx < 0.0 || sx >= sw_f || sy < 0.0 || sy >= sh_f {
                     continue;
                 }
-                let [sb, sg, sr, sa] = sample_bicubic(
-                    pixels,
-                    sample_w,
-                    sample_h,
-                    sx * sample_scale_x,
-                    sy * sample_scale_y,
-                );
+                let [sb, sg, sr, sa] = sample_bicubic(&src.bgra, sw, sh, sx, sy);
                 let alpha = (sa / 255.0) * opacity;
                 if alpha <= 0.0 {
                     continue;
@@ -480,95 +445,6 @@ pub fn composite(canvas_w: u32, canvas_h: u32, layers: &[(&ImageFrame, Transform
         }
     }
     dst
-}
-
-/// Builds the normalized horizontal/vertical filter taps for a separable bicubic
-/// resample. Downscaling widens the cubic kernel footprint to act as a low-pass filter.
-fn axis_taps(dst: usize, src: usize) -> Vec<Vec<(u32, f32)>> {
-    let scale = dst as f64 / src.max(1) as f64;
-    let inv = 1.0 / scale;
-    let filter_scale = scale.min(1.0);
-    let radius = 2.0 / filter_scale;
-    let mut all = Vec::with_capacity(dst);
-    for i in 0..dst {
-        let center = (i as f64 + 0.5) * inv - 0.5;
-        let first = (center - radius).ceil() as isize;
-        let last = (center + radius).floor() as isize;
-        let mut taps = Vec::new();
-        let mut sum = 0.0;
-        for j in first..=last {
-            let weight = cubic_weight((j as f64 - center) * filter_scale);
-            if weight.abs() < 1e-9 {
-                continue;
-            }
-            let idx = j.clamp(0, src as isize - 1) as u32;
-            taps.push((idx, weight as f32));
-            sum += weight;
-        }
-        if sum.abs() > 1e-9 {
-            let inv_sum = (1.0 / sum) as f32;
-            for tap in &mut taps {
-                tap.1 *= inv_sum;
-            }
-        }
-        all.push(taps);
-    }
-    all
-}
-
-/// Resamples `src` to `(dw, dh)` with separable bicubic filtering.
-fn resample_bicubic(src: &ImageFrame, dw: usize, dh: usize) -> ImageFrame {
-    let sw = src.width as usize;
-    let sh = src.height as usize;
-    let mut temp = vec![0.0f32; dw * sh * 4];
-    if dw == sw {
-        for (dst, &src) in temp.iter_mut().zip(&src.bgra) {
-            *dst = src as f32;
-        }
-    } else {
-        let xtaps = axis_taps(dw, sw);
-        for y in 0..sh {
-            let src_row = y * sw * 4;
-            let dst_row = y * dw * 4;
-            for (x, taps) in xtaps.iter().enumerate() {
-                let mut acc = [0.0f32; 4];
-                for &(sx, weight) in taps {
-                    let i = src_row + sx as usize * 4;
-                    for c in 0..4 {
-                        acc[c] += src.bgra[i + c] as f32 * weight;
-                    }
-                }
-                let o = dst_row + x * 4;
-                temp[o..o + 4].copy_from_slice(&acc);
-            }
-        }
-    }
-    let mut out = vec![0u8; dw * dh * 4];
-    if dh == sh {
-        for (dst, src) in out.iter_mut().zip(&temp) {
-            *dst = src.round().clamp(0.0, 255.0) as u8;
-        }
-    } else {
-        let ytaps = axis_taps(dh, sh);
-        for (y, taps) in ytaps.iter().enumerate() {
-            let mut acc = vec![0.0f32; dw * 4];
-            for &(sy, weight) in taps {
-                let row = sy as usize * dw * 4;
-                for x in 0..dw * 4 {
-                    acc[x] += temp[row + x] * weight;
-                }
-            }
-            let dst_row = y * dw * 4;
-            for x in 0..dw * 4 {
-                out[dst_row + x] = acc[x].round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    ImageFrame {
-        width: dw as u32,
-        height: dh as u32,
-        bgra: out,
-    }
 }
 
 fn cubic_weight(t: f64) -> f64 {
