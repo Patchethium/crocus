@@ -317,7 +317,12 @@ fn roadmap_verify_synchronized_flashes_and_clicks_after_split_seek_minutes_and_r
         m.fade_out = 0.3;
     });
     editor.select_track(editor.project.tracks[2].id.clone());
-    editor.toggle_track_mute();
+    let before = editor.snapshot();
+    let track = editor.project.track_mut(&editor.track);
+    let mut mix = AudioMix::from_effects(&track.effects);
+    mix.mute = true;
+    mix.write_to_effects(&mut track.effects);
+    editor.remember(before);
 
     let proj_path = dir.path().join("audio_edit.crocus");
     assert!(editor.save_to(proj_path.clone()));
@@ -364,6 +369,5 @@ fn roadmap_verify_synchronized_flashes_and_clicks_after_split_seek_minutes_and_r
     rt.secondary_up(x, y);
     rt.frame(0.05);
     assert!(rt.find("tracks-menu").is_some());
-    assert!(rt.find("track-mute").is_some());
-    assert!(rt.find("track-solo").is_some());
+    assert!(rt.find("rename").is_some());
 }

@@ -123,11 +123,6 @@ fn lane(track: &Track) -> TimelineTrack {
     lane.muted = track.hidden;
     lane
 }
-#[derive(Clone, Copy, PartialEq)]
-enum RenameLocation {
-    Header,
-    Tracks,
-}
 
 struct Editor {
     export_form: export::Form,
@@ -174,7 +169,7 @@ struct Editor {
     monitor: Option<SourceId>,
     track: String,
     rename: TextEdit,
-    rename_target: Option<(String, RenameLocation)>,
+    rename_target: Option<String>,
     inline_name: TextEdit,
     confirm: bool,
     wake: Option<Waker>,
@@ -789,7 +784,7 @@ impl Editor {
         }
         self.remember(before);
     }
-    fn begin_rename(&mut self, id: &str, location: RenameLocation, tx: &mut Tx) {
+    fn begin_rename(&mut self, id: &str, tx: &mut Tx) {
         if self.edit.pending.is_some()
             || self.edit.gesture.is_some()
             || self.unsaved_prompt.is_some()
@@ -800,23 +795,21 @@ impl Editor {
         let Some(index) = self.project.tracks.iter().position(|track| track.id == id) else {
             return;
         };
-        if location == RenameLocation::Header {
-            // Bring partially clipped rows fully into view before focusing the field.
-            let top = index as f32 * LANE_HEIGHT;
-            let height = self.timeline.viewport().viewport_size[1];
-            let offset = self
-                .timeline
-                .scroll_y()
-                .clamp(top + LANE_HEIGHT - height, top);
-            self.scroll_tracks(offset);
-        }
+        // Bring partially clipped rows fully into view before focusing the field.
+        let top = index as f32 * LANE_HEIGHT;
+        let height = self.timeline.viewport().viewport_size[1];
+        let offset = self
+            .timeline
+            .scroll_y()
+            .clamp(top + LANE_HEIGHT - height, top);
+        self.scroll_tracks(offset);
         self.inline_name = TextEdit::new(&self.project.tracks[index].name);
-        self.rename_target = Some((id.into(), location));
+        self.rename_target = Some(id.into());
         tx.instant();
         tx.focus("inline-track-name", false);
     }
     fn finish_rename(&mut self) {
-        if let Some((id, _)) = self.rename_target.take() {
+        if let Some(id) = self.rename_target.take() {
             self.rename_track(id, self.inline_name.text.clone());
         }
     }
@@ -1557,25 +1550,6 @@ impl Editor {
         if let Some(before) = before {
             self.remember(before);
         }
-    }
-    fn mutate_track_audio_mix(&mut self, f: impl FnOnce(&mut AudioMix)) {
-        let before = self.snapshot();
-        let track = self.project.track_mut(&self.track);
-        let mut mix = AudioMix::from_effects(&track.effects);
-        f(&mut mix);
-        mix.write_to_effects(&mut track.effects);
-        self.sync_audio_engine();
-        self.remember(before);
-        self.edited = true;
-    }
-    fn toggle_track_mute(&mut self) {
-        self.mutate_track_audio_mix(|m| m.mute = !m.mute);
-    }
-    fn toggle_track_solo(&mut self) {
-        self.mutate_track_audio_mix(|m| m.solo = !m.solo);
-    }
-    fn step_track_volume(&mut self, delta_db: f64) {
-        self.mutate_track_audio_mix(|m| m.volume_db = (m.volume_db + delta_db).clamp(-60.0, 12.0));
     }
     fn apply_still_duration(&mut self) {
         match self.still_field.text.trim().parse::<f64>() {
@@ -2407,8 +2381,10 @@ mod tests {
         rt.secondary_up(x, y);
         rt.frame(0.6);
         assert!(rt.find("tracks-menu").is_some());
-        rt.click("done");
-        rt.frame(0.7);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.65);
+        assert!(rt.find("tracks-menu").is_none());
         rt.click("place");
         rt.frame(0.8);
         assert_eq!(rt.state.monitor, None);
