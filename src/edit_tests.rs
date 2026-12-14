@@ -1,4 +1,5 @@
 use crate::{
+    audio::AudioMix,
     editing::{Action::*, Mode},
     frame_time,
     tests::media,
@@ -670,11 +671,18 @@ fn inline_track_name_escape_and_blank_leave_no_edit() {
     }
 }
 
+fn secondary_click(rt: &mut Runtime<Editor>, key: &str) {
+    let (x, y) = rt.find(key).unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.02);
+}
+
 #[test]
 fn double_click_tracks_list_saves_on_blur() {
     let mut rt = runtime(Editor::new());
-    rt.click("tracks");
-    rt.frame(0.02);
+    secondary_click(&mut rt, "rename-header-base");
+    assert!(rt.find("tracks-menu").is_some());
     double_click_name(&mut rt, "track-upper");
     name_key(&mut rt, Key::Text("Music".into()));
     rt.click("track-base");
@@ -683,6 +691,61 @@ fn double_click_tracks_list_saves_on_blur() {
     assert_eq!(rt.state.project.track("upper").name, "Music");
     assert_eq!(rt.state.project.track("base").name, "Track 1");
     assert_eq!(rt.state.track, "base");
+}
+
+#[test]
+fn track_header_context_menu_toggles_switches_tracks_and_edits() {
+    let mut rt = runtime(Editor::new());
+    assert!(rt.find("tracks").is_none());
+    secondary_click(&mut rt, "rename-header-upper");
+    assert!(rt.find("tracks-menu").is_some());
+    assert_eq!(rt.state.track, "upper");
+    // Right-clicking the same header again toggles the menu closed.
+    secondary_click(&mut rt, "rename-header-upper");
+    assert!(rt.find("tracks-menu").is_none());
+    // Right-clicking another track while open switches the menu target.
+    secondary_click(&mut rt, "rename-header-upper");
+    secondary_click(&mut rt, "rename-header-base");
+    assert!(rt.find("tracks-menu").is_some());
+    assert_eq!(rt.state.track, "base");
+    // Lock/hide/audio actions act on the targeted track and close the menu.
+    rt.click("lock");
+    rt.frame(0.04);
+    assert!(rt.state.project.track("base").locked);
+    assert!(rt.find("tracks-menu").is_none());
+    secondary_click(&mut rt, "rename-header-base");
+    rt.click("hide");
+    rt.frame(0.06);
+    assert!(rt.state.project.track("base").hidden);
+    assert!(rt.find("tracks-menu").is_none());
+    secondary_click(&mut rt, "rename-header-base");
+    rt.click("track-mute");
+    rt.frame(0.08);
+    assert!(AudioMix::from_effects(&rt.state.project.track("base").effects).mute);
+    secondary_click(&mut rt, "rename-header-base");
+    rt.click("track-solo");
+    rt.frame(0.10);
+    assert!(AudioMix::from_effects(&rt.state.project.track("base").effects).solo);
+    secondary_click(&mut rt, "rename-header-base");
+    rt.click("track-vol-dec");
+    rt.frame(0.12);
+    assert_eq!(
+        AudioMix::from_effects(&rt.state.project.track("base").effects).volume_db,
+        -3.0
+    );
+    // Removing a populated track asks for confirmation in the menu.
+    let id = rt.state.import(media(24, 24));
+    rt.state.drop_excerpt(id, 0, 0);
+    rt.frame(0.14);
+    secondary_click(&mut rt, "rename-header-upper");
+    rt.click("remove");
+    rt.frame(0.16);
+    assert!(rt.state.confirm);
+    assert!(rt.find("tracks-menu").is_some());
+    rt.click("remove");
+    rt.frame(0.18);
+    assert!(rt.find("tracks-menu").is_none());
+    assert!(rt.state.project.tracks.iter().all(|t| t.id != "upper"));
 }
 
 #[test]

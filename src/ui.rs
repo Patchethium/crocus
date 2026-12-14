@@ -156,24 +156,28 @@ fn edit_menu_row(
         item
     }
 }
-fn edit_menu_separator() -> El {
-    el().w(228.).h(1.).my(3.).fill(Color::srgb(0x383a4a))
+fn menu_separator(w: f32) -> El {
+    el().w(w).h(1.).my(3.).fill(Color::srgb(0x383a4a))
+}
+fn menu_position(px: f32, py: f32, menu_w: f32, menu_h: f32, w: f32, h: f32) -> (f32, f32) {
+    const MARGIN: f32 = 8.;
+    let max_x = (w - menu_w - MARGIN).max(MARGIN);
+    let x = px.clamp(MARGIN, max_x);
+    let y = if py + menu_h <= h - MARGIN {
+        py
+    } else if py - menu_h >= MARGIN {
+        py - menu_h
+    } else {
+        (h - menu_h - MARGIN).max(MARGIN)
+    };
+    (x, y)
 }
 fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
     use Action::*;
     const MENU_W: f32 = 240.;
     const MENU_H: f32 = 504.;
-    const MARGIN: f32 = 8.;
-    let (px, py) = s.context_menu.unwrap_or((MARGIN, MARGIN));
-    let max_x = (w - MENU_W - MARGIN).max(MARGIN);
-    let x = px.clamp(MARGIN, max_x);
-    let y = if py + MENU_H <= h - MARGIN {
-        py
-    } else if py - MENU_H >= MARGIN {
-        py - MENU_H
-    } else {
-        (h - MENU_H - MARGIN).max(MARGIN)
-    };
+    let (px, py) = s.context_menu.unwrap_or((8., 8.));
+    let (x, y) = menu_position(px, py, MENU_W, MENU_H, w, h);
     let menu = col()
         .key("edit-menu")
         .label("Edit")
@@ -191,7 +195,7 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
         .child(edit_menu_row(s, "redo", "Redo", "Ctrl Shift Z", Redo))
         .child(edit_menu_row(s, "all", "Select all", "Ctrl A", All))
         .child(edit_menu_row(s, "clear", "Clear", "Esc", Clear))
-        .child(edit_menu_separator())
+        .child(menu_separator(228.))
         .child(edit_menu_row(s, "cut", "Cut", "Ctrl X", Cut))
         .child(edit_menu_row(s, "copy", "Copy", "Ctrl C", Copy))
         .child(edit_menu_row(s, "paste", "Paste", "Ctrl V", Paste))
@@ -202,7 +206,7 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
             "Ctrl D",
             Duplicate,
         ))
-        .child(edit_menu_separator())
+        .child(menu_separator(228.))
         .child(edit_menu_row(s, "delete", "Delete", "Del", Delete))
         .child(edit_menu_row(s, "ripple", "Ripple", "Shift Del", Ripple))
         .child(edit_menu_row(s, "group", "Group", "Ctrl G", Group))
@@ -213,7 +217,7 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
             "Ctrl Shift G",
             Ungroup,
         ))
-        .child(edit_menu_separator())
+        .child(menu_separator(228.))
         .child(edit_menu_row(s, "trim-start", "Trim start", "[", TrimStart))
         .child(edit_menu_row(s, "trim-end", "Trim end", "]", TrimEnd))
         .child(edit_menu_row(s, "marker", "Toggle marker", "M", Marker))
@@ -290,10 +294,20 @@ fn track_rows(s: &Editor, w: f32) -> El {
             let header = if let Some(input) = track_name_editor(s, &id, RenameLocation::Header) {
                 el().center().fill(Color::srgb(0x1a1b24)).child(input)
             } else {
+                let rename_id = id.clone();
+                let menu_id = id.clone();
                 el().key(format!("rename-header-{id}"))
                     .label(format!("Rename {}", track.name))
                     .on_double_press(move |s: &mut Editor, tx: &mut Tx| {
-                        s.begin_rename(&id, RenameLocation::Header, tx)
+                        s.begin_rename(&rename_id, RenameLocation::Header, tx)
+                    })
+                    .on_secondary_press(move |s: &mut Editor, press: PointerPress, tx: &mut Tx| {
+                        tx.instant();
+                        s.pause();
+                        s.project_menu = false;
+                        s.context_menu = None;
+                        s.select_track(menu_id.clone());
+                        s.track_menu = Some((press.x, press.y));
                     })
             };
             headers = headers.child(header.absolute(0., top).size(189., height));
@@ -1109,120 +1123,184 @@ fn project(s: &Editor) -> El {
       .child(label("Use whole or fractional fps (30000/1001). Creating a project keeps the media bin and clears the timeline.",12.,500.,0xb4b6c6))
       .child(fields).child(buttons)
 }
-fn tracks(s: &Editor, h: f32) -> El {
-    let mut list = col()
-        .w(208.)
-        .h(h - 32.)
-        .gap(4.)
-        .scroll(ScrollSpec::default());
-    for t in &s.project.tracks {
-        let id = t.id.clone();
-        if let Some(input) = track_name_editor(s, &id, RenameLocation::Tracks) {
-            list = list.child(el().h(34.).center().child(input));
-            continue;
-        }
-        let rename_id = id.clone();
-        let amix = AudioMix::from_effects(&t.effects);
-        let title = format!(
-            "{}{}{}{}{}",
-            short(&t.name, 12),
-            if t.locked { " •L" } else { "" },
-            if t.hidden { " •H" } else { "" },
-            if amix.mute { " •M" } else { "" },
-            if amix.solo { " •S" } else { "" }
-        );
-        list = list.child(
-            el().key(format!("track-{id}"))
-                .h(34.)
-                .px(8.)
-                .radius(5.)
-                .items_center()
-                .fill(Color::srgb(if id == s.track { 0x49406c } else { 0x23252f }))
-                .on_press(move |s: &mut Editor| s.select_track(id.clone()))
-                .on_double_press(move |s: &mut Editor, tx: &mut Tx| {
-                    s.begin_rename(&rename_id, RenameLocation::Tracks, tx)
-                })
-                .child(label(title, 12., 500., 0xeeeeff)),
-        );
+fn track_menu_row(
+    key: &'static str,
+    title: impl Into<String>,
+    hint: &'static str,
+    action: impl Fn(&mut Editor) + 'static,
+) -> El {
+    let title = title.into();
+    row()
+        .key(key)
+        .label(title.clone())
+        .role("menuitem")
+        .focusable(true)
+        .w(272.)
+        .h(28.)
+        .px(10.)
+        .radius(5.)
+        .items_center()
+        .fill(Color::srgb(0x232430))
+        .hover(Color::srgb(0x3a3654))
+        .on_press(move |s: &mut Editor, tx: &mut Tx| {
+            tx.instant();
+            action(s);
+        })
+        .child(label(title, 12., 500., 0xeeeeff))
+        .child(el().grow(1.))
+        .child(label(hint, 11., 500., 0x989aae))
+}
+fn tracks_menu_row(s: &Editor, track: &crate::Track) -> El {
+    let id = track.id.clone();
+    if let Some(input) = track_name_editor(s, &id, RenameLocation::Tracks) {
+        return el().w(272.).h(30.).center().child(input);
+    }
+    let rename_id = id.clone();
+    let amix = AudioMix::from_effects(&track.effects);
+    let title = format!(
+        "{}{}{}{}{}",
+        short(&track.name, 18),
+        if track.locked { " •L" } else { "" },
+        if track.hidden { " •H" } else { "" },
+        if amix.mute { " •M" } else { "" },
+        if amix.solo { " •S" } else { "" }
+    );
+    el().key(format!("track-{id}"))
+        .label(title.clone())
+        .role("menuitem")
+        .focusable(true)
+        .w(272.)
+        .h(30.)
+        .px(10.)
+        .radius(5.)
+        .items_center()
+        .fill(Color::srgb(if id == s.track { 0x49406c } else { 0x232430 }))
+        .hover(Color::srgb(0x3a3654))
+        .on_press(move |s: &mut Editor| s.select_track(id.clone()))
+        .on_double_press(move |s: &mut Editor, tx: &mut Tx| {
+            s.begin_rename(&rename_id, RenameLocation::Tracks, tx)
+        })
+        .child(label(title, 12., 500., 0xeeeeff))
+}
+fn track_menu_header_at(s: &Editor, x: f32, y: f32, h: f32) -> Option<String> {
+    let top = h - 30. - 148. + 32.;
+    if x < 0. || x >= 190. || y < top || y >= top + 116. {
+        return None;
+    }
+    let local = y - top + s.timeline.scroll_y();
+    let index = (local / crate::LANE_HEIGHT).floor() as usize;
+    s.project.tracks.get(index).map(|t| t.id.clone())
+}
+fn tracks_menu(s: &Editor, w: f32, h: f32) -> El {
+    const MENU_W: f32 = 284.;
+    let visible = s.project.tracks.len().clamp(1, 4);
+    let list_h = (visible as f32 * 31. - 1.).max(30.);
+    let menu_h = 362. + list_h;
+    let (px, py) = s.track_menu.unwrap_or((8., 8.));
+    let (x, y) = menu_position(px, py, MENU_W, menu_h, w, h);
+    let mut list = col().w(272.).h(list_h).gap(1.);
+    if s.project.tracks.len() > 4 {
+        list = list.scroll(ScrollSpec::default());
+    }
+    for track in &s.project.tracks {
+        list = list.child(tracks_menu_row(s, track));
     }
     let t = s.project.track(&s.track);
     let t_mix = AudioMix::from_effects(&t.effects);
-    let actions = col()
-        .gap(10.)
-        .child(label(
-            "Destination track   /   top track wins",
-            15.,
-            600.,
-            0xeeeaff,
+    let menu = col()
+        .key("tracks-menu")
+        .label("Tracks")
+        .role("menu")
+        .absolute(x, y)
+        .w(MENU_W)
+        .px(6.)
+        .py(6.)
+        .gap(1.)
+        .radius(8.)
+        .fill(Color::srgb(0x232430))
+        .border(1., Color::srgb(0x44465a))
+        .on_press(|_: &mut Editor| {})
+        .child(list)
+        .child(menu_separator(272.))
+        .child(
+            row()
+                .w(272.)
+                .h(32.)
+                .gap(6.)
+                .items_center()
+                .child(field("Name", &s.rename, |s| &mut s.rename).w(186.))
+                .child(button("rename", "Rename", |s| {
+                    s.rename_track(s.track.clone(), s.rename.text.clone());
+                    s.track_menu = None;
+                })),
+        )
+        .child(track_menu_row("add-track", "Add track", "+ Track", |s| {
+            s.add_track();
+            s.track_menu = None;
+        }))
+        .child(menu_separator(272.))
+        .child(track_menu_row("raise", "Move up", "Up", |s| {
+            s.reorder(-1);
+            s.track_menu = None;
+        }))
+        .child(track_menu_row("lower", "Move down", "Down", |s| {
+            s.reorder(1);
+            s.track_menu = None;
+        }))
+        .child(track_menu_row(
+            "lock",
+            if t.locked { "Unlock" } else { "Lock" },
+            "",
+            |s| {
+                let before = s.snapshot();
+                let t = s.project.track_mut(&s.track);
+                t.locked = !t.locked;
+                s.sync_track();
+                s.remember(before);
+                s.confirm = false;
+                s.track_menu = None;
+            },
+        ))
+        .child(track_menu_row(
+            "hide",
+            if t.hidden { "Show" } else { "Hide" },
+            "",
+            |s| {
+                let before = s.snapshot();
+                let t = s.project.track_mut(&s.track);
+                t.hidden = !t.hidden;
+                s.sync_track();
+                s.remember(before);
+                s.track_menu = None;
+            },
+        ))
+        .child(track_menu_row(
+            "track-mute",
+            if t_mix.mute { "Unmute" } else { "Mute" },
+            "",
+            |s| {
+                s.toggle_track_mute();
+                s.track_menu = None;
+            },
+        ))
+        .child(track_menu_row(
+            "track-solo",
+            if t_mix.solo { "Unsolo" } else { "Solo" },
+            "",
+            |s| {
+                s.toggle_track_solo();
+                s.track_menu = None;
+            },
         ))
         .child(
             row()
-                .gap(6.)
-                .child(field("Name", &s.rename, |s| &mut s.rename))
-                .child(button("rename", "Rename", |s| {
-                    s.rename_track(s.track.clone(), s.rename.text.clone());
-                }))
-                .child(button("add-track", "+ Track", Editor::add_track)),
-        )
-        .child(
-            row()
-                .gap(6.)
-                .child(button("raise", "Up", |s| s.reorder(-1)))
-                .child(button("lower", "Down", |s| s.reorder(1)))
-                .child(button(
-                    "lock",
-                    if t.locked { "Unlock" } else { "Lock" },
-                    |s| {
-                        let before = s.snapshot();
-                        let t = s.project.track_mut(&s.track);
-                        t.locked = !t.locked;
-                        s.sync_track();
-                        s.remember(before);
-                        s.confirm = false;
-                    },
-                ))
-                .child(button(
-                    "hide",
-                    if t.hidden { "Show" } else { "Hide" },
-                    |s| {
-                        let before = s.snapshot();
-                        let t = s.project.track_mut(&s.track);
-                        t.hidden = !t.hidden;
-                        s.sync_track();
-                        s.remember(before);
-                    },
-                )),
-        )
-        .child(
-            row()
+                .w(272.)
+                .h(30.)
                 .gap(6.)
                 .items_center()
-                .child(
-                    button(
-                        "track-mute",
-                        if t_mix.mute { "Unmute" } else { "Mute" },
-                        Editor::toggle_track_mute,
-                    )
-                    .fill(Color::srgb(if t_mix.mute {
-                        0x7c3140
-                    } else {
-                        0x2a2b34
-                    })),
-                )
-                .child(
-                    button(
-                        "track-solo",
-                        if t_mix.solo { "Unsolo" } else { "Solo" },
-                        Editor::toggle_track_solo,
-                    )
-                    .fill(Color::srgb(if t_mix.solo {
-                        0x7c6028
-                    } else {
-                        0x2a2b34
-                    })),
-                )
                 .child(button("track-vol-dec", "−3 dB", |s| {
-                    s.step_track_volume(-3.0)
+                    s.step_track_volume(-3.0);
+                    s.track_menu = None;
                 }))
                 .child(label(
                     format!("{:+.0} dB", t_mix.volume_db),
@@ -1231,24 +1309,54 @@ fn tracks(s: &Editor, h: f32) -> El {
                     0xd4d5e4,
                 ))
                 .child(button("track-vol-inc", "+3 dB", |s| {
-                    s.step_track_volume(3.0)
+                    s.step_track_volume(3.0);
+                    s.track_menu = None;
                 })),
         )
+        .child(menu_separator(272.))
+        .child(track_menu_row(
+            "remove",
+            if s.confirm {
+                "Delete track and clips?"
+            } else {
+                "Remove"
+            },
+            "",
+            |s| {
+                let was_confirm = s.confirm;
+                s.remove_track();
+                if was_confirm || !s.confirm {
+                    s.track_menu = None;
+                }
+            },
+        ))
+        .child(track_menu_row("done", "Done", "Esc", |s| {
+            s.track_menu = None;
+        }));
+    el().absolute(0., 0.)
+        .size(w, h)
         .child(
-            row()
-                .gap(6.)
-                .child(button(
-                    "remove",
-                    if s.confirm {
-                        "Delete track and clips?"
+            el().key("tracks-menu-backdrop")
+                .absolute(0., 0.)
+                .size(w, h)
+                .on_press(|s: &mut Editor| s.track_menu = None)
+                .on_secondary_press(move |s: &mut Editor, press: PointerPress, tx: &mut Tx| {
+                    if let Some(id) = track_menu_header_at(s, press.x, press.y, h) {
+                        if s.track == id {
+                            s.track_menu = None;
+                        } else {
+                            s.select_track(id);
+                            s.project_menu = false;
+                            s.context_menu = None;
+                            s.track_menu = Some((press.x, press.y));
+                        }
+                        tx.instant();
                     } else {
-                        "Remove"
-                    },
-                    Editor::remove_track,
-                ))
-                .child(button("done", "Done", |s| s.show_panel(Panel::Monitor))),
-        );
-    row().gap(24.).items_center().child(list).child(actions)
+                        s.track_menu = None;
+                    }
+                }),
+        )
+        .child(menu)
 }
 fn bin(s: &Editor, h: f32) -> El {
     let has_offline = !s.offline.is_empty();
@@ -1734,6 +1842,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                 },
                 |s| {
                     s.context_menu = None;
+                    s.track_menu = None;
                     s.project_menu = !s.project_menu
                 },
             )
@@ -1825,11 +1934,6 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                 .size(w, preview_h)
                 .center()
                 .child(project(s)),
-            Panel::Tracks => el()
-                .key("tracks-panel")
-                .size(w, preview_h)
-                .center()
-                .child(tracks(s, preview_h)),
         }
     };
     let (peak_l, peak_r, clipped) = s.audio_levels();
@@ -1957,7 +2061,6 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .gap(7.)
         .items_center()
         .fill(Color::srgb(0x13141a))
-        .child(button("tracks", "Tracks", |s| s.show_panel(Panel::Tracks)))
         .child(label(
             short(
                 &s.project.track(&s.track).name,
@@ -2006,7 +2109,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .read_only(true)
         .build(&s.timeline, [w, 148.], &kit);
     let footer=row().h(30.).w_full().px(16.).items_center().fill(dark)
-        .child(if s.notice.is_empty(){label("Space   Play / pause      ←  →   Step      X   Split      Right-click   Edit      Ctrl + wheel   Zoom      0   Fit",11.,500.,muted)}else{label(short(&s.notice,92),12.,500.,0xff9999)})
+        .child(if s.notice.is_empty(){label("Space   Play / pause      ←  →   Step      X   Split      Right-click   Edit / Track menu      Ctrl + wheel   Zoom      0   Fit",11.,500.,muted)}else{label(short(&s.notice,92),12.,500.,0xff9999)})
         .child(el().grow(1.)).child(label(format!("{} selected   •   {}",s.timeline.selected_clips().len(),if s.edit.independent{"Independent"}else{"Linked"}),11.,500.,muted));
     let mut root = col()
         .w_full()
@@ -2061,6 +2164,13 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         && s.recovery_offer.is_none()
     {
         root = root.child(timeline_menu(s, w, h));
+    }
+    if s.track_menu.is_some()
+        && s.edit.pending.is_none()
+        && s.unsaved_prompt.is_none()
+        && s.recovery_offer.is_none()
+    {
+        root = root.child(tracks_menu(s, w, h));
     }
     root
 }

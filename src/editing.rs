@@ -322,6 +322,7 @@ impl Editor {
     }
     pub fn command(&mut self, action: Action) {
         self.context_menu = None;
+        self.track_menu = None;
         if self.edit.pending.is_some() || self.edit.gesture.is_some() {
             return;
         }

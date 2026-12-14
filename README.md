@@ -134,8 +134,9 @@ do not download the movie. Release builds exclude the sample loader.
   want. Choose **At playhead** or **Append** to add a copy to the destination
   track. Appending uses that track's end. Protect mode rejects overlaps.
   **Timeline** returns to the sequence without adding anything.
-- Open **Tracks** to select the destination, rename, add, reorder, lock,
-  hide or remove a track. Removing a populated track requires confirmation.
+- Right-click a track header in the timeline to open the **Tracks** menu.
+  Choose the destination track, rename, add, reorder, lock, hide, mute, solo,
+  adjust volume or remove it. Removing a populated track requires confirmation.
   The top visible clip wins. Each copy has independent trim and split points.
 - The preview fits footage to the project aspect ratio. The project rate
   drives playback using source presentation timestamps. The audio rate is
@@ -149,7 +150,9 @@ cannot run on the current selection.
 
 | Action | Control |
 | --- | --- |
-| Rename a track | Double-click its name in the timeline or Tracks panel. Enter or click away to save, Esc to cancel. |
+| Open the Tracks menu | Right-click a track header |
+| Choose the destination track | Right-click a track header, or pick a track from the Tracks menu |
+| Rename a track | Double-click its name in the timeline or a track row in the Tracks menu. Enter or click away to save, Esc to cancel. |
 | Seek, play or step | Drag the ruler, Space, Left or Right |
 | Select one or extend the selection | Click, Ctrl-click to toggle |
 | Select a range | Drag a box from empty space, Ctrl-drag to add |

@@ -109,7 +109,8 @@ commands in sync with the pinned Rune revision and its required dx version.
   owners and decoder state outside the document.
 - Selecting a bin item switches the monitor to source time. I and O set
   inclusive source marks. Placing the excerpt or scrubbing the sequence
-  returns to timeline time. Tracks controls choose the destination for edits.
+  returns to timeline time. The Tracks menu on a track header chooses the
+  destination for edits and manages tracks.
 - Space toggles playback, arrows step, X splits, +/− zoom and 0 fits the
   sequence. The ruler scrubs, Ctrl + wheel zooms, clip bodies move and edges
   trim. Shift+wheel pans past the last clip. The wheel scrolls vertically
@@ -118,7 +119,8 @@ commands in sync with the pinned Rune revision and its required dx version.
   Poll drives edge scrolling and follows playback. Anchor drags in project
   frames and track coordinates. Double-click a track name to rename it inline.
   Enter or blur commits one edit and Escape cancels. Right-click the timeline
-  for the Edit menu. See the [controls](README.md#timeline-controls) for
+  for the Edit menu and a track header for the Tracks menu. See the
+  [controls](README.md#timeline-controls) for
   commands, placement modes and grouping. Keep toolbar actions and shortcuts
   on the same command path. Confirm affected ranges before applying changes.
 - Timeline callbacks call `Editor::edited` to pause and request a poll.

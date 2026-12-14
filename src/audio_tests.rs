@@ -359,8 +359,11 @@ fn roadmap_verify_synchronized_flashes_and_clicks_after_split_seek_minutes_and_r
     assert!(rt.find("slider-fade-out").is_some());
     assert!(rt.find("audio-mute").is_some());
 
-    rt.click("tracks");
+    let (x, y) = rt.find("rename-header-base").unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
     rt.frame(0.05);
+    assert!(rt.find("tracks-menu").is_some());
     assert!(rt.find("track-mute").is_some());
     assert!(rt.find("track-solo").is_some());
 }

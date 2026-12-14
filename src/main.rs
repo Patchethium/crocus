@@ -50,7 +50,6 @@ enum Panel {
     Export,
     Monitor,
     Project,
-    Tracks,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SliderParam {
@@ -150,6 +149,7 @@ struct Editor {
     still_field: TextEdit,
     project_menu: bool,
     context_menu: Option<(f32, f32)>,
+    track_menu: Option<(f32, f32)>,
     inspector_open: bool,
     inspector_target: Option<String>,
     inspector_fields: [TextEdit; 6],
@@ -213,6 +213,7 @@ impl Editor {
             still_field: TextEdit::new("5"),
             project_menu: false,
             context_menu: None,
+            track_menu: None,
             inspector_open: false,
             inspector_target: None,
             inspector_fields: Transform::default().fields(1920.0, 1080.0),
@@ -541,6 +542,7 @@ impl Editor {
         self.confirm = false;
         self.unsaved_prompt = None;
         self.context_menu = None;
+        self.track_menu = None;
         self.panel = Panel::Monitor;
         self.notice.clear();
 
@@ -727,6 +729,7 @@ impl Editor {
         self.pause();
         self.project_menu = false;
         self.context_menu = None;
+        self.track_menu = None;
         self.notice.clear();
         self.confirm = false;
         self.panel = panel;
@@ -1879,7 +1882,9 @@ fn key(s: &mut Editor, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if event.key == Key::Escape {
-        if s.context_menu.is_some() {
+        if s.track_menu.is_some() {
+            s.track_menu = None;
+        } else if s.context_menu.is_some() {
             s.context_menu = None;
         } else if s.project_menu {
             s.project_menu = false;
@@ -2052,9 +2057,6 @@ fn native_menu_items() -> Vec<MenuItem<Editor>> {
         .id("edit.clear")
         .menu("Edit"),
         // View menu
-        MenuItem::new("Tracks", |s: &mut Editor, _| s.show_panel(Panel::Tracks))
-            .id("view.tracks")
-            .menu("View"),
         MenuItem::new("Object Parameters", |s: &mut Editor, _| {
             s.toggle_inspector()
         })
@@ -2396,23 +2398,19 @@ mod tests {
             },
         );
         rt.frame(0.);
-        for (i, key) in [
-            "media-1",
-            "next",
-            "in",
-            "next",
-            "out",
-            "tracks",
-            "track-upper",
-            "done",
-            "place",
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (i, key) in ["media-1", "next", "in", "next", "out"].iter().enumerate() {
             rt.click(key);
             rt.frame((i + 1) as f64 * 0.1);
         }
+        let (x, y) = rt.find("rename-header-upper").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.6);
+        assert!(rt.find("tracks-menu").is_some());
+        rt.click("done");
+        rt.frame(0.7);
+        rt.click("place");
+        rt.frame(0.8);
         assert_eq!(rt.state.monitor, None);
         assert_eq!(rt.state.current_id(), Some(id));
         assert_eq!(rt.state.source(), Some(1));
