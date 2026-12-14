@@ -744,6 +744,37 @@ fn track_header_context_menu_toggles_switches_tracks_and_edits() {
 }
 
 #[test]
+fn clips_on_hidden_track_are_grayed_out_and_restore_when_shown() {
+    let mut rt = runtime(pair());
+    rt.frame(0.);
+    let clip = |rt: &Runtime<Editor>, track: &str| {
+        rt.state
+            .timeline
+            .clips()
+            .iter()
+            .find(|c| c.track_id.as_str() == track)
+            .unwrap()
+            .color
+            .unwrap()
+    };
+    let upper = clip(&rt, "upper");
+    let base = clip(&rt, "base");
+    secondary_click(&mut rt, "rename-header-upper");
+    rt.click("hide");
+    rt.frame(0.04);
+    let hidden = clip(&rt, "upper");
+    assert!((hidden.r - hidden.g).abs() < 1e-6 && (hidden.g - hidden.b).abs() < 1e-6);
+    assert_ne!(hidden, upper);
+    assert_eq!(clip(&rt, "base"), base);
+    assert!(rt.find("hidden-upper").is_some());
+    secondary_click(&mut rt, "rename-header-upper");
+    rt.click("hide");
+    rt.frame(0.08);
+    assert_eq!(clip(&rt, "upper"), upper);
+    assert!(rt.find("hidden-upper").is_none());
+}
+
+#[test]
 fn locked_and_hidden_tracks_show_status_icons_with_tooltips() {
     let mut s = Editor::new();
     s.project.track_mut("upper").locked = true;

@@ -814,8 +814,12 @@ impl Editor {
         }
     }
     fn sync_track(&mut self) {
-        self.timeline
-            .add_track(lane(self.project.track(&self.track)));
+        let id = self.track.clone();
+        self.timeline.add_track(lane(self.project.track(&id)));
+        let objects = self.project.track(&id).objects.len();
+        for index in 0..objects {
+            self.sync_object(&id, index);
+        }
     }
     fn add_track(&mut self) {
         let before = self.snapshot();
@@ -881,6 +885,7 @@ impl Editor {
     // Rune clips are the view of project objects. Only timed sources need
     // source offsets. The document retains fractional seconds through trims.
     fn sync_object(&mut self, track: &str, index: usize) {
+        let hidden = self.project.track(track).hidden;
         let o = &self.project.track(track).objects[index];
         let mut clip = TimelineClip::new(o.id.clone(), track, o.start, o.duration);
         let (name, color) = match &o.kind {
@@ -923,8 +928,18 @@ impl Editor {
             ObjectKind::Shape { geometry, .. } => (geometry.clone(), 0x94d7af),
             ObjectKind::Adjustment => ("Adjustment".into(), 0x9eacbe),
         };
-        self.timeline
-            .add_clip(clip.label(name).color(rune::Color::srgb(color)));
+        let color = if hidden {
+            let lum = rune::Color::srgb(color).luminance().clamp(0.0, 1.0) * 0.28;
+            rune::Color {
+                r: lum,
+                g: lum,
+                b: lum,
+                a: 1.0,
+            }
+        } else {
+            rune::Color::srgb(color)
+        };
+        self.timeline.add_clip(clip.label(name).color(color));
     }
     fn mark(&mut self, out: bool) {
         if let Some(m) = self.monitor.and_then(|id| self.library.get_mut(&id)) {
