@@ -262,10 +262,7 @@ fn decode(
     ));
     for n in requests {
         let frame = video.seek(n)?;
-        let mut bgra = Vec::with_capacity(frame.width * frame.height * 4);
-        for pixel in frame.rgb.chunks_exact(3) {
-            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-        }
+        let frame = ImageFrame::from_rgb(frame);
         send(Event::Frame(
             n,
             ByteFrame {
@@ -273,7 +270,7 @@ fn decode(
                 height: frame.height as u32,
                 format: Format::Bgra,
                 color: Default::default(),
-                planes: [bgra, Vec::new()],
+                planes: [frame.bgra, Vec::new()],
             },
         ));
     }

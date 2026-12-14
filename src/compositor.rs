@@ -477,3 +477,17 @@ fn sample_bilinear(bgra: &[u8], w: usize, h: usize, sx: f64, sy: f64) -> [f64; 4
     }
     out
 }
+
+impl ImageFrame {
+    pub fn from_rgb(frame: crate::video::Frame<'_>) -> Self {
+        let mut bgra = Vec::with_capacity(frame.width * frame.height * 4);
+        for pixel in frame.rgb.chunks_exact(3) {
+            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+        Self {
+            width: frame.width as u32,
+            height: frame.height as u32,
+            bgra,
+        }
+    }
+}

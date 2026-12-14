@@ -18,7 +18,7 @@ for the project license. The README specifies GPLv2 or later.
   fades, stereo level meters and real-time `rune::AudioOutput` playback. Projects
   save and reopen as versioned `.crocus` JSON files with atomic writes, relative
   media paths, offline relinking, unsaved-change prompts and autosave recovery.
-  Video export, additional effects and scripting are unfinished.
+  MP4 export uses FFmpeg with libx264 and optional AAC. Additional effects and scripting are unfinished.
 - The source of truth for current behavior is the code and its tests. Keep the
   README, roadmap, this guide and the headless script consistent when changing
   input handling, editing semantics or controls.
@@ -28,7 +28,7 @@ for the project license. The README specifies GPLv2 or later.
 Use a recent stable Rust toolchain. The main binary uses Rust 2021 and the
 path dependency `bestsource-sys` uses Rust 2024. Install a C++17 compiler,
 libclang, pkg-config, FFmpeg 9 development libraries, xxHash headers and the
-`ffmpeg` executable. On x86-64 Linux, [.cargo/config.toml](.cargo/config.toml)
+`ffmpeg` and `ffprobe` executables. On x86-64 Linux, [.cargo/config.toml](.cargo/config.toml)
 selects clang and `/usr/bin/mold`. Headless rendering still needs a usable
 graphics adapter and driver.
 
@@ -80,6 +80,8 @@ submodules, and the parent repository records their commit IDs.
 | [src/compositor_tests.rs](src/compositor_tests.rs) | Image decoding, compositing, transform/fit/fill, still stretching and save/reopen tests |
 | [src/audio.rs](src/audio.rs) | WAV/MP3/AAC & embedded audio decode/resample, waveform peaks, shared multi-track mixer and `AudioOutput` playback |
 | [src/audio_tests.rs](src/audio_tests.rs) | Audio decode/resample, mixing, fades, mute/solo, clipping, A/V sync and save/reopen tests |
+| [src/export.rs](src/export.rs) | Export options, worker snapshots, FFmpeg encoding and no-overwrite publication |
+| [src/export_tests.rs](src/export_tests.rs) | Reopened acceptance project, stream timing, pixels, audio, cancellation and conflicts |
 | [src/media.rs](src/media.rs) | Runtime bin metadata, presentation timestamps and settings fields |
 | [src/main.rs](src/main.rs) | Rune AppSpec, Editor, playback clock, import queue and track management |
 | [src/editing.rs](src/editing.rs) | Edit commands, clipboard, placement review, validation and timeline history |

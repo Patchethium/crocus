@@ -1,0 +1,461 @@
+//! Snapshot-based MP4 rendering. Only the worker owns export decoders and FFmpeg.
+use super::*;
+use std::{
+    fs,
+    io::Write,
+    process::{Command, Stdio},
+    sync::atomic::Ordering,
+    thread,
+};
+
+pub struct Form {
+    pub fields: [TextEdit; 6],
+    pub audio: bool,
+}
+impl Form {
+    pub fn new(project: &Project) -> Self {
+        let [w, h, f, _] = project.settings.fields();
+        Self {
+            fields: [
+                w,
+                h,
+                f,
+                TextEdit::new("18"),
+                TextEdit::new("0"),
+                TextEdit::new(end(project).to_string()),
+            ],
+            audio: true,
+        }
+    }
+    fn parse(&self, project: &Project) -> Result<Options, String> {
+        let [w, h, f, q, a, b] = self.fields.each_ref().map(|t| t.text.trim());
+        let settings = Settings::parse(&[w, h, f, "48000"].map(TextEdit::new))
+            .filter(|s| {
+                s.width % 2 == 0 && s.height % 2 == 0 && s.width <= 8192 && s.height <= 8192
+            })
+            .ok_or("Use even dimensions up to 8192 and 1–1000 fps (e.g. 30000/1001).")?;
+        let crf = q
+            .parse::<u8>()
+            .ok()
+            .filter(|v| *v <= 51)
+            .ok_or("Use CRF 0–51. Lower values give higher quality.")?;
+        let first = a.parse().unwrap_or(-1);
+        let last = b.parse().unwrap_or(-1);
+        if first < 0 || first >= last || last > end(project) {
+            return Err(format!(
+                "Choose a nonempty frame range within 0–{}.",
+                end(project)
+            ));
+        }
+        Ok(Options {
+            settings,
+            crf,
+            first,
+            last,
+            audio: self.audio,
+        })
+    }
+}
+fn end(p: &Project) -> i64 {
+    p.tracks
+        .iter()
+        .flat_map(|t| &t.objects)
+        .map(Object::end)
+        .max()
+        .unwrap_or(0)
+}
+
+struct Options {
+    settings: Settings,
+    crf: u8,
+    first: i64,
+    last: i64,
+    audio: bool,
+}
+struct Snapshot {
+    project: Project,
+    options: Options,
+    timings: BTreeMap<SourceId, media::Timing>,
+    buffers: BTreeMap<SourceId, AudioBuffer>,
+}
+pub struct Job {
+    progress: Arc<video::Progress>,
+    pub worker: thread::JoinHandle<Result<(), String>>,
+}
+impl Job {
+    pub fn cancel(&self) {
+        self.progress.cancelled.store(true, Ordering::Relaxed)
+    }
+    pub fn status(&self) -> String {
+        if self.progress.cancelled.load(Ordering::Relaxed) {
+            "Cancelling…".into()
+        } else {
+            format!(
+                "Exporting MP4   {}%",
+                self.progress.percent.load(Ordering::Relaxed)
+            )
+        }
+    }
+}
+impl Editor {
+    pub fn show_export(&mut self) {
+        self.show_panel(Panel::Export);
+        self.inspector_open = false;
+        self.export_form = Form::new(&self.project);
+    }
+    fn export_snapshot(&self, options: Options) -> Snapshot {
+        Snapshot {
+            project: self.project.clone(),
+            options,
+            timings: self
+                .library
+                .iter()
+                .map(|(&id, m)| (id, m.timing.clone()))
+                .collect(),
+            buffers: self.audio_buffers.clone(),
+        }
+    }
+    pub fn choose_export(&mut self, tx: &mut Tx) {
+        if self.export_job.is_some() {
+            return;
+        }
+        let options = match self.export_form.parse(&self.project) {
+            Ok(o) => o,
+            Err(e) => {
+                self.notice = e;
+                return;
+            }
+        };
+        let snapshot = self.export_snapshot(options);
+        tx.save_file(
+            FileDialogOptions {
+                title: "Export to a new MP4 file".into(),
+                file_name: Some("movie.mp4".into()),
+                filters: vec![("MP4".into(), vec!["mp4".into()])],
+                ..Default::default()
+            },
+            move |s: &mut Editor, result, tx| {
+                let mut path = match result {
+                    Ok(Some(p)) => p,
+                    Ok(None) => return,
+                    Err(e) => {
+                        s.notice = e.to_string();
+                        return;
+                    }
+                };
+                if path.extension().is_none() {
+                    path.set_extension("mp4");
+                }
+                if s.export_job.is_some() {
+                    return;
+                }
+                let progress = Arc::new(video::Progress::default());
+                let token = progress.clone();
+                let worker = thread::spawn(move || snapshot.render(&path, token));
+                s.export_job = Some(Job { progress, worker });
+                s.show_panel(Panel::Monitor);
+                tx.request_poll();
+            },
+        )
+    }
+    pub fn poll_export(&mut self, tx: &mut Tx) -> bool {
+        let Some(job) = &self.export_job else {
+            return false;
+        };
+        if !job.worker.is_finished() {
+            tx.wake_after(Duration::from_millis(100));
+            return true;
+        }
+        self.notice = match self.export_job.take().unwrap().worker.join() {
+            Ok(Ok(())) => "MP4 export complete.".into(),
+            Ok(Err(e)) => e,
+            Err(_) => "Export failed. Check the sources and retry.".into(),
+        };
+        true
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn check(progress: &video::Progress) -> Result<(), String> {
+    if progress.cancelled.load(Ordering::Relaxed) {
+        Err("Export cancelled.".into())
+    } else {
+        Ok(())
+    }
+}
+fn disk(e: std::io::Error) -> String {
+    format!("Check destination permissions and free space. {e}")
+}
+struct Sources {
+    images: BTreeMap<SourceId, ImageFrame>,
+    videos: BTreeMap<SourceId, video::Video>,
+}
+impl Sources {
+    fn open(snapshot: &Snapshot, progress: &Arc<video::Progress>) -> Result<Self, String> {
+        let p = &snapshot.project;
+        let o = &snapshot.options;
+        let mut images = BTreeMap::new();
+        let mut videos = BTreeMap::new();
+        for track in &p.tracks {
+            for obj in &track.objects {
+                check(progress)?;
+                if obj.start >= o.last || obj.end() <= o.first {
+                    continue;
+                }
+                let id = match &obj.kind {
+                    ObjectKind::Audio(a) if o.audio => a.source,
+                    ObjectKind::Image { source } if !track.hidden => *source,
+                    ObjectKind::Video(v) if !track.hidden => v.source,
+                    _ => continue,
+                };
+                let source = &p.sources[&id].path;
+                let missing = || {
+                    format!(
+                        "Wait for import or relink {}.",
+                        source.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                };
+                if !source.is_file() || !snapshot.timings.contains_key(&id) {
+                    return Err(missing());
+                }
+                match obj.kind {
+                    ObjectKind::Audio(_) if !snapshot.buffers.contains_key(&id) => {
+                        return Err(missing())
+                    }
+                    ObjectKind::Video(_) if !videos.contains_key(&id) => {
+                        videos.insert(
+                            id,
+                            video::Video::index(source, progress.clone()).map_err(|_| missing())?,
+                        );
+                    }
+                    ObjectKind::Image { .. } if !images.contains_key(&id) => {
+                        images.insert(
+                            id,
+                            compositor::decode_image(source).map_err(|_| missing())?.0,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self { images, videos })
+    }
+
+    fn frame(
+        &mut self,
+        p: &Project,
+        timings: &BTreeMap<SourceId, media::Timing>,
+        frame: i64,
+    ) -> Result<Vec<u8>, String> {
+        use std::borrow::Cow;
+        let mut frames = Vec::new();
+        for (_, obj) in p.visible_layers(frame).into_iter().rev() {
+            let image = match &obj.kind {
+                ObjectKind::Video(v) => {
+                    let index = obj
+                        .video_frame(frame, p.settings.rate, &timings[&v.source])
+                        .unwrap();
+                    let rgb = self
+                        .videos
+                        .get_mut(&v.source)
+                        .unwrap()
+                        .seek(index)
+                        .map_err(|e| format!("Check video at frame {frame}. {e}"))?;
+                    Cow::Owned(ImageFrame::from_rgb(rgb))
+                }
+                ObjectKind::Image { source } => Cow::Borrowed(&self.images[source]),
+                _ => continue,
+            };
+            frames.push((image, Transform::from_effects(&obj.effects)));
+        }
+        let layers: Vec<_> = frames
+            .iter()
+            .map(|(image, t)| (image.as_ref(), *t))
+            .collect();
+        Ok(compositor::composite(
+            p.settings.width,
+            p.settings.height,
+            &layers,
+        ))
+    }
+}
+impl Snapshot {
+    fn render(&self, path: &Path, progress: Arc<video::Progress>) -> Result<(), String> {
+        let o = &self.options;
+        let p = &self.project;
+        if p.settings.width > 8192 || p.settings.height > 8192 {
+            return Err("Use a project canvas up to 8192 pixels per side.".into());
+        }
+        if !path
+            .extension()
+            .is_some_and(|v| v.eq_ignore_ascii_case("mp4"))
+        {
+            return Err("Choose a filename ending in .mp4.".into());
+        }
+        if fs::symlink_metadata(path).is_ok() {
+            return Err("File exists. Choose a new name to keep the original.".into());
+        }
+        check(&progress)?;
+        let encoders = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .map_err(|_| "Install FFmpeg and add it to PATH.")?;
+        let listing = String::from_utf8_lossy(&encoders.stdout);
+        for name in ["libx264", "aac"] {
+            if (name != "aac" || o.audio)
+                && !listing
+                    .lines()
+                    .any(|l| l.split_whitespace().nth(1) == Some(name))
+            {
+                return Err(format!(
+                    "Install FFmpeg with the {name} encoder or change export settings."
+                ));
+            }
+        }
+        let mut sources = Sources::open(self, &progress)?;
+        let dir = path.with_file_name(format!(
+            ".crocus-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).map_err(disk)?;
+        let scratch = Scratch(dir);
+        let movie = scratch.0.join("movie.mp4");
+        let log = scratch.0.join("encoder.log");
+        let Settings {
+            width,
+            height,
+            rate: (n, d),
+            ..
+        } = o.settings;
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-video_size",
+            &format!("{}x{}", p.settings.width, p.settings.height),
+            "-framerate",
+            &format!("{n}/{d}"),
+            "-i",
+            "pipe:0",
+        ]);
+        if o.audio {
+            let pcm = scratch.0.join("mix.f32");
+            let mut file = fs::File::create(&pcm).map_err(disk)?;
+            let rate = p.settings.audio;
+            let sample = |f| audio::frame_to_sample(f, p.settings.rate, rate);
+            let mut start = sample(o.first);
+            let stop = sample(o.last);
+            while start < stop {
+                check(&progress)?;
+                let count = (stop - start).min(16384) as usize;
+                let mix = audio::mix_range(p, &self.buffers, start, count);
+                let bytes: Vec<_> = mix.samples.into_iter().flat_map(f32::to_le_bytes).collect();
+                file.write_all(&bytes).map_err(disk)?;
+                start += count as i64;
+            }
+            cmd.args(["-f", "f32le", "-ar", &rate.to_string(), "-ac", "2", "-i"])
+                .arg(pcm)
+                .args(["-c:a", "aac", "-b:a", "192k"]);
+        }
+        let (pn, pd) = p.settings.rate;
+        // Use a common clock so both project cuts and output frames fall on integer ticks.
+        let ratio = project::Rational::new(pn.into(), n.into());
+        let ticks = ratio.numer() * n as i128;
+        let step = ratio.numer() * d as i128;
+        let base = ratio.denom() * pd as i128;
+        let length = (o.last - o.first) as i128 * base;
+        let count = (length + step - 1) / step;
+        let filter = format!(
+            "scale={width}:{height}:force_original_aspect_ratio=decrease,\
+            pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        );
+        cmd.args([
+            "-vf",
+            &filter,
+            "-c:v",
+            "libx264",
+            "-crf",
+            &o.crf.to_string(),
+            "-pix_fmt",
+            "yuv420p",
+        ]);
+        // A non-integral final frame needs a shorter MP4 sample duration.
+        if length % step != 0 {
+            if ticks > i32::MAX as i128 {
+                return Err("Use a simpler FPS fraction for this range.".into());
+            }
+            cmd.args([
+                "-bf",
+                "0",
+                "-enc_time_base:v",
+                &format!("1/{ticks}"),
+                "-fps_mode",
+                "passthrough",
+                "-bsf:v",
+                &format!(
+                    "setts=duration=if(eq(N\\,{})\\,{}\\,{step})",
+                    count - 1,
+                    length % step
+                ),
+            ]);
+        }
+        check(&progress)?;
+        let mut child = cmd
+            .arg(&movie)
+            .stdin(Stdio::piped())
+            .stderr(fs::File::create(&log).map_err(disk)?)
+            .spawn()
+            .map_err(|_| "Check the FFmpeg installation.")?;
+        let result = (|| {
+            let mut input = child.stdin.take().unwrap();
+            for i in 0..count {
+                check(&progress)?;
+                let frame = o.first + (i * step / base) as i64;
+                let pixels = sources.frame(p, &self.timings, frame)?;
+                input.write_all(&pixels).map_err(disk)?;
+                progress
+                    .percent
+                    .store(((i + 1) * 99 / count) as u8, Ordering::Relaxed);
+            }
+            Ok::<_, String>(())
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(disk)?;
+        check(&progress)?;
+        if !status.success() {
+            let detail = fs::read_to_string(log).unwrap_or_default();
+            if !detail.is_empty() {
+                return Err(format!(
+                    "Check FFmpeg settings and disk space. {}",
+                    detail.lines().next().unwrap_or_default()
+                ));
+            }
+            result?;
+            return Err("FFmpeg failed. Check encoder settings and free space.".into());
+        }
+        result?;
+        // Atomic no-clobber publication even if another writer won the race.
+        fs::hard_link(movie, path)
+            .map_err(|e| format!("Choose a new name on a drive supporting hard links. {e}"))
+    }
+}
+
+#[cfg(test)]
+#[path = "export_tests.rs"]
+mod tests;

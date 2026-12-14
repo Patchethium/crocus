@@ -16,8 +16,7 @@ an editable stack of tracks. Move clips between tracks, drag their edges to trim
 or stretch stills, split at the playhead, composite transparent overlays, and
 mix audio with waveforms, volume, pan, mute, solo, fades and stereo level meters.
 Gaps display black and output silence. Save, reopen and recover `.crocus`
-projects with relative media paths and offline relinking. Video export is still
-in development.
+projects with relative media paths and offline relinking. Export a finished edit or a frame range to MP4.
 
 - [x] Rune timeline with zoom, snapping and frame stepping
 - [ ] Cross-platform (Windows, macOS, Linux)
@@ -25,12 +24,31 @@ in development.
 - [ ] Rhai/JavaScript scripting support
 - [ ] Continuous support (the last update of AviUtl was in 2019, 6 years ago)
 
+## Export a movie
+
+Choose **Project → Export MP4…** or **File → Export MP4…**. The default range
+covers the whole timeline, including gaps. Enter zero-based project frames
+for a shorter range. **First frame** is included and **End** is excluded.
+For example, 150 to 450 at 30 fps exports ten seconds starting at five seconds.
+
+- Use even output dimensions and whole or fractional FPS (such as `30000/1001`).
+  The project picture fits inside the output with black padding as needed.
+  The project canvas and output are limited to 8192 pixels per side for export.
+- H.264 quality defaults to CRF 18. Lower numbers give higher quality and
+  generally larger files. Click **AAC stereo** to switch to **Silent** and omit audio.
+- Choose a new filename on a drive that supports hard links. Existing files
+  are never replaced. Allow space for the movie and a temporary stereo mix
+  (about 23 MB per minute at 48 kHz).
+- The editor takes a snapshot when you choose the destination. You can keep
+  editing while the header shows progress. Keep source files in place until
+  export finishes. **Cancel** discards the unfinished movie.
+
 ## Development
 
 ### Prerequisites
 
 - Rust, you can install it from [rustup.rs](https://rustup.rs/)
-- FFmpeg 9 development libraries and the `ffmpeg` executable for tests
+- FFmpeg 9 development libraries and `ffmpeg` with libx264 and AAC for export, plus `ffprobe` for tests
 - A C++17 compiler, libclang, pkg-config and xxHash development files
 - BestSource and its pixel packing dependency libp2p, built by `bestsource-sys` from the pinned submodules
 - mold & clang if you're using Linux

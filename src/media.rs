@@ -65,6 +65,7 @@ impl Media {
 }
 
 // Last entry is the exclusive end. All other entries are relative to frame zero.
+#[derive(Clone)]
 pub struct Timing {
     ticks: Vec<i64>,
     base: (i32, i32),
@@ -120,5 +121,14 @@ impl Timing {
         self.ticks[..self.count() as usize]
             .partition_point(|&t| t as i128 <= tick)
             .saturating_sub(1) as i64
+    }
+}
+
+impl crate::Object {
+    pub fn video_frame(&self, playhead: i64, rate: (i32, i32), timing: &Timing) -> Option<i64> {
+        let crate::ObjectKind::Video(p) = &self.kind else {
+            return None;
+        };
+        Some(timing.frame(p.time(playhead - self.start, rate)))
     }
 }

@@ -272,6 +272,9 @@ fn project_dropdown(s: &Editor, w: f32, h: f32) -> El {
             |s, tx| s.request_save(tx, true, None),
         ))
         .child(el().w(212.).h(1.).my(3.).fill(Color::srgb(0x383a4a)))
+        .child(menu_row("export", "Export MP4…", "", |s, _| {
+            s.show_export()
+        }))
         .child(menu_row("import", "Import media…", "", |s, tx| {
             s.project_menu = false;
             crate::open_import_dialog(tx);
@@ -1585,7 +1588,15 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
             })),
         )
         .child(el().grow(1.));
-    if let Some(job) = &s.opening {
+    if let Some(job) = &s.export_job {
+        header = header
+            .child(label(job.status(), 12., 500., muted))
+            .child(button("cancel-export", "Cancel", |s| {
+                if let Some(job) = &s.export_job {
+                    job.cancel()
+                }
+            }));
+    } else if let Some(job) = &s.opening {
         let percent = job
             .preview
             .progress
@@ -1653,6 +1664,11 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                 .center()
                 .child(edit_menu(s)),
             Panel::Monitor => monitor(s, w, preview_h).key("monitor"),
+            Panel::Export => el()
+                .key("export-panel")
+                .size(w, preview_h)
+                .center()
+                .child(export_panel(s)),
             Panel::Project => el()
                 .key("setup-panel")
                 .size(w, preview_h)
@@ -1879,4 +1895,74 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         root = root.child(project_dropdown(s, w, h));
     }
     root
+}
+
+fn export_panel(s: &Editor) -> El {
+    let get: [fn(&mut Editor) -> &mut TextEdit; 6] = [
+        |s| &mut s.export_form.fields[0],
+        |s| &mut s.export_form.fields[1],
+        |s| &mut s.export_form.fields[2],
+        |s| &mut s.export_form.fields[3],
+        |s| &mut s.export_form.fields[4],
+        |s| &mut s.export_form.fields[5],
+    ];
+    let input = |i: usize, key: &'static str| {
+        col()
+            .gap(4.)
+            .child(label(key, 12., 500., 0xbfc1ce))
+            .child(field(key, &s.export_form.fields[i], get[i]))
+    };
+    col()
+        .gap(10.)
+        .child(label("Export MP4   /   H.264", 18., 600., 0xeeeaff))
+        .child(
+            row()
+                .gap(10.)
+                .child(input(0, "Width"))
+                .child(input(1, "Height"))
+                .child(input(2, "FPS"))
+                .child(input(3, "CRF · lower is finer")),
+        )
+        .child(
+            row()
+                .gap(10.)
+                .child(input(4, "First frame"))
+                .child(input(5, "End · exclusive"))
+                .child(
+                    col()
+                        .gap(4.)
+                        .child(label("Sound", 12., 500., 0xbfc1ce))
+                        .child(button(
+                            "export-audio",
+                            if s.export_form.audio {
+                                "AAC stereo"
+                            } else {
+                                "Silent"
+                            },
+                            |s| s.export_form.audio = !s.export_form.audio,
+                        )),
+                ),
+        )
+        .child(
+            row()
+                .gap(8.)
+                .child(
+                    menu_row(
+                        "export-start",
+                        "Choose destination…",
+                        "",
+                        Editor::choose_export,
+                    )
+                    .disabled(s.export_job.is_some())
+                    .fill(Color::srgb(0x514477)),
+                )
+                .child(button(
+                    "export-reset",
+                    "Reset to full timeline",
+                    Editor::show_export,
+                ))
+                .child(button("export-dismiss", "Back", |s| {
+                    s.show_panel(Panel::Monitor)
+                })),
+        )
 }

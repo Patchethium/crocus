@@ -1,0 +1,286 @@
+use super::*;
+use project::{Playback, Rational};
+
+fn probe(path: &Path) -> serde_json::Value {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+fn object(id: &str, start: i64, duration: i64, kind: ObjectKind) -> Object {
+    Object {
+        id: id.into(),
+        start,
+        duration,
+        kind,
+        group: None,
+        effects: vec![],
+    }
+}
+fn play(id: u64) -> Playback {
+    Playback {
+        source: SourceId(id),
+        stream: 0,
+        source_start: Rational::from_integer(0),
+        speed: Rational::from_integer(1),
+    }
+}
+
+fn preview_rgb(editor: &mut Editor, frame: i64) -> Vec<u8> {
+    let p = &editor.project;
+    let mut images = Vec::new();
+    for (_, obj) in p.visible_layers(frame).into_iter().rev() {
+        let id = match &obj.kind {
+            ObjectKind::Image { source } => *source,
+            ObjectKind::Video(v) => v.source,
+            _ => continue,
+        };
+        let preview = editor.previews.get_mut(&id).unwrap();
+        if let Some(index) = obj.video_frame(frame, p.settings.rate, &editor.library[&id].timing) {
+            let start = std::time::Instant::now();
+            while preview.shown != Some(index) {
+                preview.update(Some(index), false);
+                assert!(preview.error.is_none() && start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        images.push((
+            preview.last_frame.clone().unwrap(),
+            Transform::from_effects(&obj.effects),
+        ));
+    }
+    let layers: Vec<_> = images
+        .iter()
+        .map(|(image, t)| (image.as_ref(), *t))
+        .collect();
+    compositor::composite(p.settings.width, p.settings.height, &layers)
+        .chunks_exact(4)
+        .flat_map(|px| [px[2], px[1], px[0]])
+        .collect()
+}
+
+#[test]
+fn export_controls_and_validation() {
+    let mut editor = Editor::new();
+    editor.show_export();
+    assert!(editor.export_form.parse(&editor.project).is_err());
+    editor.project.tracks[0]
+        .objects
+        .push(object("video", 0, 60, ObjectKind::Video(play(1))));
+    editor.show_export();
+    for (i, bad) in [
+        (0, "35"),
+        (1, "0"),
+        (2, "30/0"),
+        (3, "52"),
+        (4, "60"),
+        (5, "61"),
+    ] {
+        editor.export_form.fields[i] = TextEdit::new(bad);
+        assert!(editor.export_form.parse(&editor.project).is_err());
+        editor.show_export();
+    }
+    editor.show_panel(Panel::Monitor);
+    let mut rt = rune::Runtime::new(
+        editor,
+        ui::view,
+        (800., 540.),
+        rune::Env {
+            system_dark: true,
+            scale: 1.,
+        },
+    );
+    rt.frame(0.);
+    rt.click("project");
+    rt.frame(0.05);
+    rt.click("export");
+    rt.frame(0.1);
+    assert!(rt.find("export-panel").is_some());
+    rt.click("export-audio");
+    rt.frame(0.15);
+    rt.click("export-dismiss");
+    rt.frame(0.2);
+    assert!(rt.find("monitor").is_some());
+}
+
+#[test]
+fn acceptance_movie() {
+    let root = std::env::temp_dir().join(format!("crocus-export-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = Scratch(root);
+    let mut p = Project::default();
+    p.settings.width = 64;
+    p.settings.height = 48;
+    for (id, name, filter) in [
+        (1, "one.mp4", "color=red:s=64x48:r=30:d=10"),
+        (2, "two.mp4", "color=blue:s=64x48:r=30:d=10"),
+        (3, "logo.png", "color=white@0.5:s=64x48,format=rgba"),
+        (4, "photo.jpg", "color=yellow:s=64x48"),
+        (
+            5,
+            "music.wav",
+            "sine=frequency=440:sample_rate=48000:duration=24",
+        ),
+    ] {
+        let path = dir.0.join(name);
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-f", "lavfi", "-i", filter]);
+        if id == 3 || id == 4 {
+            cmd.args(["-frames:v", "1"]);
+        }
+        assert!(cmd.arg(&path).status().unwrap().success());
+        p.sources.insert(SourceId(id), Source { path });
+    }
+    let mut left = object("first", 0, 300, ObjectKind::Video(play(1)));
+    let right = left.split(150, "split".into(), p.settings.rate);
+    let mut pasted = right.clone();
+    pasted.id = "copy".into();
+    pasted.start = 750;
+    p.tracks[1].objects = vec![
+        left,
+        right,
+        object("second", 300, 300, ObjectKind::Video(play(2))),
+        object(
+            "photo",
+            630,
+            120,
+            ObjectKind::Image {
+                source: SourceId(4),
+            },
+        ),
+        pasted,
+    ];
+    p.tracks[0].objects.push(object(
+        "logo",
+        270,
+        60,
+        ObjectKind::Image {
+            source: SourceId(3),
+        },
+    ));
+    let mut music = object("music", 180, 720, ObjectKind::Audio(play(5)));
+    AudioMix {
+        fade_out: 1.,
+        ..Default::default()
+    }
+    .write_to_effects(&mut music.effects);
+    let mut track = Track::new("audio", "Music");
+    track.objects.push(music);
+    p.tracks.push(track);
+    let doc = dir.0.join("edit.crocus");
+    storage::save_project(&p, &doc).unwrap();
+    let mut editor = Editor::new();
+    editor.wake = Some(Arc::new(|| {}));
+    assert!(editor.open_project_file(doc));
+    assert_eq!(editor.project, p);
+    let start = std::time::Instant::now();
+    while editor.opening.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        editor.update_import(&mut Tx::default());
+        thread::sleep(Duration::from_millis(2));
+    }
+    editor.show_export();
+    let mut shot = editor.export_snapshot(editor.export_form.parse(&p).unwrap());
+    editor.project.tracks[1].hidden = true;
+    let full = dir.0.join("full.mp4");
+    shot.render(&full, Default::default()).unwrap();
+    editor.project.tracks[1].hidden = false;
+    let original = fs::read(&full).unwrap();
+    assert!(shot
+        .render(&full, Default::default())
+        .unwrap_err()
+        .contains("exists"));
+    let range = dir.0.join("range.mp4");
+    shot.options.first = 150;
+    shot.options.last = 450;
+    shot.render(&range, Default::default()).unwrap();
+    for (path, frames, seconds) in [(&full, "900", "30.000000"), (&range, "300", "10.000000")] {
+        let streams = &probe(path)["streams"];
+        assert_eq!(streams[0]["codec_name"], "h264");
+        assert_eq!(streams[0]["nb_frames"], frames);
+        assert_eq!(streams[0]["duration"], seconds);
+        assert_eq!(streams[1]["codec_name"], "aac");
+        assert_eq!(streams[1]["duration"], seconds);
+    }
+    let mut video = video::Video::open(&full).unwrap();
+    let mut excerpt = video::Video::open(&range).unwrap();
+    for (f, color) in [
+        (150, [255, 0, 0]),
+        (269, [255, 0, 0]),
+        (270, [255, 127, 127]),
+        (299, [255, 127, 127]),
+        (300, [127, 127, 255]),
+        (330, [0, 0, 255]),
+        (449, [0, 0, 255]),
+        (599, [0, 0, 255]),
+        (600, [0, 0, 0]),
+        (629, [0, 0, 0]),
+        (630, [255, 255, 0]),
+        (899, [255, 0, 0]),
+    ] {
+        let preview = preview_rgb(&mut editor, f);
+        let check = |rgb: &[u8]| {
+            assert_eq!(preview.len(), rgb.len());
+            assert!(
+                preview.iter().zip(rgb).all(|(a, b)| a.abs_diff(*b) < 10),
+                "preview mismatch at {f}"
+            );
+            assert!(
+                rgb[..3].iter().zip(color).all(|(a, b)| a.abs_diff(b) < 10),
+                "frame {f}: {:?}",
+                &rgb[..3]
+            )
+        };
+        check(video.seek(f).unwrap().rgb);
+        if (150..450).contains(&f) {
+            check(excerpt.seek(f - 150).unwrap().rgb)
+        }
+    }
+    let audio = audio::decode_audio(&range, 48000).unwrap();
+    let onset = audio
+        .samples
+        .chunks_exact(2)
+        .position(|s| s[0].abs() > 0.04)
+        .unwrap();
+    assert!(onset.abs_diff(48000) < 128, "onset {onset}");
+    assert!(audio.samples[959000..960000].iter().any(|s| s.abs() > 0.04));
+    let audio = audio::decode_audio(&full, 48000).unwrap();
+    assert!(audio.samples[2879000..2880000]
+        .iter()
+        .all(|s| s.abs() < 0.005));
+    shot.options.audio = false;
+    shot.options.settings.rate = (24, 1);
+    shot.options.settings.width = 128;
+    shot.options.last = 161;
+    let silent = dir.0.join("silent.mp4");
+    shot.render(&silent, Default::default()).unwrap();
+    let streams = &probe(&silent)["streams"];
+    assert_eq!(streams.as_array().unwrap().len(), 1);
+    assert_eq!(streams[0]["nb_frames"], "9");
+    assert_eq!(streams[0]["duration"], "0.366667");
+    assert_eq!(streams[0]["width"], 128);
+    shot.options.last = 900;
+    let cancel = dir.0.join("cancel.mp4");
+    let progress = Arc::new(video::Progress::default());
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| shot.render(&cancel, progress.clone()));
+        while progress.percent.load(Ordering::Relaxed) == 0 && !worker.is_finished() {
+            thread::yield_now();
+        }
+        progress.cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(worker.join().unwrap().unwrap_err(), "Export cancelled.");
+    });
+    assert!(!cancel.exists());
+    assert_eq!(fs::read(full).unwrap(), original);
+    assert!(fs::read_dir(&dir.0)
+        .unwrap()
+        .all(|f| !f.unwrap().path().is_dir()));
+    shot.timings.clear();
+    assert!(shot
+        .render(&cancel, Default::default())
+        .unwrap_err()
+        .contains("relink"));
+}

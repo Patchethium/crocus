@@ -121,16 +121,18 @@ project and confirm fades, muted tracks and silence in gaps are preserved.
 
 ## 6. Video export
 
-- [ ] Render the edited sequence from a snapshot of the project. Share frame
+- [x] Render the edited sequence from a snapshot of the project. Share frame
       selection, layer composition and audio mixing with preview.
-- [ ] Export the whole timeline or a marked range. Start with an MP4 preset
+- [x] Export the whole timeline or a marked range. Start with an MP4 preset
       using H.264 video and AAC audio where available. Support silent exports.
-- [ ] Choose the destination, resolution, frame rate and quality. Check
+- [x] Choose the destination, resolution, frame rate and quality. Check
       encoder availability, missing media and overwrite conflicts before starting.
-- [ ] Encode and mux with FFmpeg on a worker thread. Report progress, allow
+- [x] Encode and mux with FFmpeg on a worker thread. Report progress, allow
       cancellation and clean up partial files without replacing existing output.
-- [ ] Preserve exact range boundaries, flush delayed frames and keep audio
+- [x] Preserve exact range boundaries, flush delayed frames and keep audio
       aligned through the last frame. Report errors with a useful recovery step.
+
+Run `cargo test --locked export::tests` for the generated acceptance project.
 
 **Verify** by exporting the project below and checking its streams, frame
 count and duration with `ffprobe`. Decode frames around cuts and compare them
@@ -143,11 +145,11 @@ Build a 30-second sequence at 30 fps using two videos, a transparent PNG,
 a still photo and a separate music track. Include a split, a pasted excerpt,
 an intentional gap and an audio fade. Save, quit, reopen and export.
 
-- [ ] The reopened project preserves all edits and media links.
-- [ ] The full movie contains 900 video frames, numbered 0 through 899.
-- [ ] Exporting the half-open range `[150, 450)` produces 300 frames and
+- [x] The reopened project preserves all edits and media links.
+- [x] The full movie contains 900 video frames, numbered 0 through 899.
+- [x] Exporting the half-open range `[150, 450)` produces 300 frames and
       10 seconds of the corresponding mix.
-- [ ] Preview and export agree on cuts, layers, gaps and audio timing.
+- [x] Preview and export agree on cuts, layers, gaps and audio timing.
 
 ## Later work
 

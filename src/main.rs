@@ -8,6 +8,7 @@ mod compositor_tests;
 #[cfg(test)]
 mod edit_tests;
 mod editing;
+mod export;
 mod gesture;
 mod media;
 mod preview;
@@ -46,6 +47,7 @@ const DEFAULT_STILL_SECONDS: f64 = 5.0;
 
 #[derive(PartialEq, Eq)]
 enum Panel {
+    Export,
     Monitor,
     Project,
     Tracks,
@@ -123,6 +125,8 @@ fn lane(track: &Track) -> TimelineTrack {
     lane
 }
 struct Editor {
+    export_form: export::Form,
+    export_job: Option<export::Job>,
     edit: Editing,
     project: Project,
     saved_state: Project,
@@ -181,6 +185,8 @@ impl Editor {
             timeline.add_track(lane(t));
         }
         Self {
+            export_form: export::Form::new(&project),
+            export_job: None,
             saved_state: project.clone(),
             project,
             recovered: false,
@@ -1621,6 +1627,7 @@ fn setup(s: &mut Editor, wake: Waker) {
 
 fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.update_import(tx);
+    changed |= s.poll_export(tx);
     let before = s.timeline.playhead();
     let playing = s.playing;
     if let Some(id) = s.monitor {
@@ -1683,8 +1690,10 @@ fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
             .into_iter()
             .filter_map(|(_, obj)| match &obj.kind {
                 ObjectKind::Video(p) => {
-                    let time = p.time(playhead - obj.start, rate);
-                    let frame = s.library.get(&p.source).map(|m| m.timing.frame(time));
+                    let frame = s
+                        .library
+                        .get(&p.source)
+                        .and_then(|m| obj.video_frame(playhead, rate, &m.timing));
                     Some((p.source, frame))
                 }
                 _ => None,
@@ -1842,6 +1851,10 @@ fn quit_request(s: &mut Editor, _: &mut Tx) -> QuitResponse {
 }
 
 fn on_close(s: &mut Editor, _: &mut Tx) {
+    if let Some(job) = s.export_job.take() {
+        job.cancel();
+        let _ = job.worker.join();
+    }
     s.clear_autosave();
 }
 
@@ -1883,6 +1896,9 @@ fn native_menu_items() -> Vec<MenuItem<Editor>> {
         .menu("File")
         .key_equivalent(sc("cmd+shift+s")),
         MenuItem::separator().menu("File"),
+        MenuItem::new("Export MP4…", |s: &mut Editor, _| s.show_export())
+            .id("file.export")
+            .menu("File"),
         MenuItem::new("Import media…", |s: &mut Editor, tx| {
             s.project_menu = false;
             open_import_dialog(tx);
