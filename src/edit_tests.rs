@@ -744,6 +744,35 @@ fn track_header_context_menu_toggles_switches_tracks_and_edits() {
 }
 
 #[test]
+fn locked_and_hidden_tracks_show_status_icons_with_tooltips() {
+    let mut s = Editor::new();
+    s.project.track_mut("upper").locked = true;
+    s.project.track_mut("upper").hidden = true;
+    s.select_track("upper".into());
+    s.sync_track();
+    let mut rt = runtime(s);
+    rt.frame(0.);
+    let elements = rt.elements();
+    let locked = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("locked-upper"))
+        .expect("locked icon");
+    assert_eq!(locked.help.as_deref(), Some("Locked"));
+    let hidden = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("hidden-upper"))
+        .expect("hidden icon");
+    assert_eq!(hidden.help.as_deref(), Some("Hidden"));
+    assert!(
+        elements
+            .iter()
+            .all(|e| !matches!(e.text.as_deref(), Some("L" | "M" | "LM"))),
+        "track status must not use letter flags"
+    );
+    assert!(rt.find("rename-header-upper").is_some());
+}
+
+#[test]
 fn partially_visible_track_name_scrolls_into_view_for_editing() {
     let mut s = Editor::new();
     s.add_track();

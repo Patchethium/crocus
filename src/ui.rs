@@ -3,10 +3,11 @@ use crate::{
     PendingIntent, SliderParam,
 };
 use rune::{
-    canvas, col, el, row, text, Color, Cx, El, LineCap, PointerPress, Shape, SurfaceFit, TextStyle,
+    canvas, col, el, icon, row, text, Color, Cx, El, LineCap, PointerPress, Shape, SurfaceFit,
+    TextStyle,
 };
 use rune::{text_input, FileDialogOptions, ScrollSpec, TextEdit, Tx};
-use rune_kit_core::{format_timecode, Kit, Timeline};
+use rune_kit_core::{format_timecode, glyphs, Kit, Timeline};
 
 fn command(s: &Editor, key: &'static str, name: &'static str, a: Action) -> El {
     let enabled = s.available(a) && s.edit.pending.is_none();
@@ -295,8 +296,33 @@ fn track_rows(s: &Editor, w: f32) -> El {
             } else {
                 let rename_id = id.clone();
                 let menu_id = id.clone();
-                el().key(format!("rename-header-{id}"))
+                let mut status = row().gap(4.).items_center();
+                if track.locked {
+                    status = status.child(
+                        icon(&glyphs::LOCK, 13.)
+                            .key(format!("locked-{id}"))
+                            .label("Locked")
+                            .help("Locked")
+                            .color(Color::srgb(0xbfb5e8)),
+                    );
+                }
+                if track.hidden {
+                    status = status.child(
+                        icon(&glyphs::EYE_OFF, 13.)
+                            .key(format!("hidden-{id}"))
+                            .label("Hidden")
+                            .help("Hidden")
+                            .color(Color::srgb(0xa9aab9)),
+                    );
+                }
+                row()
+                    .key(format!("rename-header-{id}"))
                     .label(format!("Rename {}", track.name))
+                    .size(189., height)
+                    .px(10.)
+                    .gap(6.)
+                    .items_center()
+                    .fill(Color::srgb(0x191a21))
                     .on_double_press(move |s: &mut Editor, tx: &mut Tx| {
                         s.begin_rename(&rename_id, tx)
                     })
@@ -308,6 +334,15 @@ fn track_rows(s: &Editor, w: f32) -> El {
                         s.select_track(menu_id.clone());
                         s.track_menu = Some((press.x, press.y));
                     })
+                    .child(
+                        text(track.name.clone())
+                            .font(TextStyle::new(12., 500.).features("'tnum' 1"))
+                            .color(Color::srgb(if track.locked { 0x8f91a3 } else { 0xe6e6ef }))
+                            .grow(1.)
+                            .min_w(0.)
+                            .truncate(),
+                    )
+                    .child(status)
             };
             headers = headers.child(header.absolute(0., top).size(189., height));
             continue;
@@ -2025,6 +2060,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .ruler_height(32.)
         .on_playhead(|s, _, tx| s.edited(tx))
         .read_only(true)
+        .track_header(|_, _, _| el())
         .build(&s.timeline, [w, 148.], &kit);
     let footer=row().h(30.).w_full().px(16.).items_center().fill(dark)
         .child(if s.notice.is_empty(){label("Space   Play / pause      ←  →   Step      X   Split      Right-click   Edit / Track menu      Ctrl + wheel   Zoom      0   Fit",11.,500.,muted)}else{label(short(&s.notice,92),12.,500.,0xff9999)})
