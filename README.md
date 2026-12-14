@@ -38,8 +38,7 @@ For example, 150 to 450 at 30 fps exports ten seconds starting at five seconds.
   generally larger files. Click **AAC stereo** to switch to **Silent** and omit audio.
 - Choose a destination filename. An existing file is replaced atomically only
   after the export completes successfully; failed or cancelled exports leave it
-  intact. Allow space for the movie and a temporary stereo mix (about 23 MB per
-  minute at 48 kHz).
+  intact. Allow space for the movie and temporary encoder files.
 - The editor takes a snapshot when you choose the destination. You can keep
   editing while the header shows progress. Keep source files in place until
   export finishes. **Cancel** discards the unfinished movie.

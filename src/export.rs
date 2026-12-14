@@ -4,7 +4,7 @@ use std::{
     fs,
     io::Write,
     process::{Command, Stdio},
-    sync::atomic::Ordering,
+    sync::{atomic::Ordering, mpsc},
     thread,
 };
 
@@ -330,6 +330,80 @@ impl Sources {
     }
 }
 impl Snapshot {
+    fn encode_audio(
+        &self,
+        p: &Project,
+        o: &Options,
+        scratch: &Path,
+        progress: &Arc<video::Progress>,
+    ) -> Result<PathBuf, String> {
+        let rate = p.settings.audio;
+        let audio = scratch.join("mix.m4a");
+        let log = scratch.join("audio.log");
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            &rate.to_string(),
+            "-ac",
+            "2",
+            "-i",
+            "pipe:0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-f",
+            "ipod",
+        ])
+        .arg(&audio)
+        .stdin(Stdio::piped())
+        .stderr(fs::File::create(&log).map_err(disk)?);
+        let mut child = cmd.spawn().map_err(|_| "Check the FFmpeg installation.")?;
+        let result = (|| -> Result<(), String> {
+            let mut input = child.stdin.take().unwrap();
+            let sample = |f| audio::frame_to_sample(f, p.settings.rate, rate);
+            let mut start = sample(o.first);
+            let stop = sample(o.last);
+            let mut pcm = Vec::new();
+            while start < stop {
+                check(progress)?;
+                let count = (stop - start).min(16384) as usize;
+                let mix = audio::mix_range(p, &self.buffers, start, count);
+                pcm.clear();
+                pcm.reserve(mix.samples.len() * 4);
+                for sample in mix.samples {
+                    pcm.extend_from_slice(&sample.to_le_bytes());
+                }
+                input.write_all(&pcm).map_err(disk)?;
+                start += count as i64;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(disk)?;
+        check(progress)?;
+        if !status.success() {
+            let detail = fs::read_to_string(&log).unwrap_or_default();
+            if !detail.is_empty() {
+                return Err(format!(
+                    "Check FFmpeg audio settings and disk space. {}",
+                    detail.lines().next().unwrap_or_default()
+                ));
+            }
+            result?;
+            return Err("FFmpeg audio encoding failed. Check settings and free space.".into());
+        }
+        result?;
+        Ok(audio)
+    }
+
     fn render(&self, path: &Path, progress: Arc<video::Progress>) -> Result<(), String> {
         let o = &self.options;
         let p = &self.project;
@@ -378,6 +452,11 @@ impl Snapshot {
         let scratch = Scratch(dir);
         let movie = scratch.0.join("movie.mp4");
         let log = scratch.0.join("encoder.log");
+        let audio = if o.audio {
+            Some(self.encode_audio(p, o, &scratch.0, &progress)?)
+        } else {
+            None
+        };
         let Settings {
             width,
             height,
@@ -400,24 +479,10 @@ impl Snapshot {
             "-i",
             "pipe:0",
         ]);
-        if o.audio {
-            let pcm = scratch.0.join("mix.f32");
-            let mut file = fs::File::create(&pcm).map_err(disk)?;
-            let rate = p.settings.audio;
-            let sample = |f| audio::frame_to_sample(f, p.settings.rate, rate);
-            let mut start = sample(o.first);
-            let stop = sample(o.last);
-            while start < stop {
-                check(&progress)?;
-                let count = (stop - start).min(16384) as usize;
-                let mix = audio::mix_range(p, &self.buffers, start, count);
-                let bytes: Vec<_> = mix.samples.into_iter().flat_map(f32::to_le_bytes).collect();
-                file.write_all(&bytes).map_err(disk)?;
-                start += count as i64;
-            }
-            cmd.args(["-f", "f32le", "-ar", &rate.to_string(), "-ac", "2", "-i"])
-                .arg(pcm)
-                .args(["-c:a", "aac", "-b:a", "192k"]);
+        if let Some(audio) = &audio {
+            cmd.arg("-i")
+                .arg(audio)
+                .args(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]);
         }
         let (pn, pd) = p.settings.rate;
         // Use a common clock so both project cuts and output frames fall on integer ticks.
@@ -469,34 +534,68 @@ impl Snapshot {
             .spawn()
             .map_err(|_| "Check the FFmpeg installation.")?;
         let result = (|| {
+            let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+            let (return_tx, return_rx) = mpsc::channel::<Vec<u8>>();
             let mut input = child.stdin.take().unwrap();
-            let mut pixels = Vec::new();
+            let writer = thread::spawn(move || -> Result<(), String> {
+                while let Ok(frame) = frame_rx.recv() {
+                    let written = input.write_all(&frame);
+                    let _ = return_tx.send(frame);
+                    written.map_err(disk)?;
+                }
+                input.flush().map_err(disk)
+            });
+            let mut producer = Ok::<_, String>(());
+            let mut free: Vec<Vec<u8>> = Vec::new();
             for i in 0..count {
-                check(&progress)?;
+                if let Err(e) = check(&progress) {
+                    producer = Err(e);
+                    break;
+                }
                 let frame = o.first + (i * step / base) as i64;
-                sources.frame_into(p, &self.timings, frame, &mut pixels)?;
-                input.write_all(&pixels).map_err(disk)?;
+                while let Ok(buffer) = return_rx.try_recv() {
+                    free.push(buffer);
+                }
+                let mut pixels = free.pop().unwrap_or_default();
+                if let Err(e) = sources.frame_into(p, &self.timings, frame, &mut pixels) {
+                    producer = Err(e);
+                    break;
+                }
+                if frame_tx.send(pixels).is_err() {
+                    producer = Err("Export failed while sending video frames to FFmpeg.".into());
+                    break;
+                }
                 progress
                     .percent
                     .store(((i + 1) * 99 / count) as u8, Ordering::Relaxed);
             }
+            drop(frame_tx);
+            if producer.is_err() {
+                let _ = child.kill();
+            }
+            let writer = writer
+                .join()
+                .unwrap_or_else(|_| Err("Export writer stopped unexpectedly.".into()));
+            let status = child.wait().map_err(disk)?;
+            check(&progress)?;
+            if !status.success() {
+                let detail = fs::read_to_string(&log).unwrap_or_default();
+                if !detail.is_empty() {
+                    return Err(format!(
+                        "Check FFmpeg settings and disk space. {}",
+                        detail.lines().next().unwrap_or_default()
+                    ));
+                }
+                producer?;
+                writer?;
+                return Err("FFmpeg failed. Check encoder settings and free space.".into());
+            }
+            producer?;
+            writer?;
             Ok::<_, String>(())
         })();
         if result.is_err() {
             let _ = child.kill();
-        }
-        let status = child.wait().map_err(disk)?;
-        check(&progress)?;
-        if !status.success() {
-            let detail = fs::read_to_string(log).unwrap_or_default();
-            if !detail.is_empty() {
-                return Err(format!(
-                    "Check FFmpeg settings and disk space. {}",
-                    detail.lines().next().unwrap_or_default()
-                ));
-            }
-            result?;
-            return Err("FFmpeg failed. Check encoder settings and free space.".into());
         }
         result?;
         // Publish atomically so failed or cancelled exports leave an existing destination intact.
