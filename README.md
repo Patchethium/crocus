@@ -190,11 +190,11 @@ only in the inspector and thumbnails. Hidden layers keep their thumbnails.
 
 Layer changes initially apply to the entire clip. To animate a change, place
 the playhead inside the clip and click **Add layer key** or right-click the
-object and choose **Add layer keyframe**. Move to another frame and toggle a
-layer or group. Each edit records the complete visibility settings at that
-frame. The settings hold until the next layer key. Cyan squares along the
-bottom edge mark these keys. Select a keyed frame and click **Delete layer
-key** to remove its snapshot. Transform keys and easing remain independent.
+object and choose **Add layer keyframe**. The cyan square nearest the playhead
+turns white. Layer edits update that snapshot. Use **Add layer key** to
+insert the current visibility at another frame. Playback holds each snapshot
+until the next key. Place the playhead on a square and click **Delete layer
+key** to remove it. Transform keys and easing remain independent.
 The PSDToolKit rules switch applies to the entire clip.
 
 ### Automatic blinking
@@ -220,21 +220,26 @@ timeline keys. Disabling the effect restores manual visibility.
 
 ### Transform keyframes
 
-1. Place the playhead inside a video, still image or PSD object. Right-click
-   that object and choose **Add keyframe**. An amber diamond on the top edge marks
-   the frame and turns white under the playhead.
-2. Move the playhead to another frame in the object. Drag the viewer handles
-   or change the values in **Transform**. Once animation starts,
-   edits automatically create or update a keyframe at the playhead.
-3. Scrub or play to see the result. Position, horizontal and vertical scale,
-   rotation and opacity change linearly by default. The end poses hold outside
-   the keyed interval. Fit/Fill and aspect lock change at the keyed frame.
+The first and last visible frames of a video, still image or PSD object
+are fixed transform keys. A one-frame clip has just one pose. The inspector
+edits the key nearest the playhead, choosing the later one on a tie.
+The selected bar is bright white. Other bars are translucent. The viewer and export sample the animation
+at the actual timeline frame.
 
-To remove a keyframe, place the playhead on its diamond, right-click the
-object and choose **Delete keyframe**. Removing the last keyframe keeps
-its pose as a static transform. Both commands support undo and redo and
-affect only the clicked object, even when clips are linked. Locked tracks
-and frames outside the object disable both commands.
+1. Place the playhead near either end of the object. Drag the viewer handles
+   or edit **Transform** to set the pose at that end.
+2. To insert an intermediate pose, right-click the object and choose
+   **Add keyframe**. It captures the interpolated pose at the playhead.
+3. Drag an interior white bar horizontally to retime it. Hold Alt to bypass
+   snapping. A key stops one frame before its neighbor. Dragging the end
+   bars trims the object. The pointer shows a horizontal resize arrow
+   over draggable bars and PSD layer squares.
+
+**Delete keyframe** removes the nearest interior key only when it is selected.
+The endpoints cannot be deleted. Keyframe commands affect only the clicked
+object, support undo and redo, and require an unlocked track and a playhead
+inside the object. Position, scale, rotation and opacity interpolate linearly
+by default. Fit/Fill and aspect lock change at the keyed frame.
 
 ### Easing and Bézier curves
 

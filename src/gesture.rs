@@ -1,11 +1,14 @@
 //! Pointer gestures stage geometry in a temporary snapshot until release.
 use crate::{
     editing::{members, Mode, Selection, Snapshot},
-    project::Object,
+    project::{Object, ObjectKind},
     Editor, Panel, SourceId, TimelineTrack, LANE_HEIGHT,
 };
-use rune::{Color, Drag, Phase, Shape, Tx};
+use rune::{Color, Cursor, Drag, Phase, Shape, Tx};
 use rune_kit_core::TimelineHit;
+
+const HANDLE_INSET: f32 = CLIP_INSET + 5.;
+const CLIP_INSET: f32 = 4.;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Handle {
@@ -27,7 +30,17 @@ pub struct EdgeScroll {
     last_tick: Option<f64>,
 }
 
+struct KeyDrag {
+    id: String,
+    layer: bool,
+    frame: i64,
+    min: i64,
+    max: i64,
+}
+
 pub struct Gesture {
+    cursor: Cursor,
+    key: Option<KeyDrag>,
     anchor_frame: f64,
     anchor_y: f32,
     initial: Selection,
@@ -182,6 +195,105 @@ impl Editor {
         let error = error.or_else(|| self.validate(&state).err());
         DragPreview { state, error }
     }
+    // Keep a small grab margin around each visible bar.
+    fn key_at(&self, x: f32, y: f32) -> Option<KeyDrag> {
+        let row = self.lane_at(y)?;
+        let local_y = y + self.timeline.scroll_y() - row as f32 * LANE_HEIGHT;
+        let bottom = LANE_HEIGHT - CLIP_INSET;
+        // A PSD square takes priority in the lower grab margin.
+        if local_y >= bottom - 5. {
+            if let Some(key) = self.nearest_key(row, x, true, 5.) {
+                return Some(key);
+            }
+        }
+        let margin = HANDLE_INSET - 2.;
+        if !(margin..=LANE_HEIGHT - margin).contains(&local_y) {
+            return None;
+        }
+        self.nearest_key(row, x, false, 3.)
+    }
+
+    fn nearest_key(&self, row: usize, x: f32, layer: bool, mut distance: f32) -> Option<KeyDrag> {
+        let mut closest = None;
+        for o in &self.project.tracks.get(row)?.objects {
+            let mut consider = |frame: i64, prev: Option<i64>, next: Option<i64>| {
+                let inset = if layer { 0 } else { 1 };
+                let last = o.duration - 1 - inset;
+                if !(inset..=last).contains(&frame) {
+                    return;
+                }
+                let dx = (self.timeline.frame_to_x((o.start + frame) as f64) - x).abs();
+                if dx <= distance {
+                    distance = dx;
+                    closest = Some(KeyDrag {
+                        id: o.id.clone(),
+                        layer,
+                        frame,
+                        min: prev.map_or(inset, |f| (f + 1).max(inset)),
+                        max: next.map_or(last, |f| (f - 1).min(last)),
+                    });
+                }
+            };
+            let mut scan = |frames: &mut dyn Iterator<Item = i64>| {
+                let mut frames = frames.peekable();
+                let mut prev = None;
+                while let Some(frame) = frames.next() {
+                    consider(frame, prev, frames.peek().copied());
+                    prev = Some(frame);
+                }
+            };
+            if !layer {
+                scan(&mut o.keyframes.iter().map(|k| k.frame));
+            } else if let ObjectKind::Psd { layer_keys, .. } = &o.kind {
+                scan(&mut layer_keys.iter().map(|k| k.frame));
+            }
+        }
+        closest
+    }
+
+    pub fn lane_cursor(&self) -> Cursor {
+        if self.edit.pending.is_some() || self.panel != Panel::Monitor {
+            return Cursor::Default;
+        }
+        if let Some(g) = &self.edit.gesture {
+            return g.cursor;
+        }
+        let Some([x, y]) = self.edit.lane_pointer else {
+            return Cursor::Default;
+        };
+        if let Some(key) = self.key_at(x, y) {
+            let row = self.lane_at(y).unwrap();
+            return if key.min < key.max && !self.project.tracks[row].locked {
+                Cursor::ResizeEw
+            } else {
+                Cursor::Default
+            };
+        }
+        let (TimelineHit::ClipTrimStart { clip_id, .. } | TimelineHit::ClipTrimEnd { clip_id, .. }) =
+            self.timeline.hit_test(x, y)
+        else {
+            return Cursor::Default;
+        };
+        // Trimming affects the selection and linked objects, unlike keyframe edits.
+        if self.project.tracks.iter().any(|t| t.locked) {
+            let mut ids = self.selected();
+            if !ids.contains(clip_id.as_str()) {
+                ids.clear();
+                ids.insert(clip_id.as_str().into());
+            }
+            let ids = self.expand(ids);
+            if self
+                .project
+                .tracks
+                .iter()
+                .any(|t| t.locked && t.objects.iter().any(|o| ids.contains(&o.id)))
+            {
+                return Cursor::Default;
+            }
+        }
+        Cursor::ResizeEw
+    }
+
     pub fn lane_drag(&mut self, d: &mut Drag, tx: &mut Tx) {
         if self.edit.pending.is_some() || self.panel != Panel::Monitor {
             return;
@@ -201,7 +313,10 @@ impl Editor {
                 TimelineHit::ClipTrimEnd { clip_id, .. } => Some((clip_id, Handle::Right)),
                 _ => None,
             };
+            self.edit.lane_pointer = Some([d.start_x, d.start_y]);
             let mut gesture = Gesture {
+                cursor: self.lane_cursor(),
+                key: self.key_at(d.start_x, d.start_y),
                 anchor_frame: self.timeline.x_to_frame_f64(d.start_x),
                 anchor_y: d.start_y + self.timeline.scroll_y(),
                 initial: initial.clone(),
@@ -211,7 +326,9 @@ impl Editor {
                 additive,
                 pan: None,
             };
-            if let Some((id, kind)) = hit {
+            if gesture.key.is_some() {
+                gesture.double_click = false;
+            } else if let Some((id, kind)) = hit {
                 let id = id.as_str().to_owned();
                 let group = self.expand([id.clone()].into());
                 if !additive {
@@ -242,6 +359,9 @@ impl Editor {
         let previous = self.edit.edge_scroll.take();
         let Some(g) = &self.edit.gesture else { return };
         let done = matches!(d.phase, Phase::Up);
+        if done {
+            self.edit.lane_pointer = Some([d.start_x + d.dx, d.start_y + d.dy]);
+        }
         if done && d.cancelled() {
             self.select(g.initial.clone());
             self.cancel();
@@ -351,7 +471,50 @@ impl Editor {
     }
     fn preview_lane(&mut self, px: f32, py: f32, bypass: bool) {
         let Some(g) = &self.edit.gesture else { return };
-        if let Some((kind, row)) = g.handle {
+        if let Some(key) = &g.key {
+            let delta = (self.timeline.x_to_frame_f64(px) - g.anchor_frame).round() as i64;
+            self.edit.preview = None;
+            self.notice.clear();
+            let mut state = self.snapshot();
+            let Some(o) = state
+                .tracks
+                .iter_mut()
+                .flat_map(|t| &mut t.objects)
+                .find(|o| o.id == key.id)
+            else {
+                return;
+            };
+            let delta = if bypass || delta == 0 {
+                delta
+            } else {
+                self.snap(&[o.start + key.frame], &[o.id.clone()].into(), delta)
+            };
+            let frame = (key.frame + delta).clamp(key.min, key.max);
+            if frame == key.frame {
+                return;
+            }
+            let target = if !key.layer {
+                o.ensure_endpoints();
+                o.keyframes
+                    .iter_mut()
+                    .find(|k| k.frame == key.frame)
+                    .map(|k| &mut k.frame)
+            } else if let ObjectKind::Psd { layer_keys, .. } = &mut o.kind {
+                layer_keys
+                    .iter_mut()
+                    .find(|k| k.frame == key.frame)
+                    .map(|k| &mut k.frame)
+            } else {
+                None
+            };
+            let Some(target) = target else { return };
+            *target = frame;
+            if let Err(error) = self.validate(&state) {
+                self.notice = error.into();
+            } else {
+                self.edit.preview = Some(DragPreview { state, error: None });
+            }
+        } else if let Some((kind, row)) = g.handle {
             let delta = (self.timeline.x_to_frame_f64(px) - g.anchor_frame).round() as i64;
             let rows = self.lane_at(py).map_or(0, |i| i as isize - row as isize);
             let preview = self.shifted(kind, rows, delta, bypass);
@@ -417,12 +580,9 @@ impl Editor {
                 delta * 20.
             }
         };
-        let vertical = if self
-            .edit
-            .gesture
-            .as_ref()
-            .is_some_and(|g| matches!(g.handle, Some((Handle::Left | Handle::Right, _))))
-        {
+        let vertical = if self.edit.gesture.as_ref().is_some_and(|g| {
+            g.key.is_some() || matches!(g.handle, Some((Handle::Left | Handle::Right, _)))
+        }) {
             0.
         } else {
             axis(y, h, 18., self.timeline.scroll_y() as f64)
@@ -460,14 +620,20 @@ impl Editor {
         }
         true
     }
-    pub fn overlay(&self) -> Shape {
+    pub fn overlay(&self, handle_color: Color) -> Shape {
         let mut shape = Shape::new();
-        // Draw keyframes across the top edges of clips and waveforms inside audio clips.
+        let playhead = self.timeline.playhead();
         let mut lane_top = -self.timeline.scroll_y();
         let fps = self.project.settings.fps();
         let wave_color = Color::srgb(0x2a1c08).alpha(0.65);
-        for (track, lane) in self.project.tracks.iter().zip(self.timeline.tracks()) {
-            // Center each 5 by 8 diamond on the clip edge, four pixels below the lane top.
+        let moving_key = self.edit.gesture.as_ref().is_some_and(|g| g.key.is_some());
+        let tracks = self
+            .edit
+            .preview
+            .as_ref()
+            .filter(|_| moving_key)
+            .map_or(&self.project.tracks, |p| &p.state.tracks);
+        for (track, lane) in tracks.iter().zip(self.timeline.tracks()) {
             let top = lane_top;
             let y_mid = top + lane.height * 0.5;
             let max_half_h = (lane.height - 16.0).max(4.0) * 0.44;
@@ -478,34 +644,43 @@ impl Editor {
                 continue;
             }
             for o in &track.objects {
+                let selected = o.selected_key_at(playhead);
+                let h = (lane.height - 2. * HANDLE_INSET).max(4.);
+                let y = y_mid - h * 0.5;
                 for k in &o.keyframes {
-                    if !(0..o.duration).contains(&k.frame) {
+                    if !(1..o.duration - 1).contains(&k.frame)
+                        || selected == Some(o.start + k.frame)
+                    {
                         continue;
                     }
-                    let frame = o.start + k.frame;
-                    let x = self.timeline.frame_to_x(frame as f64);
-                    let color = Color::srgb(if frame == self.timeline.playhead() {
-                        0xffffff
+                    let x = self.timeline.frame_to_x((o.start + k.frame) as f64);
+                    shape = shape.rounded_rect([x - 1., y, 2., h], 1., handle_color);
+                }
+                if let Some(at) = selected {
+                    // Match the centers and minimum clip width of Rune's two trim bars.
+                    let left = self.timeline.frame_to_x(o.start as f64);
+                    let right = self.timeline.frame_to_x(o.end() as f64);
+                    let x = if at == o.start {
+                        (right - left >= 14.).then_some(left + 4.)
+                    } else if at == o.end() - 1 {
+                        (right - left >= 14.).then_some(right - 4.)
                     } else {
-                        0xe68a14
-                    });
-                    // Keep the outline inside the marker so its footprint stays 5 by 8.
-                    let y = top + 4.;
-                    let diamond =
-                        |w: f32, h: f32| vec![[x, y - h], [x + w, y], [x, y + h], [x - w, y]];
-                    shape = shape
-                        .fill(diamond(2.5, 4.), Color::srgb(0x432a14))
-                        .fill(diamond(1.9, 3.1), color);
+                        Some(self.timeline.frame_to_x(at as f64))
+                    };
+                    if let Some(x) = x {
+                        shape = shape.rounded_rect([x - 1., y, 2., h], 1., Color::srgb(0xffffff));
+                    }
                 }
                 if let crate::project::ObjectKind::Psd { layer_keys, .. } = &o.kind {
+                    let selected = o.selected_layer_key(playhead).map(|k| k.frame);
                     for k in layer_keys
                         .iter()
                         .filter(|k| (0..o.duration).contains(&k.frame))
                     {
                         let frame = o.start + k.frame;
                         let x = self.timeline.frame_to_x(frame as f64);
-                        let y = lane_top - 4.;
-                        let color = if frame == self.timeline.playhead() {
+                        let y = lane_top - CLIP_INSET;
+                        let color = if selected == Some(k.frame) {
                             0xffffff
                         } else {
                             0x56e4de
@@ -553,6 +728,9 @@ impl Editor {
         if let Some(rect) = self.edit.marquee {
             shape = shape.rect(rect, Color::srgb(0xbfaaff).alpha(0.4));
         }
+        if moving_key {
+            return shape;
+        }
         let (next, invalid) = match (&self.edit.pending, &self.edit.preview) {
             (Some(state), _) => (state, false),
             (None, Some(preview)) => (&preview.state, preview.error.is_some()),
@@ -568,12 +746,17 @@ impl Editor {
             let old = self.project.tracks.get(i).unwrap_or(&empty);
             // Match Rune's clip inset. Draw originals first so a short move
             // still shows the complete destination over the shared area.
-            let y = top + 4.;
+            let y = top + CLIP_INSET;
 
             let rect = |o: &Object| {
                 let x = self.timeline.frame_to_x(o.start as f64);
                 let right = self.timeline.frame_to_x(o.end() as f64);
-                [x.min(right), y, (right - x).abs().max(2.), LANE_HEIGHT - 8.]
+                [
+                    x.min(right),
+                    y,
+                    (right - x).abs().max(2.),
+                    LANE_HEIGHT - 2. * CLIP_INSET,
+                ]
             };
             for o in &old.objects {
                 if !new.objects.contains(o) {

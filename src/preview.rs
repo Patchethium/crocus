@@ -661,6 +661,8 @@ mod tests {
         rt.click("psd-layer-key");
         rt.state.timeline.set_playhead(16);
         rt.frame(0.02);
+        rt.click("psd-layer-key");
+        rt.frame(0.03);
         rt.click("psd-node-0");
         let e = &mut rt.state;
         let obj = &e.project.tracks[0].objects[0];
@@ -676,6 +678,18 @@ mod tests {
         assert!(e.inspector_psd_info().unwrap().overrides.is_empty());
         e.command(Action::Undo);
         assert!(e.inspector_psd_info().unwrap().keyed);
+        e.timeline.set_playhead(15);
+        assert_eq!(
+            e.inspector_psd_info().unwrap().overrides.get("Red"),
+            Some(&false)
+        );
+        e.edit_psd(PsdEdit::Toggle(0));
+        let obj = &e.project.tracks[0].objects[0];
+        assert_eq!(obj.selected_layer_key(15).unwrap().frame, 16 - obj.start);
+        assert_ne!(obj.psd_overrides(16).unwrap().get("Red"), Some(&false));
+        e.command(Action::Undo);
+        e.edit_psd(PsdEdit::Key);
+        assert!(e.inspector_psd_info().unwrap().overrides.is_empty());
         e.timeline.set_playhead(0);
         e.edit_psd(PsdEdit::Toggle(0));
         assert!(!e.inspector_psd_info().unwrap().inside);

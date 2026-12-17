@@ -327,7 +327,9 @@ fn roadmap_verify_transparent_logo_over_video_cut_and_photo_in_gap_survives_save
 
     let saved_logo = &reopened.project.track("upper").objects[0];
     assert_eq!((saved_logo.start, saved_logo.duration), (5, 20));
-    let saved_t = Transform::from_effects(&saved_logo.effects);
+    assert_eq!(saved_logo.keyframes.len(), 2);
+    assert_eq!(saved_logo.transform_at(24), Transform::default());
+    let saved_t = saved_logo.transform_at(5);
     assert_eq!(saved_t.x, 12.0);
     assert_eq!(saved_t.y, -8.0);
     assert!((saved_t.scale_x - 0.5).abs() < 1e-6);

@@ -401,6 +401,51 @@ impl Object {
             .binary_search_by_key(&(at - self.start), |k| k.frame)
     }
 
+    // Search only visible keys. A tie selects the later frame.
+    fn nearest_index<T>(&self, local: i64, keys: &[T], frame: impl Fn(&T) -> i64) -> Option<usize> {
+        let i = keys.partition_point(|k| frame(k) < local);
+        (i.saturating_sub(1)..(i + 1).min(keys.len()))
+            .filter(|&j| (0..self.duration).contains(&frame(&keys[j])))
+            .rev()
+            .min_by_key(|&j| local.abs_diff(frame(&keys[j])))
+    }
+
+    // Endpoints are implicit until edited, so opening a project or trimming
+    // through an existing curve never rewrites its animation.
+    pub fn selected_key_at(&self, at: i64) -> Option<i64> {
+        if !self.supports_animation() || !(self.start..self.end()).contains(&at) {
+            return None;
+        }
+        let local = at - self.start;
+        let nearest = self
+            .nearest_index(local, &self.keyframes, |k| k.frame)
+            .map(|i| self.keyframes[i].frame);
+        [Some(self.duration - 1), nearest, Some(0)]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&f| local.abs_diff(f))
+            .map(|f| self.start + f)
+    }
+
+    pub fn ensure_endpoints(&mut self) {
+        for at in [self.start, self.end() - 1] {
+            if self.key_index(at).is_err() {
+                self.set_keyframe(at, self.transform_at(at));
+            }
+        }
+    }
+
+    pub fn selected_layer_key(&self, at: i64) -> Option<&LayerKey> {
+        let ObjectKind::Psd { layer_keys, .. } = &self.kind else {
+            return None;
+        };
+        if !(self.start..self.end()).contains(&at) {
+            return None;
+        }
+        let index = self.nearest_index(at - self.start, layer_keys, |k| k.frame)?;
+        layer_keys.get(index)
+    }
+
     pub fn transform_at(&self, at: i64) -> crate::Transform {
         let keys = &self.keyframes;
         if keys.is_empty() {
@@ -492,10 +537,14 @@ impl Object {
     }
 
     pub fn edit_transform(&mut self, at: i64, transform: crate::Transform) {
-        if self.keyframes.is_empty() {
-            transform.write_to_effects(&mut self.effects);
-        } else {
-            self.set_keyframe(at, transform);
+        if let Some(target) = self.selected_key_at(at) {
+            // A single-frame still has only one pose. Keep its static representation.
+            if self.duration == 1 && self.keyframes.is_empty() {
+                transform.write_to_effects(&mut self.effects);
+                return;
+            }
+            self.ensure_endpoints();
+            self.set_keyframe(target, transform);
         }
     }
 

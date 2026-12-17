@@ -122,9 +122,11 @@ commands in sync with the pinned Rune revision and its required dx version.
   frames and track coordinates. Double-click a track name to rename it inline.
   Enter or blur commits one edit and Escape cancels. Right-click the timeline
   for the Edit menu and a track header for the Tracks menu. Object keyframe
-  commands use the clicked clip ID and the timeline playhead. Use
-  `Object::transform_at` and `Object::psd_overrides` for the inspector, preview
-  and export. Keep PSD visibility snapshots independent of easing. Share
+  markers drag horizontally within the clip and between same-type neighbors. Menu
+  commands use the clicked clip ID. Inspector edits target the nearest
+  visible key, preferring the later one on ties. The first and last visible
+  frames are fixed transform keys. Use Rune's trim bars for these endpoints. Explicit insertions, preview and export use
+  `Object::transform_at` and `Object::psd_overrides` at the actual frame. Keep PSD visibility snapshots independent of easing. Share
   `PsdDocument::inputs` across render paths and draw the transparency
   checkerboard only in the inspector and thumbnails. See the
   [controls](README.md#timeline-controls) for

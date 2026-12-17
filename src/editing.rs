@@ -73,6 +73,7 @@ pub struct Editing {
     pub independent: bool,
     pub mode: Mode,
     pub pending: Option<Snapshot>,
+    pub lane_pointer: Option<[f32; 2]>,
     pub edge_scroll: Option<crate::gesture::EdgeScroll>,
     pub gesture: Option<crate::gesture::Gesture>,
     pub preview: Option<crate::gesture::DragPreview>,
@@ -84,6 +85,13 @@ pub(super) struct CurveDrag {
     index: usize,
     original: [f64; 4],
     handle: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct KeyframeStatus {
+    pub editable: bool,
+    pub exact: bool,
+    pub removable: Option<i64>,
 }
 
 pub struct Segment {
@@ -173,6 +181,9 @@ impl Editor {
             .unwrap();
         match action {
             Add => {
+                if kind == EASING {
+                    obj.ensure_endpoints();
+                }
                 obj.add_effect(kind);
             }
             Remove => {
@@ -511,7 +522,7 @@ impl Editor {
         self.notice.clear();
     }
     // Keyframes target only the clicked object, even in a linked selection.
-    pub fn keyframe_status(&self, id: &str) -> Option<(bool, bool)> {
+    pub fn keyframe_status(&self, id: &str) -> Option<KeyframeStatus> {
         let at = self.timeline.playhead();
         self.project.tracks.iter().find_map(|track| {
             let o = track
@@ -523,7 +534,13 @@ impl Editor {
                 && self.edit.gesture.is_none()
                 && self.monitor.is_none()
                 && (o.start..o.end()).contains(&at);
-            Some((editable, o.key_index(at).is_ok()))
+            Some(KeyframeStatus {
+                editable,
+                exact: at == o.start || at == o.end() - 1 || o.key_index(at).is_ok(),
+                removable: o
+                    .selected_key_at(at)
+                    .filter(|&f| f != o.start && f != o.end() - 1),
+            })
         })
     }
 
@@ -531,7 +548,10 @@ impl Editor {
         let Some((_, _, Some(id))) = self.context_menu.take() else {
             return;
         };
-        if self.keyframe_status(&id) != Some((true, !add)) {
+        let Some(status) = self.keyframe_status(&id) else {
+            return;
+        };
+        if !status.editable || (add && status.exact) || (!add && status.removable.is_none()) {
             return;
         }
         let before = self.snapshot();
@@ -543,14 +563,11 @@ impl Editor {
             .flat_map(|t| &mut t.objects)
             .find(|o| o.id == id)
             .unwrap();
-        let pose = o.transform_at(at);
+        o.ensure_endpoints();
         if add {
-            o.set_keyframe(at, pose);
-        } else if let Ok(i) = o.key_index(at) {
-            o.remove_keyframe(i);
-            if o.keyframes.is_empty() {
-                pose.write_to_effects(&mut o.effects);
-            }
+            o.set_keyframe(at, o.transform_at(at));
+        } else if let Some(index) = status.removable.and_then(|f| o.key_index(f).ok()) {
+            o.remove_keyframe(index);
         }
         self.select([id].into());
         self.remember(before);

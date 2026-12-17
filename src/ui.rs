@@ -199,7 +199,8 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
         .fill(Color::srgb(0x232430))
         .border(1., Color::srgb(0x44465a))
         .on_press(|_: &mut Editor| {});
-    if let Some((editable, exists)) = keys {
+    if let Some(keys) = keys {
+        let editable = keys.editable;
         if let Some(info) = psd {
             menu = menu
                 .child(command_row(
@@ -230,14 +231,14 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
                 "add-keyframe",
                 "Add keyframe",
                 "",
-                editable && !exists,
+                editable && !keys.exact,
                 |s| s.change_keyframe(true),
             ))
             .child(command_row(
                 "delete-keyframe",
                 "Delete keyframe",
                 "",
-                editable && exists,
+                editable && keys.removable.is_some(),
                 |s| s.change_keyframe(false),
             ))
             .child(command_row(
@@ -517,16 +518,29 @@ fn timeline_corner(s: &Editor) -> El {
         .child(corner_btn("fit", "Fit", false, |s| s.fit_sequence()))
         .child(corner_btn("zoom-in", "+", false, |s| s.zoom(2.)))
 }
-fn lanes(s: &Editor, w: f32, lanes_h: f32) -> El {
+fn lanes(s: &Editor, w: f32, lanes_h: f32, kit: &Kit) -> El {
+    let cursor = s.lane_cursor();
     el().absolute(190., crate::RULER_HEIGHT)
         .size(w - 190., lanes_h)
         .key("edit-lanes")
         .focusable(true)
         .clip_soft(0.)
+        .cursor(cursor)
+        .on_pointer_move_local(move |s: &mut Editor, ev, tx| {
+            if ev.pressing {
+                return;
+            }
+            s.edit.lane_pointer = Some([ev.x, ev.y]);
+            if s.lane_cursor() == cursor {
+                tx.live_only();
+            } else {
+                tx.instant();
+            }
+        })
         .on_drag(Editor::lane_drag)
         .on_wheel(Editor::lane_wheel)
         .on_magnify(|s: &mut Editor, ev, tx| s.timeline.handle_magnify(ev, tx))
-        .child(canvas(s.overlay()).size(w - 190., lanes_h))
+        .child(canvas(s.overlay(kit.alpha(kit.c.text_base, 0.55))).size(w - 190., lanes_h))
 }
 
 fn label(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
@@ -1168,13 +1182,13 @@ fn easing_panel(s: &Editor, overlays: &mut Vec<El>) -> El {
     let Some(seg) = s.easing_segment() else {
         return body
             .child(label(
-                "Add two transform keyframes, then",
+                "Easing needs at least two frames.",
                 12.,
                 500.,
                 0xc9cadb,
             ))
             .child(label(
-                "move the playhead inside the clip.",
+                "Move the playhead inside the clip.",
                 12.,
                 500.,
                 0xc9cadb,
@@ -3364,7 +3378,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                 .child(timeline)
                 .child(track_rows(s, w, lanes_h))
                 .child(timeline_corner(s))
-                .child(lanes(s, w, lanes_h)),
+                .child(lanes(s, w, lanes_h, &kit)),
         )
         .child(footer);
     if s.project_menu && s.edit.pending.is_none() {

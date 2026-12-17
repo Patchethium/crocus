@@ -156,7 +156,7 @@ an intentional gap and an audio fade. Save, quit, reopen and export.
 
 ## Later work
 
-- [x] Transform keyframes for video, image and PSD objects with timeline indicators and matching preview and export.
+- [x] Transform keyframes for video, image and PSD objects with draggable timeline indicators and matching preview and export.
 - [x] Per-segment easing with editable cubic Bézier curves, overshoot, spring and bounce.
 - [x] Additional blend modes, shape masks and clipping masks.
 - [x] Per-object color adjustment, 3D LUT presets and FFmpeg .cube import, twist and radial deformation.
@@ -164,7 +164,7 @@ an intentional gap and an audio fade. Save, quit, reopen and export.
 - [ ] Text objects, fonts, subtitles and automatic subtitle generation.
 - [x] Layered PSD import (`ObjectKind::Psd`), independent layer-tree inspector and toggleable PSDToolKit naming rules (`!` forced on, `*` mutually exclusive groups).
 - [x] Isolated PSD inspector preview, per-layer thumbnails and transparency checkerboards.
-- [x] Step keyframes for PSD layer and group visibility with timeline markers and matching export.
+- [x] Step keyframes for PSD layer and group visibility with draggable timeline markers and matching export.
 - [x] Collapsible object effect stack with built-in Transform and PSD Layers, plus optional Blink and Easing controls.
 - [x] Procedural PSD blinking with five assignable poses, interval, speed and offset, independent of layer keys.
 - [ ] Unpack `ObjectKind::Psd` into a nested sequence (once nested sequences land) and add scripted layer manipulation.

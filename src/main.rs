@@ -95,6 +95,8 @@ struct ViewerDrag {
     before: editing::Snapshot,
     anchor: AnchorKind,
     start_transform: Transform,
+    target_transform: Transform,
+    size_offset: (f64, f64),
     start_view: (f64, f64),
     base_size: (f64, f64),
     start_angle: f64,
@@ -120,6 +122,7 @@ struct PsdInspector<'a> {
     rendered: BTreeMap<String, bool>,
     blink: Option<project::Blink>,
     keyed: bool,
+    layer_target: Option<i64>,
     animated: bool,
     inside: bool,
     unlocked: bool,
@@ -1220,6 +1223,12 @@ impl Editor {
             .or_else(|| self.active().map(|(_, o)| o.id.clone()))
     }
     fn inspector_info(&self) -> Option<(String, String, Transform, (f64, f64), (f64, f64))> {
+        self.transform_info(true)
+    }
+    fn transform_info(
+        &self,
+        for_edit: bool,
+    ) -> Option<(String, String, Transform, (f64, f64), (f64, f64))> {
         let id = self.active_inspector_id()?;
         let obj = self
             .project
@@ -1229,7 +1238,13 @@ impl Editor {
             .find(|o| o.id == id)?;
         let (sw, sh) = self.object_source_size(obj);
         let (cw, ch) = (self.project.settings.width, self.project.settings.height);
-        let t = obj.transform_at(self.timeline.playhead());
+        let at = self.timeline.playhead();
+        let frame = if for_edit {
+            obj.selected_key_at(at).unwrap_or(at)
+        } else {
+            at
+        };
+        let t = obj.transform_at(frame);
         let base = compositor::base_size(sw, sh, cw, ch, t.fit);
         let pixel = t.pixel_size(sw, sh, cw, ch);
         let name = match &obj.kind {
@@ -1306,9 +1321,10 @@ impl Editor {
         let at = self.timeline.playhead();
         self.project.tracks.iter().any(|track| {
             !track.locked
-                && track.objects.iter().any(|o| {
-                    o.id == id && (o.keyframes.is_empty() || (o.start..o.end()).contains(&at))
-                })
+                && track
+                    .objects
+                    .iter()
+                    .any(|o| o.id == id && o.selected_key_at(at).is_some())
         })
     }
     fn mutate_layer_transform(
@@ -1363,13 +1379,17 @@ impl Editor {
             };
             let preview = self.previews.get(source)?;
             let doc = preview.psd.as_deref()?;
+            let target = obj.selected_layer_key(at);
             Some(PsdInspector {
                 id: &obj.id,
                 doc,
                 source: *source,
                 generation: preview.frame_gen,
                 rules: *psd_toolkit_rules,
-                overrides: obj.psd_overrides(at)?,
+                overrides: target
+                    .map(|k| &k.overrides)
+                    .or_else(|| obj.psd_overrides(at))?,
+                layer_target: target.map(|k| k.frame),
                 rendered: doc.rendered_overrides(obj, at, self.project.settings.fps()),
                 blink: obj.blink(),
                 keyed: (obj.start..obj.end()).contains(&at)
@@ -1401,6 +1421,7 @@ impl Editor {
             return;
         }
         let id = info.id.to_owned();
+        let layer_target = info.layer_target;
         let mut overrides = info.overrides.clone();
         match edit {
             PsdEdit::Toggle(idx) => {
@@ -1427,6 +1448,14 @@ impl Editor {
         else {
             return;
         };
+        // Explicit insertion snapshots the held pose, not the following key.
+        let local = before.at - o.start;
+        let frame = if matches!(edit, PsdEdit::Key) {
+            overrides = o.psd_overrides(before.at).unwrap().clone();
+            local
+        } else {
+            layer_target.unwrap_or(local)
+        };
         let ObjectKind::Psd {
             layer_overrides,
             layer_keys,
@@ -1436,7 +1465,6 @@ impl Editor {
         else {
             return;
         };
-        let frame = before.at - o.start;
         if matches!(edit, PsdEdit::Rules) {
             *psd_toolkit_rules = !*psd_toolkit_rules;
         } else if layer_keys.is_empty() && !matches!(edit, PsdEdit::Key) {
@@ -1738,7 +1766,7 @@ impl Editor {
         vw: f32,
         vh: f32,
     ) -> Option<(Transform, (f64, f64), (f64, f64), f64, (f64, f64))> {
-        let (_, _, t, base, (pw, ph)) = self.inspector_info()?;
+        let (_, _, t, base, (pw, ph)) = self.transform_info(false)?;
         let s = vw as f64 / self.project.settings.width.max(1) as f64;
         let vcx = vw as f64 * 0.5 + t.x * s;
         let vcy = vh as f64 * 0.5 + t.y * s;
@@ -1811,7 +1839,7 @@ impl Editor {
         self.pause();
         match phase {
             Phase::Down => {
-                let Some((t, base, (vhw, vhh), _, (vcx, vcy))) =
+                let Some((t, _, (vhw, vhh), scale, (vcx, vcy))) =
                     self.viewer_transform_geometry(vw, vh)
                 else {
                     return;
@@ -1850,7 +1878,13 @@ impl Editor {
                     return;
                 };
                 let start_angle = (y as f64 - vcy).atan2(x as f64 - vcx).to_degrees();
+                // Hit-test the rendered pose, but apply the drag delta to the selected key.
+                let Some((_, _, target, base, (w, h))) = self.inspector_info() else {
+                    return;
+                };
                 self.viewer_drag = Some(ViewerDrag {
+                    target_transform: target,
+                    size_offset: (w - 2. * vhw / scale, h - 2. * vhh / scale),
                     before: self.snapshot(),
                     anchor,
                     start_transform: t,
@@ -1865,6 +1899,8 @@ impl Editor {
                 };
                 let anchor = drag.anchor;
                 let start_t = drag.start_transform;
+                let target = drag.target_transform;
+                let (dw, dh) = drag.size_offset;
                 let (svx, svy) = drag.start_view;
                 let (bw, bh) = drag.base_size;
                 let start_angle = drag.start_angle;
@@ -1880,12 +1916,12 @@ impl Editor {
 
                 self.mutate_layer_transform(false, |t, _| match anchor {
                     AnchorKind::Move => {
-                        t.x = (start_t.x + (x as f64 - svx) / s).round();
-                        t.y = (start_t.y + (y as f64 - svy) / s).round();
+                        t.x = (target.x + (x as f64 - svx) / s).round();
+                        t.y = (target.y + (y as f64 - svy) / s).round();
                     }
                     AnchorKind::Rotate => {
                         let cur_angle = (y as f64 - vcy).atan2(x as f64 - vcx).to_degrees();
-                        let mut deg = start_t.rotation + (cur_angle - start_angle);
+                        let mut deg = target.rotation + (cur_angle - start_angle);
                         while deg > 180.0 {
                             deg -= 360.0;
                         }
@@ -1898,8 +1934,8 @@ impl Editor {
                     | AnchorKind::TopRight
                     | AnchorKind::BottomRight
                     | AnchorKind::BottomLeft => {
-                        let new_w = (lx.abs() * 2.0 / s).max(16.0);
-                        let new_h = (ly.abs() * 2.0 / s).max(16.0);
+                        let new_w = (lx.abs() * 2.0 / s + dw).max(16.0);
+                        let new_h = (ly.abs() * 2.0 / s + dh).max(16.0);
                         if t.lock_aspect {
                             let ratio = (new_w / bw.max(1.0))
                                 .max(new_h / bh.max(1.0))
@@ -1912,11 +1948,11 @@ impl Editor {
                         }
                     }
                     AnchorKind::Left | AnchorKind::Right => {
-                        let new_w = (lx.abs() * 2.0 / s).max(16.0);
+                        let new_w = (lx.abs() * 2.0 / s + dw).max(16.0);
                         t.set_pixel_width(new_w.round(), bw);
                     }
                     AnchorKind::Top | AnchorKind::Bottom => {
-                        let new_h = (ly.abs() * 2.0 / s).max(16.0);
+                        let new_h = (ly.abs() * 2.0 / s + dh).max(16.0);
                         t.set_pixel_height(new_h.round(), bh);
                     }
                 });

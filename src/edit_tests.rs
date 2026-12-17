@@ -226,48 +226,52 @@ fn object_menu_animates_only_the_clicked_layer_at_the_playhead() {
     rt.click("add-keyframe");
     rt.frame(0.04);
     assert!(rt.state.project.tracks[0].objects[0].keyframes.is_empty());
-    assert_eq!(rt.state.project.tracks[1].objects[0].keyframes[0].frame, 2);
+    assert_eq!(rt.state.project.tracks[1].objects[0].keyframes[1].frame, 2);
     rt.update(|s, _| {
-        s.timeline.set_playhead(16);
+        s.timeline.set_playhead(27);
         s.mutate_layer_transform(true, |t, _| {
             t.x = 100.;
             t.opacity = 0.;
         });
-        s.timeline.set_playhead(11);
+        s.timeline.set_playhead(17);
         let t = s.inspector_info().unwrap().2;
-        assert_eq!((t.x, t.opacity), (50., 0.5));
+        assert_eq!((t.x, t.opacity), (100., 0.));
+        let preview = s.project.tracks[1].objects[0].transform_at(17);
+        assert!((preview.x - 1100. / 21.).abs() < 0.001);
     });
     rt.frame(0.05);
     click(&mut rt, 0.06);
     rt.click("add-keyframe");
     rt.frame(0.07);
-    assert_eq!(rt.state.project.tracks[1].objects[0].keyframes.len(), 3);
+    assert_eq!(rt.state.project.tracks[1].objects[0].keyframes.len(), 4);
     click(&mut rt, 0.08);
     rt.click("delete-keyframe");
     rt.frame(0.09);
-    assert_eq!(rt.state.project.tracks[1].objects[0].keyframes.len(), 2);
+    assert_eq!(rt.state.project.tracks[1].objects[0].keyframes.len(), 3);
     rt.update(|s, _| {
         s.command(Undo);
-        assert_eq!(s.project.tracks[1].objects[0].keyframes.len(), 3);
+        assert_eq!(s.project.tracks[1].objects[0].keyframes.len(), 4);
         s.command(Redo);
         let o = &s.project.tracks[1].objects[0];
-        assert_eq!(o.keyframes.len(), 2);
+        assert_eq!(o.keyframes.len(), 3);
         let id = o.id.clone();
         s.timeline.set_playhead(o.end());
-        assert_eq!(s.keyframe_status(&id), Some((false, false)));
+        let status = s.keyframe_status(&id).unwrap();
+        assert!(!status.editable && status.removable.is_none());
         s.timeline.set_playhead(6);
         s.project.tracks[1].locked = true;
-        assert_eq!(s.keyframe_status(&id), Some((false, true)));
+        let status = s.keyframe_status(&id).unwrap();
+        assert!(!status.editable && status.exact);
         s.project.tracks[1].locked = false;
-        for at in [6, 16] {
+        for at in [6, 4, 27] {
             s.timeline.set_playhead(at);
             s.context_menu = Some((0., 0., Some(id.clone())));
             s.change_keyframe(false);
         }
         let o = &s.project.tracks[1].objects[0];
-        assert!(o.keyframes.is_empty());
-        assert_eq!(o.transform_at(6).x, 100.);
-        assert_eq!(o.transform_at(16).opacity, 0.);
+        assert_eq!(o.keyframes.len(), 2);
+        assert_eq!(o.transform_at(4).x, 0.);
+        assert_eq!(o.transform_at(27).opacity, 0.);
     });
 }
 
@@ -367,7 +371,7 @@ fn easing_menu_drag_presets_undo_cancel_and_lock() {
         before.tracks[1].objects[0].keyframes[1].easing,
         Easing::LINEAR
     );
-    assert!(rt.state.inspector_info().unwrap().2.x < 45.);
+    assert!(rt.state.project.tracks[1].objects[0].transform_at(10).x < 45.);
     let [left, top, w, h] = rt.presented("bezier-curve").unwrap().0;
     let (x, y) = (
         left + 12. + (w - 24.) * 0.42,
@@ -387,7 +391,7 @@ fn easing_menu_drag_presets_undo_cancel_and_lock() {
     rt.frame(0.06);
     let after = rt.state.project.clone();
     assert_ne!(before, after);
-    assert!(rt.state.inspector_info().unwrap().2.x > 60.);
+    assert!(rt.state.project.tracks[1].objects[0].transform_at(10).x > 60.);
     rt.state.command(Undo);
     assert_eq!(rt.state.project, before);
     rt.state.command(Redo);
@@ -395,7 +399,8 @@ fn easing_menu_drag_presets_undo_cancel_and_lock() {
     rt.state.timeline.set_playhead(16);
     assert_eq!(rt.state.easing_segment().unwrap().index, 1);
     rt.state.timeline.set_playhead(24);
-    assert_eq!(rt.state.easing_segment().unwrap().index, 1);
+    let last = rt.state.easing_segment().unwrap();
+    assert_eq!((last.index, last.first, last.last), (2, 20, 23));
     rt.state.project.tracks[1].locked = true;
     rt.state.set_easing(Easing::OUT);
     assert_eq!(rt.state.easing_segment().unwrap().easing, Easing::LINEAR);
@@ -1303,7 +1308,7 @@ fn rebound_presets_and_vertical_handle_limits() {
     rt.frame(0.015);
     rt.click("easing-preset-option-ease-spring");
     rt.frame(0.02);
-    let t = rt.state.inspector_info().unwrap().2;
+    let t = rt.state.project.tracks[0].objects[0].transform_at(4);
     assert!(t.x > 130. && t.rotation > 90.);
     assert_eq!((t.scale_y, t.opacity), (0., 0.));
     assert!(Easing::Spring.progress(0.4) < 1. && Easing::Spring.progress(0.6) > 1.);
@@ -1367,7 +1372,7 @@ fn easing_effect_bypass_and_removal_keep_transform_poses() {
     assert_eq!(s.project.tracks[0].objects[0].transform_at(10), eased);
     s.edit_effect(EASING, EffectEdit::Remove);
     let obj = &s.project.tracks[0].objects[0];
-    assert_eq!(obj.keyframes.len(), 2);
+    assert_eq!(obj.keyframes.len(), 3);
     assert_eq!(obj.transform_at(10).x, 50.);
     assert!(!obj.has_curves());
     s.command(crate::editing::Action::Undo);
@@ -1432,4 +1437,203 @@ fn ordinary_effects_add_drag_undo_and_bypass() {
             .collect::<Vec<_>>(),
         [COLOR, LUT, WARP]
     );
+}
+
+#[test]
+fn drag_keyframe_previews_clamps_cancels_and_undoes() {
+    let mut s = pair();
+    s.timeline.set_px_per_frame(12.);
+    s.timeline.set_scroll_frame(0.);
+    s.timeline.set_snap_enabled(false);
+    let o = &mut s.project.tracks[1].objects[0];
+    for at in [4, 7, 12, 27] {
+        o.set_keyframe(at, crate::Transform::default());
+    }
+    let mut rt = runtime(s);
+    let [left, top, ..] = rt.presented("edit-lanes").unwrap().0;
+    let x = left + rt.state.timeline.frame_to_x(7.);
+    let y = top + crate::LANE_HEIGHT + 12.;
+    let before = rt.state.project.clone();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 48., y - 20.);
+    rt.frame(0.01);
+    assert!(rt.state.edit.preview.is_some());
+    assert_eq!(rt.state.project, before);
+    rt.cancel_pointer();
+    rt.frame(0.02);
+    assert!(rt.state.edit.preview.is_none());
+    let stem_y = top + 2. * crate::LANE_HEIGHT - 10.;
+    rt.pointer_down(x, stem_y);
+    rt.pointer_move(x + 120., stem_y);
+    rt.pointer_up(x + 120., stem_y);
+    rt.frame(0.04);
+    let mut after = before.clone();
+    after.tracks[1].objects[0].keyframes[1].frame = 7;
+    assert_eq!(rt.state.project, after);
+    rt.state.command(Undo);
+    assert_eq!(rt.state.project, before);
+    rt.state.project.tracks[1].locked = true;
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 48., y);
+    rt.pointer_up(x + 48., y);
+    rt.frame(0.06);
+    assert_eq!(rt.state.project.tracks[1].objects, before.tracks[1].objects);
+}
+
+#[test]
+fn drag_layer_key_independently_of_transform() {
+    let mut s = pair();
+    s.timeline.set_px_per_frame(12.);
+    s.timeline.set_scroll_frame(0.);
+    s.timeline.set_snap_enabled(false);
+    let o = &mut s.project.tracks[0].objects[0];
+    o.set_keyframe(6, crate::Transform::default());
+    let ObjectKind::Video(p) = &o.kind else {
+        panic!()
+    };
+    o.kind = ObjectKind::Psd {
+        source: p.source,
+        psd_toolkit_rules: true,
+        layer_overrides: Default::default(),
+        layer_keys: vec![crate::project::LayerKey {
+            frame: 6,
+            overrides: [("eye".into(), false)].into(),
+        }],
+    };
+    let mut rt = runtime(s);
+    let [left, top, ..] = rt.presented("edit-lanes").unwrap().0;
+    let x = left + rt.state.timeline.frame_to_x(6.);
+    let y = top + crate::LANE_HEIGHT - 4.;
+    let mut after = rt.state.project.clone();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 300., y);
+    rt.pointer_up(x + 300., y);
+    rt.frame(0.02);
+    let ObjectKind::Psd { layer_keys, .. } = &mut after.tracks[0].objects[0].kind else {
+        panic!()
+    };
+    layer_keys[0].frame = 23;
+    assert_eq!(rt.state.project, after);
+}
+
+#[test]
+fn lane_resize_cursor_follows_editable_handles() {
+    use rune::Cursor;
+    let mut s = pair();
+    s.timeline.set_px_per_frame(12.);
+    s.timeline.set_scroll_frame(0.);
+    let o = &mut s.project.tracks[0].objects[0];
+    o.set_keyframe(6, crate::Transform::default());
+    let mut rt = runtime(s);
+    let [left, top, ..] = rt.presented("edit-lanes").unwrap().0;
+    let x = left + rt.state.timeline.frame_to_x(6.);
+    let end = left + rt.state.timeline.frame_to_x(24.);
+    let y = top + crate::LANE_HEIGHT * 0.5;
+    let mut time = 0.;
+    let mut check = |rt: &mut Runtime<Editor>, x, y, expected| {
+        rt.pointer_move(x, y);
+        time += 0.02;
+        rt.frame(time);
+        assert_eq!(rt.cursor(), expected, "at {x}, {y}");
+    };
+    check(&mut rt, x + 5., y, Cursor::Default);
+    check(&mut rt, x, top + 4., Cursor::Default);
+    check(&mut rt, x + 2., y, Cursor::ResizeEw);
+    check(&mut rt, x, top + 26., Cursor::ResizeEw);
+    check(&mut rt, x, top + 33., Cursor::Default);
+    check(&mut rt, left + 2., y, Cursor::ResizeEw);
+    check(&mut rt, end - 2., y, Cursor::ResizeEw);
+    check(&mut rt, end + 16., y, Cursor::Default);
+    rt.state.project.tracks[1].locked = true;
+    check(&mut rt, left + 2., y, Cursor::Default);
+    check(&mut rt, x, top + 10., Cursor::ResizeEw);
+    rt.state.project.tracks[0].locked = true;
+    check(&mut rt, x + 1., top + 10., Cursor::Default);
+}
+
+#[test]
+fn selection_targets_nearest_visible_key_including_endpoints() {
+    let mut s = pair();
+    let o = &mut s.project.tracks[1].objects[0];
+    let id = o.id.clone();
+    for at in [4, 6, 16, 20, 27, 28] {
+        o.set_keyframe(
+            at,
+            crate::Transform {
+                x: at as f64,
+                ..Default::default()
+            },
+        );
+    }
+    for (at, target) in [
+        (3, None),
+        (4, Some(4)),
+        (5, Some(6)),
+        (6, Some(6)),
+        (7, Some(6)),
+        (11, Some(16)),
+        (15, Some(16)),
+        (17, Some(16)),
+        (21, Some(20)),
+        (25, Some(27)),
+        (27, Some(27)),
+        (28, None),
+    ] {
+        assert_eq!(o.selected_key_at(at), target);
+    }
+    s.select([id.clone()].into());
+    s.timeline.set_playhead(7);
+    let before = s.project.clone();
+    s.mutate_layer_transform(true, |t, _| t.y = 42.);
+    let mut expected = before.clone();
+    expected.tracks[1].objects[0].keyframes[1].transform.y = 42.;
+    assert_eq!(s.project, expected);
+    s.command(Undo);
+    assert_eq!(s.project, before);
+    let w = s.project.settings.width as f32;
+    let h = s.project.settings.height as f32;
+    let (_, _, _, _, (x, y)) = s.viewer_transform_geometry(w, h).unwrap();
+    let mut tx = rune::Tx::default();
+    s.viewer_drag_at(w, h, rune::Phase::Down, x as f32, y as f32, &mut tx);
+    s.viewer_drag_at(w, h, rune::Phase::Up, x as f32 + 12., y as f32, &mut tx);
+    let keys = &s.project.tracks[1].objects[0].keyframes;
+    assert_eq!(keys[1].transform.x, 18.);
+    s.command(Undo);
+    assert_eq!(s.project, before);
+    s.context_menu = Some((0., 0., Some(id)));
+    s.change_keyframe(false);
+    let o = &s.project.tracks[1].objects[0];
+    assert_eq!(o.keyframes.len(), 5);
+    assert_eq!(o.keyframes[1].frame, 12);
+    assert_eq!(s.timeline.playhead(), 7);
+}
+
+#[test]
+fn implicit_endpoints_are_editable_pinned_and_coincide_on_one_frame() {
+    let mut s = pair();
+    let o = &mut s.project.tracks[1].objects[0];
+    assert_eq!(o.selected_key_at(8), Some(4));
+    assert_eq!(o.selected_key_at(22), Some(27));
+    let id = o.id.clone();
+    s.select([id.clone()].into());
+    s.timeline.set_playhead(22);
+    let before = s.project.clone();
+    s.mutate_layer_transform(true, |t, _| t.x = 230.);
+    let o = &s.project.tracks[1].objects[0];
+    assert_eq!(o.keyframes.len(), 2);
+    assert_eq!(o.transform_at(4).x, 0.);
+    assert_eq!(o.transform_at(27).x, 230.);
+    assert!((o.transform_at(14).x - 100.).abs() < 0.001);
+    for at in [4, 27] {
+        s.timeline.set_playhead(at);
+        let status = s.keyframe_status(&id).unwrap();
+        assert!(status.exact && status.removable.is_none());
+    }
+    s.command(Undo);
+    assert_eq!(s.project, before);
+    let o = &mut s.project.tracks[1].objects[0];
+    o.duration = 1;
+    o.ensure_endpoints();
+    assert_eq!(o.keyframes.len(), 1);
+    assert_eq!(o.selected_key_at(4), Some(4));
 }
