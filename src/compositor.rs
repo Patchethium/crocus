@@ -1,43 +1,27 @@
-//! Still image decoding (PNG/JPEG with alpha) and shared multi-layer compositing
-//! with lazily cached mipmap downscaling.
+//! Still image decoding (PNG/JPEG with alpha) and shared multi-layer GPU compositing
+//! built on Rune's `wgpu` backend using a ping-pong offscreen canvas.
 use crate::project::Effect;
 use ffmpeg_next as ff;
-use rune::TextEdit;
+use rune::{
+    render::{EffectSite, Gpu},
+    wgpu, TextEdit,
+};
 use serde_json::json;
-use std::{collections::BTreeMap, path::Path, sync::OnceLock};
+#[cfg(test)]
+use std::sync::{Mutex, OnceLock};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    num::NonZeroU64,
+    path::Path,
+    sync::mpsc,
+};
 
 pub const TRANSFORM_EFFECT: &str = "crocus.transform";
 pub const OPACITY_EFFECT: &str = "crocus.opacity";
+/// `El::effect` slot tag used for the main composite preview viewport.
+pub const VIEWPORT_EFFECT_MARK: u32 = 1;
 
-#[derive(Clone, Debug)]
-struct MipLevel {
-    width: u32,
-    height: u32,
-    /// Tightly packed BGRA8 pixels (`width * height * 4` bytes), straight alpha.
-    bgra: Vec<u8>,
-}
-
-/// Lazily populated mipmap pyramid cache derived from an `ImageFrame`.
-#[derive(Default, Debug)]
-struct MipCache(OnceLock<Vec<MipLevel>>);
-
-impl Clone for MipCache {
-    fn clone(&self) -> Self {
-        let cell = OnceLock::new();
-        if let Some(levels) = self.0.get() {
-            let _ = cell.set(levels.clone());
-        }
-        Self(cell)
-    }
-}
-
-impl PartialEq for MipCache {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for MipCache {}
+const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageFrame {
@@ -45,7 +29,15 @@ pub struct ImageFrame {
     pub height: u32,
     /// Tightly packed BGRA8 pixels (`width * height * 4` bytes), straight alpha.
     pub bgra: Vec<u8>,
-    mips: MipCache,
+}
+
+/// Input layer submitted to [`GpuCompositor::render`] in back-to-front order.
+#[derive(Clone, Copy)]
+pub struct LayerInput<'a> {
+    /// Optional `(source_id, frame_generation)` key for reusing uploaded GPU textures and mipmaps.
+    pub key: Option<(u64, u64)>,
+    pub frame: &'a ImageFrame,
+    pub transform: Transform,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -403,465 +395,1155 @@ pub fn rgb_to_bgra_into(frame: &crate::video::Frame<'_>, dst: &mut Vec<u8>) {
     unsafe { dst.set_len(len) };
 }
 
-/// Composites `layers` in back-to-front order onto an opaque black BGRA canvas.
-/// Shared by both interactive preview and video export.
+const COMPOSITOR_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) idx: u32) -> VsOut {
+    let p = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    )[idx];
+    return VsOut(vec4<f32>(p, 0.0, 1.0), vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5));
+}
+
+struct MipParams {
+    src_size: vec2<u32>,
+    dst_size: vec2<u32>,
+}
+
+@group(0) @binding(0) var mip_src: texture_2d<f32>;
+@group(1) @binding(0) var<uniform> mip_u: MipParams;
+
+// Returns up to three (index, normalized_weight) taps for exact box downsampling
+// from src_len to dst_len = max(src_len / 2, 1).
+fn axis_taps(dst_i: u32, src_len: u32, dst_len: u32) -> mat3x2<f32> {
+    if src_len == 1u {
+        return mat3x2<f32>(vec2<f32>(0.0, 1.0), vec2<f32>(0.0, 0.0), vec2<f32>(0.0, 0.0));
+    } else if (src_len & 1u) == 0u {
+        let b = f32(dst_i * 2u);
+        return mat3x2<f32>(vec2<f32>(b, 0.5), vec2<f32>(b + 1.0, 0.5), vec2<f32>(0.0, 0.0));
+    } else {
+        let b = f32(dst_i * 2u);
+        let inv = 1.0 / f32(src_len);
+        let w0 = f32(dst_len - dst_i) * inv;
+        let w1 = f32(dst_len) * inv;
+        let w2 = f32(dst_i + 1u) * inv;
+        return mat3x2<f32>(vec2<f32>(b, w0), vec2<f32>(b + 1.0, w1), vec2<f32>(b + 2.0, w2));
+    }
+}
+
+@fragment
+fn fs_mip(in: VsOut) -> @location(0) vec4<f32> {
+    let ox = u32(in.pos.x);
+    let oy = u32(in.pos.y);
+    let xt = axis_taps(ox, mip_u.src_size.x, mip_u.dst_size.x);
+    let yt = axis_taps(oy, mip_u.src_size.y, mip_u.dst_size.y);
+    var sum_rgb = vec3<f32>(0.0);
+    var sum_a = 0.0;
+    var sum_w = 0.0;
+    for (var iy = 0; iy < 3; iy = iy + 1) {
+        let wy = yt[iy].y;
+        if wy <= 0.0 {
+            continue;
+        }
+        let sy = i32(yt[iy].x);
+        for (var ix = 0; ix < 3; ix = ix + 1) {
+            let wx = xt[ix].y;
+            if wx <= 0.0 {
+                continue;
+            }
+            let sx = i32(xt[ix].x);
+            let w = wx * wy;
+            let c = textureLoad(mip_src, vec2<i32>(sx, sy), 0);
+            // Weight straight-alpha RGB by alpha to avoid dark fringes around transparent edges.
+            let wa = w * c.a;
+            sum_rgb += c.rgb * wa;
+            sum_a += wa;
+            sum_w += w;
+        }
+    }
+    if sum_a > 0.0 {
+        return vec4<f32>(sum_rgb / sum_a, sum_a / sum_w);
+    }
+    return vec4<f32>(0.0);
+}
+
+struct LayerParams {
+    center: vec2<f32>,
+    inv_extent: vec2<f32>,
+    rot: vec2<f32>,
+    opacity: f32,
+    lod: f32,
+}
+
+@group(0) @binding(0) var dst_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_smp: sampler;
+@group(1) @binding(0) var<uniform> layer_u: LayerParams;
+
+@fragment
+fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
+    let dst = textureLoad(dst_tex, vec2<i32>(in.pos.xy), 0);
+    let d = in.pos.xy - layer_u.center;
+    let lx = d.x * layer_u.rot.x + d.y * layer_u.rot.y;
+    let ly = -d.x * layer_u.rot.y + d.y * layer_u.rot.x;
+    let src_uv = vec2<f32>(lx, ly) * layer_u.inv_extent + vec2<f32>(0.5);
+    if src_uv.x < 0.0 || src_uv.x >= 1.0 || src_uv.y < 0.0 || src_uv.y >= 1.0 {
+        return dst;
+    }
+    let src = textureSampleLevel(src_tex, src_smp, src_uv, layer_u.lod);
+    let a = clamp(src.a * layer_u.opacity, 0.0, 1.0);
+    return vec4<f32>(mix(dst.rgb, src.rgb, a), 1.0);
+}
+
+struct BlitParams {
+    slot_origin: vec2<f32>,
+    slot_size: vec2<f32>,
+    target_size: vec2<f32>,
+    srgb_blend: f32,
+    _pad: f32,
+}
+
+@group(0) @binding(0) var blit_tex: texture_2d<f32>;
+@group(0) @binding(1) var blit_smp: sampler;
+@group(0) @binding(2) var<uniform> blit_u: BlitParams;
+
+@vertex
+fn vs_blit(@builtin(vertex_index) idx: u32) -> VsOut {
+    let uv = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    )[idx];
+    let px = blit_u.slot_origin + uv * blit_u.slot_size;
+    let ndc = vec2<f32>(
+        (px.x / blit_u.target_size.x) * 2.0 - 1.0,
+        1.0 - (px.y / blit_u.target_size.y) * 2.0,
+    );
+    return VsOut(vec4<f32>(ndc, 0.0, 1.0), uv);
+}
+
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+@fragment
+fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
+    let col = textureSample(blit_tex, blit_smp, in.uv);
+    if blit_u.srgb_blend > 0.5 {
+        return vec4<f32>(col.rgb, 1.0);
+    }
+    return vec4<f32>(
+        srgb_to_linear_ch(col.r),
+        srgb_to_linear_ch(col.g),
+        srgb_to_linear_ch(col.b),
+        1.0,
+    );
+}
+"#;
+
+const MIP_UNIFORM_SIZE: usize = 16;
+const LAYER_UNIFORM_SIZE: usize = 32;
+const BLIT_UNIFORM_SIZE: usize = 32;
+
+fn align_up(value: usize, align: usize) -> usize {
+    let mask = align.max(1) - 1;
+    (value + mask) & !mask
+}
+
+/// Dynamic-offset uniform buffer reused across passes within a single command encoder.
+struct UniformPool {
+    label: &'static str,
+    stride: usize,
+    entry_size: NonZeroU64,
+    capacity: usize,
+    layout: wgpu::BindGroupLayout,
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    scratch: Vec<u8>,
+}
+
+impl UniformPool {
+    fn new(device: &wgpu::Device, label: &'static str, entry_size: usize, initial: usize) -> Self {
+        let align = device.limits().min_uniform_buffer_offset_alignment as usize;
+        let stride = align_up(entry_size, align);
+        let nz = NonZeroU64::new(entry_size as u64).expect("uniform entry size must be non-zero");
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: Some(nz),
+                },
+                count: None,
+            }],
+        });
+        let capacity = initial.max(1);
+        let (buffer, bind_group) = Self::alloc(device, label, &layout, stride, nz, capacity);
+        Self {
+            label,
+            stride,
+            entry_size: nz,
+            capacity,
+            layout,
+            buffer,
+            bind_group,
+            scratch: Vec::new(),
+        }
+    }
+
+    fn alloc(
+        device: &wgpu::Device,
+        label: &'static str,
+        layout: &wgpu::BindGroupLayout,
+        stride: usize,
+        entry_size: NonZeroU64,
+        capacity: usize,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (capacity * stride) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: Some(entry_size),
+                }),
+            }],
+        });
+        (buffer, bind_group)
+    }
+
+    fn clear(&mut self) {
+        self.scratch.clear();
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> u32 {
+        let offset = self.scratch.len();
+        self.scratch.extend_from_slice(bytes);
+        self.scratch.resize(offset + self.stride, 0);
+        offset as u32
+    }
+
+    fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.scratch.is_empty() {
+            return;
+        }
+        let needed = self.scratch.len() / self.stride;
+        if needed > self.capacity {
+            self.capacity = needed.next_power_of_two();
+            let (buffer, bind_group) = Self::alloc(
+                device,
+                self.label,
+                &self.layout,
+                self.stride,
+                self.entry_size,
+                self.capacity,
+            );
+            self.buffer = buffer;
+            self.bind_group = bind_group;
+        }
+        queue.write_buffer(&self.buffer, 0, &self.scratch);
+    }
+}
+
+struct CanvasTex {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl CanvasTex {
+    fn new(device: &wgpu::Device, label: &str, width: u32, height: u32) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: CANVAS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Self { texture, view }
+    }
+}
+
+/// Pair of offscreen textures swapped after each composited layer.
+struct PingPong {
+    width: u32,
+    height: u32,
+    tex: [CanvasTex; 2],
+    active: usize,
+}
+
+impl PingPong {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            tex: [
+                CanvasTex::new(device, "crocus-canvas-a", width, height),
+                CanvasTex::new(device, "crocus-canvas-b", width, height),
+            ],
+            active: 0,
+        }
+    }
+
+    fn read(&self) -> &CanvasTex {
+        &self.tex[self.active]
+    }
+
+    fn write(&self) -> &CanvasTex {
+        &self.tex[1 - self.active]
+    }
+
+    fn swap(&mut self) {
+        self.active = 1 - self.active;
+    }
+}
+
+struct CachedSource {
+    generation: u64,
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    texture: wgpu::Texture,
+    full_view: wgpu::TextureView,
+    mip_views: Vec<wgpu::TextureView>,
+}
+
+impl CachedSource {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let mip_count = width.max(height).ilog2() + 1;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("crocus-source"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: CANVAS_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let full_view = texture.create_view(&Default::default());
+        let mip_views = (0..mip_count)
+            .map(|level| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: level,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        Self {
+            generation: 0,
+            width,
+            height,
+            mip_count,
+            texture,
+            full_view,
+            mip_views,
+        }
+    }
+}
+
+struct PendingMip {
+    slot: u64,
+    src_level: usize,
+    dst_level: usize,
+    offset: u32,
+}
+
+struct PendingLayer {
+    slot: u64,
+    offset: u32,
+}
+
+/// GPU multi-layer compositor backed by a `wgpu` ping-pong canvas and mipmapped source cache.
+pub struct GpuCompositor {
+    shader: wgpu::ShaderModule,
+    mip_tex_layout: wgpu::BindGroupLayout,
+    mip_pipeline: wgpu::RenderPipeline,
+    mip_pool: UniformPool,
+    comp_tex_layout: wgpu::BindGroupLayout,
+    comp_pipeline: wgpu::RenderPipeline,
+    layer_pool: UniformPool,
+    blit_layout: wgpu::BindGroupLayout,
+    blit_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    blit_buffer: wgpu::Buffer,
+    src_sampler: wgpu::Sampler,
+    blit_sampler: wgpu::Sampler,
+    ping_pong: Option<PingPong>,
+    sources: HashMap<u64, CachedSource>,
+    transient_gen: u64,
+}
+
+impl GpuCompositor {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("crocus-compositor"),
+            source: wgpu::ShaderSource::Wgsl(COMPOSITOR_WGSL.into()),
+        });
+
+        let mip_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("crocus-mip-tex"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let mip_pool = UniformPool::new(device, "crocus-mip-u", MIP_UNIFORM_SIZE, 16);
+        let mip_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("crocus-mip-layout"),
+            bind_group_layouts: &[Some(&mip_tex_layout), Some(&mip_pool.layout)],
+            immediate_size: 0,
+        });
+        let mip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("crocus-mip-pipeline"),
+            layout: Some(&mip_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mip"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: CANVAS_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let comp_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("crocus-comp-tex"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layer_pool = UniformPool::new(device, "crocus-layer-u", LAYER_UNIFORM_SIZE, 8);
+        let comp_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("crocus-comp-layout"),
+            bind_group_layouts: &[Some(&comp_tex_layout), Some(&layer_pool.layout)],
+            immediate_size: 0,
+        });
+        let comp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("crocus-comp-pipeline"),
+            layout: Some(&comp_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_composite"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: CANVAS_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("crocus-blit-bg"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(BLIT_UNIFORM_SIZE as u64),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let blit_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("crocus-blit-u"),
+            size: BLIT_UNIFORM_SIZE as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let src_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("crocus-src-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("crocus-blit-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        Self {
+            shader,
+            mip_tex_layout,
+            mip_pipeline,
+            mip_pool,
+            comp_tex_layout,
+            comp_pipeline,
+            layer_pool,
+            blit_layout,
+            blit_pipelines: HashMap::new(),
+            blit_buffer,
+            src_sampler,
+            blit_sampler,
+            ping_pong: None,
+            sources: HashMap::new(),
+            transient_gen: 0,
+        }
+    }
+
+    /// Drops cached source textures whose `source_id` is not in `keep`.
+    pub fn retain_sources(&mut self, keep: &HashSet<u64>) {
+        self.sources.retain(|id, _| keep.contains(id));
+    }
+
+    /// Encodes all mipmap updates and ping-pong compositing passes into `encoder`.
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        canvas_w: u32,
+        canvas_h: u32,
+        layers: &[LayerInput<'_>],
+    ) {
+        let cw = canvas_w.max(1);
+        let ch = canvas_h.max(1);
+        if self
+            .ping_pong
+            .as_ref()
+            .is_none_or(|pp| pp.width != cw || pp.height != ch)
+        {
+            self.ping_pong = Some(PingPong::new(device, cw, ch));
+        }
+        let cw_f = cw as f64;
+        let ch_f = ch as f64;
+
+        self.transient_gen = self.transient_gen.wrapping_add(1).max(1);
+        let mut transient_idx = 0u64;
+        let mut seen_this_frame: HashMap<u64, u64> = HashMap::new();
+        let mut pending_mips = Vec::new();
+        let mut pending_layers = Vec::new();
+        self.mip_pool.clear();
+        self.layer_pool.clear();
+
+        for layer in layers {
+            let src = layer.frame;
+            let t = layer.transform;
+            if src.width == 0
+                || src.height == 0
+                || t.scale_x <= 0.0
+                || t.scale_y <= 0.0
+                || t.opacity <= 0.0
+            {
+                continue;
+            }
+            let sw_f = src.width as f64;
+            let sh_f = src.height as f64;
+            let base = match t.fit {
+                FitMode::Fit => (cw_f / sw_f).min(ch_f / sh_f),
+                FitMode::Fill => (cw_f / sw_f).max(ch_f / sh_f),
+            };
+            let scale_x = base * t.scale_x;
+            let scale_y = base * t.scale_y;
+            if scale_x <= 0.0 || scale_y <= 0.0 {
+                continue;
+            }
+
+            let (slot, generation) = match layer.key {
+                Some((id, gen)) if seen_this_frame.get(&id).is_none_or(|&prev| prev == gen) => {
+                    seen_this_frame.insert(id, gen);
+                    (id, gen)
+                }
+                _ => {
+                    let id = u64::MAX - transient_idx;
+                    transient_idx += 1;
+                    (id, self.transient_gen)
+                }
+            };
+
+            let needs_upload = self.sources.get(&slot).is_none_or(|entry| {
+                entry.generation != generation
+                    || entry.width != src.width
+                    || entry.height != src.height
+            });
+            let mip_count = if needs_upload {
+                let realloc = self
+                    .sources
+                    .get(&slot)
+                    .is_none_or(|e| e.width != src.width || e.height != src.height);
+                if realloc {
+                    self.sources
+                        .insert(slot, CachedSource::new(device, src.width, src.height));
+                }
+                let entry = self.sources.get_mut(&slot).unwrap();
+                entry.generation = generation;
+                queue.write_texture(
+                    entry.texture.as_image_copy(),
+                    &src.bgra[..(src.width as usize * src.height as usize * 4)],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(src.width * 4),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width: src.width,
+                        height: src.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let mut mw = src.width;
+                let mut mh = src.height;
+                for level in 1..entry.mip_count {
+                    let nw = (mw / 2).max(1);
+                    let nh = (mh / 2).max(1);
+                    let mut bytes = [0u8; MIP_UNIFORM_SIZE];
+                    bytes[0..4].copy_from_slice(&mw.to_le_bytes());
+                    bytes[4..8].copy_from_slice(&mh.to_le_bytes());
+                    bytes[8..12].copy_from_slice(&nw.to_le_bytes());
+                    bytes[12..16].copy_from_slice(&nh.to_le_bytes());
+                    let offset = self.mip_pool.push(&bytes);
+                    pending_mips.push(PendingMip {
+                        slot,
+                        src_level: (level - 1) as usize,
+                        dst_level: level as usize,
+                        offset,
+                    });
+                    mw = nw;
+                    mh = nh;
+                }
+                entry.mip_count
+            } else {
+                self.sources[&slot].mip_count
+            };
+
+            let min_scale = scale_x.min(scale_y);
+            let lod = if min_scale <= 0.5 && mip_count > 1 {
+                ((1.0 / min_scale).log2().floor() as f32).clamp(0.0, (mip_count - 1) as f32)
+            } else {
+                0.0
+            };
+            let cx = (cw_f * 0.5 + t.x) as f32;
+            let cy = (ch_f * 0.5 + t.y) as f32;
+            let inv_ext_x = (1.0 / (sw_f * scale_x)) as f32;
+            let inv_ext_y = (1.0 / (sh_f * scale_y)) as f32;
+            let (sin_r, cos_r) = t.rotation.to_radians().sin_cos();
+            let opacity = t.opacity.clamp(0.0, 1.0) as f32;
+            let mut bytes = [0u8; LAYER_UNIFORM_SIZE];
+            for (i, val) in [
+                cx,
+                cy,
+                inv_ext_x,
+                inv_ext_y,
+                cos_r as f32,
+                sin_r as f32,
+                opacity,
+                lod,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+            }
+            let offset = self.layer_pool.push(&bytes);
+            pending_layers.push(PendingLayer { slot, offset });
+        }
+
+        // Flush dynamic uniform buffers once before recording render passes.
+        self.mip_pool.flush(device, queue);
+        self.layer_pool.flush(device, queue);
+
+        for mip in pending_mips {
+            let entry = &self.sources[&mip.slot];
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("crocus-mip-bg"),
+                layout: &self.mip_tex_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&entry.mip_views[mip.src_level]),
+                }],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("crocus-mip-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &entry.mip_views[mip.dst_level],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.mip_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(1, &self.mip_pool.bind_group, &[mip.offset]);
+            pass.draw(0..3, 0..1);
+        }
+
+        let pp = self.ping_pong.as_mut().unwrap();
+        pp.active = 0;
+        {
+            let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("crocus-canvas-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &pp.read().view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+
+        for item in pending_layers {
+            let src_entry = &self.sources[&item.slot];
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("crocus-comp-bg"),
+                layout: &self.comp_tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&pp.read().view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&src_entry.full_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.src_sampler),
+                    },
+                ],
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("crocus-comp-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &pp.write().view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::DontCare(unsafe {
+                                wgpu::LoadOpDontCare::enabled()
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.comp_pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.set_bind_group(1, &self.layer_pool.bind_group, &[item.offset]);
+                pass.draw(0..3, 0..1);
+            }
+            pp.swap();
+        }
+    }
+
+    /// Blits the active ping-pong canvas into a Rune `El::effect` render pass.
+    pub fn blit_to_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        site: &EffectSite<'_>,
+    ) {
+        let Some(pp) = self.ping_pong.as_ref() else {
+            return;
+        };
+        let r = site.instance.rect;
+        if r[2] <= 0.0
+            || r[3] <= 0.0
+            || site.size[0] == 0
+            || site.size[1] == 0
+            || site.scissor[2] == 0
+            || site.scissor[3] == 0
+        {
+            return;
+        }
+        let blit_pipeline = self.blit_pipelines.entry(site.format).or_insert_with(|| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("crocus-blit-layout"),
+                bind_group_layouts: &[Some(&self.blit_layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("crocus-blit-pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some("vs_blit"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader,
+                    entry_point: Some("fs_blit"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: site.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+
+        let mut bytes = [0u8; BLIT_UNIFORM_SIZE];
+        for (i, val) in [
+            r[0] - site.origin[0],
+            r[1] - site.origin[1],
+            r[2],
+            r[3],
+            site.size[0] as f32,
+            site.size[1] as f32,
+            if site.srgb_blend { 1.0 } else { 0.0 },
+            0.0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        queue.write_buffer(&self.blit_buffer, 0, &bytes);
+
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("crocus-blit-bind"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&pp.read().view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.blit_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        pass.set_viewport(0.0, 0.0, site.size[0] as f32, site.size[1] as f32, 0.0, 1.0);
+        pass.set_scissor_rect(
+            site.scissor[0],
+            site.scissor[1],
+            site.scissor[2],
+            site.scissor[3],
+        );
+        pass.set_pipeline(blit_pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..6, 0..1);
+    }
+
+    fn output_texture(&self) -> Option<&wgpu::Texture> {
+        self.ping_pong.as_ref().map(|pp| &pp.read().texture)
+    }
+}
+
+struct ReadbackBuffer {
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+    buffer: wgpu::Buffer,
+}
+
+impl ReadbackBuffer {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let bytes_per_row = align_up(width as usize * 4, align) as u32;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("crocus-readback"),
+            size: bytes_per_row as u64 * height as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            width,
+            height,
+            bytes_per_row,
+            buffer,
+        }
+    }
+}
+
+/// Standalone headless GPU compositor for MP4 export and deterministic tests.
+pub struct HeadlessCompositor {
+    gpu: Gpu,
+    compositor: GpuCompositor,
+    readback: Option<ReadbackBuffer>,
+}
+
+impl HeadlessCompositor {
+    pub fn new() -> Result<Self, String> {
+        let gpu = Gpu::try_new(Gpu::instance(), None)
+            .map_err(|e| format!("Could not initialize GPU compositor: {e}"))?;
+        let compositor = GpuCompositor::new(&gpu.device);
+        Ok(Self {
+            gpu,
+            compositor,
+            readback: None,
+        })
+    }
+
+    /// Renders `layers` on the GPU and reads tightly packed BGRA8 pixels into `dst`.
+    pub fn render_bgra(
+        &mut self,
+        canvas_w: u32,
+        canvas_h: u32,
+        layers: &[LayerInput<'_>],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let cw = canvas_w.max(1);
+        let ch = canvas_h.max(1);
+        let max_dim = self.gpu.device.limits().max_texture_dimension_2d;
+        if cw > max_dim || ch > max_dim {
+            return Err(format!(
+                "Canvas size {cw}x{ch} exceeds GPU maximum texture size {max_dim}."
+            ));
+        }
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("crocus-export-encoder"),
+            });
+        self.compositor.render(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &mut encoder,
+            cw,
+            ch,
+            layers,
+        );
+        if self
+            .readback
+            .as_ref()
+            .is_none_or(|rb| rb.width != cw || rb.height != ch)
+        {
+            self.readback = Some(ReadbackBuffer::new(&self.gpu.device, cw, ch));
+        }
+        let rb = self.readback.as_ref().unwrap();
+        let tex = self
+            .compositor
+            .output_texture()
+            .ok_or_else(|| "GPU compositor produced no output texture.".to_owned())?;
+        encoder.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rb.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(rb.bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: cw,
+                height: ch,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.gpu.queue.submit([encoder.finish()]);
+
+        let slice = rb.buffer.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.gpu
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("GPU readback poll failed: {e}"))?;
+        rx.recv()
+            .map_err(|_| "GPU readback channel closed.".to_owned())?
+            .map_err(|e| format!("GPU readback map failed: {e}"))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("GPU readback map range failed: {e}"))?;
+        let row_bytes = cw as usize * 4;
+        let stride = rb.bytes_per_row as usize;
+        dst.clear();
+        dst.reserve(row_bytes * ch as usize);
+        for y in 0..ch as usize {
+            let start = y * stride;
+            dst.extend_from_slice(&mapped[start..start + row_bytes]);
+        }
+        drop(mapped);
+        rb.buffer.unmap();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn shared_headless() -> &'static Mutex<HeadlessCompositor> {
+    static SHARED: OnceLock<Mutex<HeadlessCompositor>> = OnceLock::new();
+    SHARED.get_or_init(|| {
+        Mutex::new(HeadlessCompositor::new().expect("GPU compositor unavailable for tests"))
+    })
+}
+
+/// Composites `layers` in back-to-front order onto an opaque black BGRA canvas using the GPU.
+#[cfg(test)]
 pub fn composite(canvas_w: u32, canvas_h: u32, layers: &[(&ImageFrame, Transform)]) -> Vec<u8> {
     let mut dst = Vec::new();
     composite_into(canvas_w, canvas_h, layers, &mut dst);
     dst
 }
 
-/// Composites into `dst`, reusing its allocation. The output is opaque black where no layer
-/// covers the canvas.
+/// Composites into `dst` using the GPU, reusing its allocation.
+#[cfg(test)]
 pub fn composite_into(
     canvas_w: u32,
     canvas_h: u32,
     layers: &[(&ImageFrame, Transform)],
     dst: &mut Vec<u8>,
 ) {
-    let cw = canvas_w as usize;
-    let ch = canvas_h as usize;
-    let len = cw * ch * 4;
-    if layers.len() == 1 {
-        let (src, transform) = layers[0];
-        if identity_canvas_transform(canvas_w, canvas_h, src.width, src.height, transform)
-            && src.bgra.chunks_exact(4).all(|p| p[3] == 255)
-        {
-            dst.clear();
-            dst.extend_from_slice(&src.bgra);
-            return;
-        }
-    }
-    dst.clear();
-    dst.resize(len, 0);
-    for px in dst.chunks_exact_mut(4) {
-        px[3] = 255;
-    }
-    let cw_f = canvas_w as f64;
-    let ch_f = canvas_h as f64;
-
-    for &(src, transform) in layers {
-        if src.width == 0
-            || src.height == 0
-            || transform.scale_x <= 0.0
-            || transform.scale_y <= 0.0
-            || transform.opacity <= 0.0
-        {
-            continue;
-        }
-        let sw_f = src.width as f64;
-        let sh_f = src.height as f64;
-        let base = match transform.fit {
-            FitMode::Fit => (cw_f / sw_f).min(ch_f / sh_f),
-            FitMode::Fill => (cw_f / sw_f).max(ch_f / sh_f),
-        };
-        let scale_x = base * transform.scale_x;
-        let scale_y = base * transform.scale_y;
-        if scale_x <= 0.0 || scale_y <= 0.0 {
-            continue;
-        }
-
-        let cx = cw_f * 0.5 + transform.x;
-        let cy = ch_f * 0.5 + transform.y;
-        let rad = transform.rotation.to_radians();
-        let (sin_r, cos_r) = rad.sin_cos();
-        let opacity = transform.opacity.clamp(0.0, 1.0);
-
-        // Pick a mip level whose texels stay within a 2x2 bilinear footprint along the
-        // most-minified axis, while preserving the layer's canvas footprint.
-        let min_scale = scale_x.min(scale_y);
-        let mip_index = if min_scale <= 0.5 {
-            (1.0 / min_scale).log2().floor().max(0.0) as usize
-        } else {
-            0
-        };
-        let (mip_w, mip_h, mip_bgra) = src.mip_level(mip_index);
-        let mw = mip_w as usize;
-        let mh = mip_h as usize;
-        let mw_f = mip_w as f64;
-        let mh_f = mip_h as f64;
-        let mip_scale_x = scale_x * sw_f / mw_f;
-        let mip_scale_y = scale_y * sh_f / mh_f;
-
-        // Fast path: no rotation, 1:1 mip pixels, and an integer destination offset.
-        if (cos_r - 1.0).abs() <= 1e-12
-            && sin_r.abs() <= 1e-12
-            && (mip_scale_x - 1.0).abs() <= 1e-9
-            && (mip_scale_y - 1.0).abs() <= 1e-9
-        {
-            let off_x = cx - mw_f * 0.5;
-            let off_y = cy - mh_f * 0.5;
-            let round_x = off_x.round();
-            let round_y = off_y.round();
-            if (off_x - round_x).abs() <= 1e-9 && (off_y - round_y).abs() <= 1e-9 {
-                let opaque =
-                    opacity >= 1.0 && mip_bgra.chunks_exact(4).all(|pixel| pixel[3] == 255);
-                draw_one_to_one(
-                    dst,
-                    cw,
-                    ch,
-                    mip_bgra,
-                    mw,
-                    mh,
-                    round_x as i64,
-                    round_y as i64,
-                    opacity,
-                    opaque,
-                );
-                continue;
-            }
-        }
-
-        // Compute tight axis-aligned bounding box of the transformed source corners.
-        let hw = sw_f * 0.5 * scale_x;
-        let hh = sh_f * 0.5 * scale_y;
-        let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for (px, py) in corners {
-            let rx = cx + px * cos_r - py * sin_r;
-            let ry = cy + px * sin_r + py * cos_r;
-            min_x = min_x.min(rx);
-            max_x = max_x.max(rx);
-            min_y = min_y.min(ry);
-            max_y = max_y.max(ry);
-        }
-
-        let x0 = (min_x.floor() as isize).clamp(0, cw as isize) as usize;
-        let x1 = (max_x.ceil() as isize).clamp(0, cw as isize) as usize;
-        let y0 = (min_y.floor() as isize).clamp(0, ch as isize) as usize;
-        let y1 = (max_y.ceil() as isize).clamp(0, ch as isize) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-
-        let inv_scale_x = 1.0 / mip_scale_x;
-        let inv_scale_y = 1.0 / mip_scale_y;
-        let half_sw = mw_f * 0.5;
-        let half_sh = mh_f * 0.5;
-        let step_x = (cos_r * inv_scale_x * FIXED_ONE as f64).round() as i64;
-        let step_y = (-sin_r * inv_scale_y * FIXED_ONE as f64).round() as i64;
-        let sw_limit = (mw as i64) << FIXED_SHIFT;
-        let sh_limit = (mh as i64) << FIXED_SHIFT;
-        let opaque = opacity >= 1.0 && mip_bgra.chunks_exact(4).all(|pixel| pixel[3] == 255);
-        let opacity_q = (opacity * 256.0).round() as u32;
-
-        if opacity >= 1.0 && opaque {
-            for dy in y0..y1 {
-                let ry = (dy as f64 + 0.5) - cy;
-                let rx0 = (x0 as f64 + 0.5) - cx;
-                let mut sx = (((rx0 * cos_r + ry * sin_r) * inv_scale_x + half_sw)
-                    * FIXED_ONE as f64)
-                    .round() as i64;
-                let mut sy = (((-rx0 * sin_r + ry * cos_r) * inv_scale_y + half_sh)
-                    * FIXED_ONE as f64)
-                    .round() as i64;
-                let row_offset = dy * cw;
-                for dx in x0..x1 {
-                    if sx >= 0 && sx < sw_limit && sy >= 0 && sy < sh_limit {
-                        let [sb, sg, sr, _] = sample_bilinear::<true>(mip_bgra, mw, mh, sx, sy);
-                        let di = (row_offset + dx) * 4;
-                        dst[di] = sb;
-                        dst[di + 1] = sg;
-                        dst[di + 2] = sr;
-                        dst[di + 3] = 255;
-                    }
-                    sx += step_x;
-                    sy += step_y;
-                }
-            }
-        } else {
-            for dy in y0..y1 {
-                let ry = (dy as f64 + 0.5) - cy;
-                let rx0 = (x0 as f64 + 0.5) - cx;
-                let mut sx = (((rx0 * cos_r + ry * sin_r) * inv_scale_x + half_sw)
-                    * FIXED_ONE as f64)
-                    .round() as i64;
-                let mut sy = (((-rx0 * sin_r + ry * cos_r) * inv_scale_y + half_sh)
-                    * FIXED_ONE as f64)
-                    .round() as i64;
-                let row_offset = dy * cw;
-                for dx in x0..x1 {
-                    if sx >= 0 && sx < sw_limit && sy >= 0 && sy < sh_limit {
-                        let [sb, sg, sr, sa] = sample_bilinear::<false>(mip_bgra, mw, mh, sx, sy);
-                        let aw = ((sa as u32 * opacity_q + 127) / 255).min(256);
-                        if aw > 0 {
-                            let di = (row_offset + dx) * 4;
-                            if aw >= 256 {
-                                dst[di] = sb;
-                                dst[di + 1] = sg;
-                                dst[di + 2] = sr;
-                                dst[di + 3] = 255;
-                            } else {
-                                blend_pixel(&mut dst[di..di + 4], [sb, sg, sr], aw);
-                            }
-                        }
-                    }
-                    sx += step_x;
-                    sy += step_y;
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_one_to_one(
-    dst: &mut [u8],
-    cw: usize,
-    ch: usize,
-    src_bgra: &[u8],
-    sw: usize,
-    sh: usize,
-    off_x: i64,
-    off_y: i64,
-    opacity: f64,
-    opaque: bool,
-) {
-    let x0 = off_x.clamp(0, cw as i64) as usize;
-    let x1 = (off_x + sw as i64).clamp(x0 as i64, cw as i64) as usize;
-    let y0 = off_y.clamp(0, ch as i64) as usize;
-    let y1 = (off_y + sh as i64).clamp(y0 as i64, ch as i64) as usize;
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let src_x = (x0 as i64 - off_x) as usize;
-    let row_bytes = (x1 - x0) * 4;
-    let opacity_q = (opacity * 256.0).round() as u32;
-    for dy in y0..y1 {
-        let sy = (dy as i64 - off_y) as usize;
-        let sp = (sy * sw + src_x) * 4;
-        let dp = (dy * cw + x0) * 4;
-        if opaque {
-            dst[dp..dp + row_bytes].copy_from_slice(&src_bgra[sp..sp + row_bytes]);
-        } else {
-            let src_row = &src_bgra[sp..sp + row_bytes];
-            let dst_row = &mut dst[dp..dp + row_bytes];
-            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                let aw = ((s[3] as u32 * opacity_q + 127) / 255).min(256);
-                if aw == 0 {
-                    continue;
-                }
-                if aw >= 256 {
-                    d.copy_from_slice(s);
-                    d[3] = 255;
-                } else {
-                    blend_pixel(d, [s[0], s[1], s[2]], aw);
-                }
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn blend_pixel(dst: &mut [u8], src: [u8; 3], alpha_256: u32) {
-    let inv = 256 - alpha_256;
-    dst[0] = ((src[0] as u32 * alpha_256 + dst[0] as u32 * inv + 128) >> 8) as u8;
-    dst[1] = ((src[1] as u32 * alpha_256 + dst[1] as u32 * inv + 128) >> 8) as u8;
-    dst[2] = ((src[2] as u32 * alpha_256 + dst[2] as u32 * inv + 128) >> 8) as u8;
-    dst[3] = 255;
-}
-
-const FIXED_SHIFT: i32 = 16;
-const FIXED_ONE: i64 = 1 << FIXED_SHIFT;
-const FIXED_HALF: i64 = 1 << (FIXED_SHIFT - 1);
-
-#[inline(always)]
-fn sample_bilinear<const OPAQUE: bool>(
-    bgra: &[u8],
-    w: usize,
-    h: usize,
-    sx: i64,
-    sy: i64,
-) -> [u8; 4] {
-    let fx = (sx - FIXED_HALF).clamp(0, ((w - 1) as i64) << FIXED_SHIFT);
-    let fy = (sy - FIXED_HALF).clamp(0, ((h - 1) as i64) << FIXED_SHIFT);
-    let x0 = (fx >> FIXED_SHIFT) as usize;
-    let y0 = (fy >> FIXED_SHIFT) as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let tx = (((fx & (FIXED_ONE - 1)) as u32) * 256 + 0x8000) >> FIXED_SHIFT;
-    let ty = (((fy & (FIXED_ONE - 1)) as u32) * 256 + 0x8000) >> FIXED_SHIFT;
-
-    let i00 = (y0 * w + x0) * 4;
-    let i10 = (y0 * w + x1) * 4;
-    let i01 = (y1 * w + x0) * 4;
-    let i11 = (y1 * w + x1) * 4;
-
-    let channel = |c: usize| -> u8 {
-        let wx = 256 - tx;
-        let wy = 256 - ty;
-        let top = bgra[i00 + c] as u32 * wx + bgra[i10 + c] as u32 * tx;
-        let bottom = bgra[i01 + c] as u32 * wx + bgra[i11 + c] as u32 * tx;
-        ((top * wy + bottom * ty + 0x8000) >> 16) as u8
-    };
-    let b = channel(0);
-    let g = channel(1);
-    let r = channel(2);
-    let a = if OPAQUE { 255 } else { channel(3) };
-    [b, g, r, a]
-}
-
-/// Returns up to three `(index, weight)` taps and their total weight for exact box
-/// downsampling from `src_len` to `dst_len = (src_len / 2).max(1)`.
-#[inline(always)]
-fn mip_taps(dst_i: usize, src_len: usize, dst_len: usize) -> ([(usize, u64); 3], usize, u64) {
-    if src_len == 1 {
-        ([(0, 1), (0, 0), (0, 0)], 1, 1)
-    } else if src_len % 2 == 0 {
-        let base = dst_i * 2;
-        ([(base, 1), (base + 1, 1), (0, 0)], 2, 2)
-    } else {
-        // Odd length `2 * dst_len + 1`: distribute the extra texel uniformly across output bins.
-        let base = dst_i * 2;
-        let w0 = (dst_len - dst_i) as u64;
-        let w1 = dst_len as u64;
-        let w2 = (dst_i + 1) as u64;
-        (
-            [(base, w0), (base + 1, w1), (base + 2, w2)],
-            3,
-            src_len as u64,
-        )
-    }
-}
-
-fn downsample_level(
-    src: &[u8],
-    sw: usize,
-    sh: usize,
-    nw: usize,
-    nh: usize,
-    opaque: bool,
-) -> Vec<u8> {
-    let mut out = vec![0u8; nw * nh * 4];
-    if sw % 2 == 0 && sh % 2 == 0 {
-        for oy in 0..nh {
-            let row0 = &src[oy * 2 * sw * 4..];
-            let row1 = &src[(oy * 2 + 1) * sw * 4..];
-            let dst_row = &mut out[oy * nw * 4..(oy + 1) * nw * 4];
-            if opaque {
-                for ox in 0..nw {
-                    let s0 = ox * 8;
-                    let d = ox * 4;
-                    for c in 0..3 {
-                        let sum = row0[s0 + c] as u32
-                            + row0[s0 + 4 + c] as u32
-                            + row1[s0 + c] as u32
-                            + row1[s0 + 4 + c] as u32;
-                        dst_row[d + c] = ((sum + 2) >> 2) as u8;
-                    }
-                    dst_row[d + 3] = 255;
-                }
-            } else {
-                // Weight straight-alpha RGB by alpha to avoid dark fringes around transparent edges.
-                for ox in 0..nw {
-                    let s0 = ox * 8;
-                    let p00 = &row0[s0..s0 + 4];
-                    let p10 = &row0[s0 + 4..s0 + 8];
-                    let p01 = &row1[s0..s0 + 4];
-                    let p11 = &row1[s0 + 4..s0 + 8];
-                    let a00 = p00[3] as u32;
-                    let a10 = p10[3] as u32;
-                    let a01 = p01[3] as u32;
-                    let a11 = p11[3] as u32;
-                    let sum_a = a00 + a10 + a01 + a11;
-                    let d = ox * 4;
-                    if sum_a > 0 {
-                        let half_a = sum_a / 2;
-                        for c in 0..3 {
-                            let sum_c = p00[c] as u32 * a00
-                                + p10[c] as u32 * a10
-                                + p01[c] as u32 * a01
-                                + p11[c] as u32 * a11;
-                            dst_row[d + c] = ((sum_c + half_a) / sum_a) as u8;
-                        }
-                        dst_row[d + 3] = ((sum_a + 2) >> 2) as u8;
-                    }
-                }
-            }
-        }
-        return out;
-    }
-
-    // General box filter for odd or single-pixel dimensions using u64 to prevent overflow.
-    for oy in 0..nh {
-        let (ytaps, ycount, ysum) = mip_taps(oy, sh, nh);
-        let dst_row = &mut out[oy * nw * 4..(oy + 1) * nw * 4];
-        for ox in 0..nw {
-            let (xtaps, xcount, xsum) = mip_taps(ox, sw, nw);
-            let total_w = xsum * ysum;
-            let half_w = total_w / 2;
-            let d = ox * 4;
-            if opaque {
-                let mut sum = [0u64; 3];
-                for &(sy, wy) in &ytaps[..ycount] {
-                    let row = &src[sy * sw * 4..];
-                    for &(sx, wx) in &xtaps[..xcount] {
-                        let w = wx * wy;
-                        let i = sx * 4;
-                        sum[0] += row[i] as u64 * w;
-                        sum[1] += row[i + 1] as u64 * w;
-                        sum[2] += row[i + 2] as u64 * w;
-                    }
-                }
-                dst_row[d] = ((sum[0] + half_w) / total_w) as u8;
-                dst_row[d + 1] = ((sum[1] + half_w) / total_w) as u8;
-                dst_row[d + 2] = ((sum[2] + half_w) / total_w) as u8;
-                dst_row[d + 3] = 255;
-            } else {
-                let mut sum = [0u64; 3];
-                let mut sum_a = 0u64;
-                for &(sy, wy) in &ytaps[..ycount] {
-                    let row = &src[sy * sw * 4..];
-                    for &(sx, wx) in &xtaps[..xcount] {
-                        let i = sx * 4;
-                        let wa = wx * wy * row[i + 3] as u64;
-                        sum[0] += row[i] as u64 * wa;
-                        sum[1] += row[i + 1] as u64 * wa;
-                        sum[2] += row[i + 2] as u64 * wa;
-                        sum_a += wa;
-                    }
-                }
-                if sum_a > 0 {
-                    let half_a = sum_a / 2;
-                    dst_row[d] = ((sum[0] + half_a) / sum_a) as u8;
-                    dst_row[d + 1] = ((sum[1] + half_a) / sum_a) as u8;
-                    dst_row[d + 2] = ((sum[2] + half_a) / sum_a) as u8;
-                    dst_row[d + 3] = ((sum_a + half_w) / total_w) as u8;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn build_mip_chain(base_bgra: &[u8], base_w: u32, base_h: u32) -> Vec<MipLevel> {
-    let mut levels = Vec::new();
-    let mut w = base_w as usize;
-    let mut h = base_h as usize;
-    if w == 0 || h == 0 || (w == 1 && h == 1) {
-        return levels;
-    }
-    let opaque = base_bgra.chunks_exact(4).all(|p| p[3] == 255);
-    while w > 1 || h > 1 {
-        let nw = (w / 2).max(1);
-        let nh = (h / 2).max(1);
-        let prev = levels
-            .last()
-            .map(|lvl: &MipLevel| lvl.bgra.as_slice())
-            .unwrap_or(base_bgra);
-        let bgra = downsample_level(prev, w, h, nw, nh, opaque);
-        levels.push(MipLevel {
-            width: nw as u32,
-            height: nh as u32,
-            bgra,
-        });
-        w = nw;
-        h = nh;
-    }
-    levels
+    let inputs: Vec<LayerInput<'_>> = layers
+        .iter()
+        .map(|&(frame, transform)| LayerInput {
+            key: None,
+            frame,
+            transform,
+        })
+        .collect();
+    shared_headless()
+        .lock()
+        .unwrap()
+        .render_bgra(canvas_w, canvas_h, &inputs, dst)
+        .expect("GPU composite failed");
 }
 
 impl ImageFrame {
@@ -870,7 +1552,6 @@ impl ImageFrame {
             width,
             height,
             bgra,
-            mips: MipCache::default(),
         }
     }
 
@@ -880,26 +1561,5 @@ impl ImageFrame {
         let mut bgra = Vec::new();
         rgb_to_bgra_into(&frame, &mut bgra);
         Self::new(width, height, bgra)
-    }
-
-    /// Returns mip `level` (`0` is the base frame, clamped to the smallest generated level).
-    fn mip_level(&self, level: usize) -> (u32, u32, &[u8]) {
-        if level == 0 || (self.width <= 1 && self.height <= 1) {
-            return (self.width, self.height, &self.bgra);
-        }
-        let levels = self
-            .mips
-            .0
-            .get_or_init(|| build_mip_chain(&self.bgra, self.width, self.height));
-        if levels.is_empty() {
-            return (self.width, self.height, &self.bgra);
-        }
-        let mip = &levels[(level - 1).min(levels.len() - 1)];
-        (mip.width, mip.height, &mip.bgra)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mip_count(&self) -> Option<usize> {
-        self.mips.0.get().map(Vec::len)
     }
 }

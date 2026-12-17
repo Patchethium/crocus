@@ -192,8 +192,10 @@ fn disk(e: std::io::Error) -> String {
     format!("Check destination permissions and free space. {e}")
 }
 struct Sources {
-    images: BTreeMap<SourceId, ImageFrame>,
+    images: BTreeMap<SourceId, (ImageFrame, u64)>,
     videos: BTreeMap<SourceId, video::Video>,
+    gpu: Option<compositor::HeadlessCompositor>,
+    next_gen: u64,
 }
 impl Sources {
     fn open(snapshot: &Snapshot, progress: &Arc<video::Progress>) -> Result<Self, String> {
@@ -201,6 +203,7 @@ impl Sources {
         let o = &snapshot.options;
         let mut images = BTreeMap::new();
         let mut videos = BTreeMap::new();
+        let mut next_gen = 1u64;
         for track in &p.tracks {
             for obj in &track.objects {
                 check(progress)?;
@@ -234,16 +237,33 @@ impl Sources {
                         );
                     }
                     ObjectKind::Image { .. } if !images.contains_key(&id) => {
-                        images.insert(
-                            id,
-                            compositor::decode_image(source).map_err(|_| missing())?.0,
-                        );
+                        let frame = compositor::decode_image(source).map_err(|_| missing())?.0;
+                        images.insert(id, (frame, next_gen));
+                        next_gen += 1;
                     }
                     _ => {}
                 }
             }
         }
-        Ok(Self { images, videos })
+        Ok(Self {
+            images,
+            videos,
+            gpu: None,
+            next_gen,
+        })
+    }
+
+    fn alloc_gen(&mut self) -> u64 {
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        g
+    }
+
+    fn gpu(&mut self) -> Result<&mut compositor::HeadlessCompositor, String> {
+        if self.gpu.is_none() {
+            self.gpu = Some(compositor::HeadlessCompositor::new()?);
+        }
+        Ok(self.gpu.as_mut().unwrap())
     }
 
     fn frame_into(
@@ -279,31 +299,47 @@ impl Sources {
                         return Ok(());
                     }
                     let image = ImageFrame::from_rgb(rgb);
-                    compositor::composite_into(
+                    let gen = self.alloc_gen();
+                    let layer = LayerInput {
+                        key: Some((v.source.0, gen)),
+                        frame: &image,
+                        transform,
+                    };
+                    return self.gpu()?.render_bgra(
                         p.settings.width,
                         p.settings.height,
-                        &[(&image, transform)],
+                        &[layer],
                         out,
                     );
-                    return Ok(());
                 }
                 ObjectKind::Image { source } => {
-                    let image = &self.images[source];
-                    compositor::composite_into(
+                    let source = *source;
+                    let (image, gen) = &self.images[&source];
+                    let layer = LayerInput {
+                        key: Some((source.0, *gen)),
+                        frame: image,
+                        transform,
+                    };
+                    if self.gpu.is_none() {
+                        self.gpu = Some(compositor::HeadlessCompositor::new()?);
+                    }
+                    return self.gpu.as_mut().unwrap().render_bgra(
                         p.settings.width,
                         p.settings.height,
-                        &[(image, transform)],
+                        &[layer],
                         out,
                     );
-                    return Ok(());
                 }
                 _ => {}
             }
         }
-        use std::borrow::Cow;
+        enum OwnedOrCached {
+            Owned(ImageFrame, u64),
+            Cached(SourceId),
+        }
         let mut frames = Vec::new();
         for (_, obj) in visible.into_iter().rev() {
-            let image = match &obj.kind {
+            let item = match &obj.kind {
                 ObjectKind::Video(v) => {
                     let index = obj
                         .video_frame(frame, p.settings.rate, &timings[&v.source])
@@ -314,19 +350,40 @@ impl Sources {
                         .unwrap()
                         .seek(index)
                         .map_err(|e| format!("Check video at frame {frame}. {e}"))?;
-                    Cow::Owned(ImageFrame::from_rgb(rgb))
+                    let image = ImageFrame::from_rgb(rgb);
+                    let gen = self.alloc_gen();
+                    (v.source, OwnedOrCached::Owned(image, gen))
                 }
-                ObjectKind::Image { source } => Cow::Borrowed(&self.images[source]),
+                ObjectKind::Image { source } => (*source, OwnedOrCached::Cached(*source)),
                 _ => continue,
             };
-            frames.push((image, Transform::from_effects(&obj.effects)));
+            frames.push((item, Transform::from_effects(&obj.effects)));
+        }
+        if self.gpu.is_none() {
+            self.gpu = Some(compositor::HeadlessCompositor::new()?);
         }
         let layers: Vec<_> = frames
             .iter()
-            .map(|(image, t)| (image.as_ref(), *t))
+            .map(|((src_id, item), transform)| match item {
+                OwnedOrCached::Owned(image, gen) => LayerInput {
+                    key: Some((src_id.0, *gen)),
+                    frame: image,
+                    transform: *transform,
+                },
+                OwnedOrCached::Cached(id) => {
+                    let (image, gen) = &self.images[id];
+                    LayerInput {
+                        key: Some((id.0, *gen)),
+                        frame: image,
+                        transform: *transform,
+                    }
+                }
+            })
             .collect();
-        compositor::composite_into(p.settings.width, p.settings.height, &layers, out);
-        Ok(())
+        self.gpu
+            .as_mut()
+            .unwrap()
+            .render_bgra(p.settings.width, p.settings.height, &layers, out)
     }
 }
 impl Snapshot {

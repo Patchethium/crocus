@@ -10,11 +10,19 @@ use rune::{
     native_surface::{ByteFrame, Format},
     NativeSurface, Waker,
 };
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
 };
+
+fn next_frame_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 pub enum Input {
     File(PathBuf),
@@ -64,6 +72,7 @@ pub struct Preview {
     pub shown: Option<i64>,
     pub size: (u32, u32),
     pub last_frame: Option<Arc<ImageFrame>>,
+    pub frame_gen: u64,
     pub error: Option<String>,
     pub opening: &'static str,
     requests: Sender<i64>,
@@ -317,6 +326,7 @@ impl Preview {
             shown: None,
             size: (0, 0),
             last_frame: None,
+            frame_gen: 0,
             error: None,
             opening,
             thumbnail: NativeSurface::new(),
@@ -372,6 +382,7 @@ impl Preview {
                         planes: [frame.bgra.clone(), Vec::new()],
                     };
                     self.last_frame = Some(frame);
+                    self.frame_gen = next_frame_gen();
                     self.serial += 1;
                     match self.surface.push_bytes(byte_frame, self.serial) {
                         Ok(()) => self.shown = Some(0),
@@ -387,6 +398,7 @@ impl Preview {
                     frame.height,
                     frame.planes[0].clone(),
                 )));
+                self.frame_gen = next_frame_gen();
                 self.serial += 1;
                 match self.surface.push_bytes(frame, self.serial) {
                     Ok(()) => self.shown = Some(n),
@@ -420,6 +432,7 @@ mod tests {
             shown: None,
             size: (0, 0),
             last_frame: None,
+            frame_gen: 0,
             error: None,
             opening: "",
             thumbnail: NativeSurface::new(),

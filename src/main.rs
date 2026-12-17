@@ -22,12 +22,12 @@ mod ui;
 mod video;
 
 use audio::{AudioBuffer, AudioEngine, AudioMix};
-use compositor::{FitMode, ImageFrame, Transform};
+use compositor::{FitMode, GpuCompositor, ImageFrame, LayerInput, Transform};
 use preview::{Input, Preview};
 use rune::{
-    native_surface::{ByteFrame, Format},
+    compose::{Compositor, DeviceKey, Frame},
     App, AppSpec, CloseResponse, Color, Drag, FileDialogOptions, Key, KeyEvent, LineCap, MenuItem,
-    NativeSurface, Phase, QuitResponse, Shape, Tx, Waker,
+    Phase, QuitResponse, Shape, Tx, Waker,
 };
 use rune_kit_core::{TimelineClip, TimelineMarker, TimelineState, TimelineTrack};
 use std::{
@@ -90,8 +90,14 @@ struct ViewerDrag {
 }
 #[derive(PartialEq)]
 struct CompositeKey {
-    canvas: (u32, u32),
-    layers: Vec<(SourceId, Option<i64>, Transform)>,
+    project: (u32, u32),
+    layers: Vec<(SourceId, u64, Transform)>,
+}
+struct CompositeLayer {
+    source: SourceId,
+    frame_gen: u64,
+    frame: Arc<ImageFrame>,
+    transform: Transform,
 }
 #[derive(Clone, PartialEq, Eq)]
 enum PendingIntent {
@@ -150,8 +156,8 @@ struct Editor {
     inspector_fields: [TextEdit; 6],
     param_drag: Option<ParamDrag>,
     viewer_drag: Option<ViewerDrag>,
-    composite_surface: NativeSurface,
-    composite_serial: u64,
+    composite_layers: Vec<CompositeLayer>,
+    composite_revision: u64,
     composite_key: Option<CompositeKey>,
     composite_active: bool,
     configured: bool,
@@ -214,8 +220,8 @@ impl Editor {
             inspector_fields: Transform::default().fields(1920.0, 1080.0),
             param_drag: None,
             viewer_drag: None,
-            composite_surface: NativeSurface::new(),
-            composite_serial: 0,
+            composite_layers: Vec::new(),
+            composite_revision: 0,
             composite_key: None,
             composite_active: false,
             configured: false,
@@ -979,30 +985,19 @@ impl Editor {
             _ => None,
         }
     }
-    fn preview_canvas_size(&self) -> (u32, u32) {
-        let (pw, ph) = (self.project.settings.width, self.project.settings.height);
-        let max_w = 960.0f64;
-        let max_h = 540.0f64;
-        if pw as f64 <= max_w && ph as f64 <= max_h {
-            return (pw.max(1), ph.max(1));
-        }
-        let scale = (max_w / pw as f64).min(max_h / ph as f64);
-        (
-            ((pw as f64 * scale).round() as u32).max(1),
-            ((ph as f64 * scale).round() as u32).max(1),
-        )
-    }
     fn update_composite(&mut self) -> bool {
+        let was_active = self.composite_active;
         if self.monitor.is_some() {
             self.composite_active = false;
-            return false;
+            return was_active;
         }
         let playhead = self.timeline.playhead();
         let visible = self.project.visible_layers(playhead);
         if visible.is_empty() {
             self.composite_active = false;
             self.composite_key = None;
-            return false;
+            self.composite_layers.clear();
+            return was_active;
         }
         let needs_composite = visible.len() > 1
             || visible.iter().any(|(_, o)| {
@@ -1011,13 +1006,12 @@ impl Editor {
             });
         if !needs_composite {
             self.composite_active = false;
-            return false;
+            self.composite_layers.clear();
+            return was_active;
         }
 
-        let (cw, ch) = self.preview_canvas_size();
-        let ratio = cw as f64 / self.project.settings.width.max(1) as f64;
         let mut key_layers = Vec::with_capacity(visible.len());
-        let mut owned_frames: Vec<(Arc<ImageFrame>, Transform)> = Vec::with_capacity(visible.len());
+        let mut layers = Vec::with_capacity(visible.len());
 
         // Iterate back-to-front so upper tracks composite over lower tracks.
         for &(_, obj) in visible.iter().rev() {
@@ -1026,49 +1020,38 @@ impl Editor {
                 ObjectKind::Image { source } => *source,
                 _ => continue,
             };
-            let t = Transform::from_effects(&obj.effects);
-            let shown = self.previews.get(&src_id).and_then(|p| p.shown);
-            key_layers.push((src_id, shown, t));
-            if let Some(frame) = self
-                .previews
-                .get(&src_id)
-                .and_then(|p| p.last_frame.clone())
-            {
-                owned_frames.push((frame, t.scaled_for_canvas(ratio)));
-            }
+            let transform = Transform::from_effects(&obj.effects);
+            let Some(preview) = self.previews.get(&src_id) else {
+                continue;
+            };
+            let Some(frame) = preview.last_frame.clone() else {
+                continue;
+            };
+            key_layers.push((src_id, preview.frame_gen, transform));
+            layers.push(CompositeLayer {
+                source: src_id,
+                frame_gen: preview.frame_gen,
+                frame,
+                transform,
+            });
         }
-        if owned_frames.is_empty() {
+        if layers.is_empty() {
             self.composite_active = false;
-            return false;
+            self.composite_layers.clear();
+            return was_active;
         }
         let key = CompositeKey {
-            canvas: (cw, ch),
+            project: (self.project.settings.width, self.project.settings.height),
             layers: key_layers,
         };
         if self.composite_key.as_ref() == Some(&key) && self.composite_active {
             return false;
         }
-        let refs: Vec<(&ImageFrame, Transform)> =
-            owned_frames.iter().map(|(f, t)| (f.as_ref(), *t)).collect();
-        let bgra = compositor::composite(cw, ch, &refs);
-        self.composite_serial += 1;
-        let byte_frame = ByteFrame {
-            width: cw,
-            height: ch,
-            format: Format::Bgra,
-            color: Default::default(),
-            planes: [bgra, Vec::new()],
-        };
-        if self
-            .composite_surface
-            .push_bytes(byte_frame, self.composite_serial)
-            .is_ok()
-        {
-            self.composite_key = Some(key);
-            self.composite_active = true;
-            return true;
-        }
-        false
+        self.composite_layers = layers;
+        self.composite_key = Some(key);
+        self.composite_revision = self.composite_revision.wrapping_add(1).max(1);
+        self.composite_active = true;
+        true
     }
     fn object_source_size(&self, obj: &Object) -> (u32, u32) {
         let src_id = match &obj.kind {
@@ -2066,6 +2049,66 @@ fn native_menu_items() -> Vec<MenuItem<Editor>> {
     ]
 }
 
+#[derive(Default)]
+struct CrocusCompositor {
+    device_key: Option<DeviceKey>,
+    gpu: Option<GpuCompositor>,
+    last_revision: u64,
+    last_size: (u32, u32),
+}
+
+impl Compositor<Editor> for CrocusCompositor {
+    fn render(&mut self, f: &mut Frame<'_, Editor>) {
+        if self.device_key != Some(f.device_key()) {
+            self.release_gpu();
+            self.device_key = Some(f.device_key());
+        }
+        if let Some(slot) = f.effect_slot(compositor::VIEWPORT_EFFECT_MARK) {
+            let max_dim = f.device.limits().max_texture_dimension_2d;
+            let cw = (slot.rect[2].round() as u32).clamp(1, max_dim);
+            let ch = (slot.rect[3].round() as u32).clamp(1, max_dim);
+            let rev = f.rt.state.composite_revision;
+            let gpu = self.gpu.get_or_insert_with(|| GpuCompositor::new(f.device));
+            if self.last_revision != rev || self.last_size != (cw, ch) {
+                let ratio = cw as f64 / f.rt.state.project.settings.width.max(1) as f64;
+                let inputs: Vec<LayerInput<'_>> =
+                    f.rt.state
+                        .composite_layers
+                        .iter()
+                        .map(|layer| LayerInput {
+                            key: Some((layer.source.0, layer.frame_gen)),
+                            frame: layer.frame.as_ref(),
+                            transform: layer.transform.scaled_for_canvas(ratio),
+                        })
+                        .collect();
+                gpu.render(f.device, f.queue, f.encoder, cw, ch, &inputs);
+                let live: std::collections::HashSet<u64> =
+                    f.rt.state.previews.keys().map(|id| id.0).collect();
+                gpu.retain_sources(&live);
+                self.last_revision = rev;
+                self.last_size = (cw, ch);
+            }
+        }
+        let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
+        f.prepare_ui();
+        let gpu = &mut self.gpu;
+        f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
+            if site.mark == compositor::VIEWPORT_EFFECT_MARK {
+                if let Some(gpu) = gpu.as_mut() {
+                    gpu.blit_to_slot(device, queue, pass, site);
+                }
+            }
+        });
+    }
+
+    fn release_gpu(&mut self) {
+        self.gpu = None;
+        self.device_key = None;
+        self.last_revision = 0;
+        self.last_size = (0, 0);
+    }
+}
+
 fn build_app() -> App<Editor> {
     let mut app = App::new(AppSpec {
         min_size: Some((800., 540.)),
@@ -2074,6 +2117,7 @@ fn build_app() -> App<Editor> {
         on_key: Some(key),
         ..AppSpec::new("Crocus", (1120., 760.), Editor::new, ui::view)
     })
+    .compositor(CrocusCompositor::default())
     .on_close_request(close_request)
     .on_quit_request(quit_request)
     .on_close(on_close);

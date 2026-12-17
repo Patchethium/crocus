@@ -1558,11 +1558,18 @@ fn monitor(s: &Editor, w: f32, h: f32) -> El {
         let (x, y) = (s.project.settings.width, s.project.settings.height);
         let ratio = x as f32 / y.max(1) as f32;
         let (vw, vh) = (width.min(h * ratio), h.min(width / ratio));
+        let rev = s.composite_revision;
         let surface = el()
             .key("composite-viewer")
             .size(vw, vh)
             .fill(Color::srgb(0))
-            .native_surface(&s.composite_surface, SurfaceFit::Fit);
+            .effect(crate::compositor::VIEWPORT_EFFECT_MARK)
+            .effect_data([
+                f32::from_bits(rev as u32),
+                f32::from_bits((rev >> 32) as u32),
+                0.0,
+                0.0,
+            ]);
         area = area.child(attach_anchors(surface, vw, vh));
     } else if let Some(id) = s.current_id() {
         if let Some(err) = s.offline.get(&id) {

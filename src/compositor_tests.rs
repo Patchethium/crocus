@@ -523,7 +523,7 @@ fn composite_fast_paths_reuse_buffer_and_convert_rgb() {
 }
 
 #[test]
-fn mipmap_downscaling_avoids_aliasing_and_caches_lazily() {
+fn mipmap_downscaling_avoids_aliasing() {
     // 16x16 image with 1px white vertical stripes every 4 columns (average luminance = 255 / 4).
     // Plain 2x2 bilinear sampling at 0.25x skips every white column and outputs solid black.
     let mut bgra = vec![0u8; 16 * 16 * 4];
@@ -534,25 +534,17 @@ fn mipmap_downscaling_avoids_aliasing_and_caches_lazily() {
             bgra[i..i + 4].copy_from_slice(&[v, v, v, 255]);
         }
     }
-    let frame = ImageFrame::new(16, 16, bgra.clone());
-    let fresh = ImageFrame::new(16, 16, bgra);
-    assert_eq!(frame.mip_count(), None);
+    let frame = ImageFrame::new(16, 16, bgra);
 
-    // Scales above 0.5 do not generate mipmaps.
-    let _ = compositor::composite(12, 12, &[(&frame, Transform::default())]);
-    assert_eq!(frame.mip_count(), None);
-
-    // Downscaling to 4x4 (0.25x) builds the mip chain (8, 4, 2, 1) and preserves average brightness.
+    // Downscaling to 4x4 (0.25x) samples the GPU mip chain and preserves average brightness.
     let out = compositor::composite(4, 4, &[(&frame, Transform::default())]);
-    assert_eq!(frame.mip_count(), Some(4));
-    assert_eq!(frame, fresh);
     for y in 0..4 {
         for x in 0..4 {
             let p = px(&out, 4, x, y);
             assert!(
-                (p[0] as i32 - 64).abs() <= 1
-                    && (p[1] as i32 - 64).abs() <= 1
-                    && (p[2] as i32 - 64).abs() <= 1
+                (p[0] as i32 - 64).abs() <= 2
+                    && (p[1] as i32 - 64).abs() <= 2
+                    && (p[2] as i32 - 64).abs() <= 2
                     && p[3] == 255,
                 "unexpected pixel at ({x}, {y}): {p:?}"
             );
@@ -566,7 +558,7 @@ fn mipmap_downscaling_avoids_aliasing_and_caches_lazily() {
     };
     let rot_out = compositor::composite(4, 4, &[(&frame, rot)]);
     let center = px(&rot_out, 4, 2, 2);
-    assert!((center[0] as i32 - 64).abs() <= 1, "{center:?}");
+    assert!((center[0] as i32 - 64).abs() <= 2, "{center:?}");
 }
 
 #[test]
