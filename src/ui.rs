@@ -354,23 +354,14 @@ fn track_rows(s: &Editor, w: f32, lanes_h: f32) -> El {
         }
         headers = headers.child(
             row()
-                .key(format!("new-lane-{index}"))
+                .key(format!("empty-lane-{index}"))
                 .absolute(0., top)
                 .size(189., height)
                 .items_center()
                 .px(10.)
-                .fill(Color::srgb(0x1a1b24))
-                .hover(Color::srgb(0x302d42))
-                .border_sides([0., 0., 1., 0.], Color::srgb(0x30303d))
-                .role("button")
-                .label(format!("Create track {}", index + 1))
-                .on_press(move |s: &mut Editor| s.create_through(index))
-                .child(label(
-                    format!("+  Track {}", index + 1),
-                    12.,
-                    500.,
-                    0xb2a7d8,
-                )),
+                .fill(Color::srgb(0x16171f))
+                .border_sides([0., 0., 1., 0.], Color::srgb(0x262733))
+                .child(label(format!("Track {}", index + 1), 12., 400., 0x5c5e72)),
         );
         lines = lines.rect([0., top, w - 190., 1.], Color::srgb(0x30303d));
     }
@@ -1247,7 +1238,7 @@ fn track_menu_header_at(s: &Editor, x: f32, y: f32, h: f32) -> Option<String> {
 }
 fn tracks_menu(s: &Editor, w: f32, h: f32) -> El {
     const MENU_W: f32 = 240.;
-    const MENU_H: f32 = 240.;
+    const MENU_H: f32 = 210.;
     let (px, py) = s.track_menu.unwrap_or((8., 8.));
     let (x, y) = menu_position(px, py, MENU_W, MENU_H, w, h);
     let t = s.project.track(&s.track);
@@ -1275,15 +1266,6 @@ fn tracks_menu(s: &Editor, w: f32, h: f32) -> El {
                 s.begin_rename(&id, tx);
             }
         }))
-        .child(track_menu_row(
-            "add-track",
-            "Add track",
-            "+ Track",
-            |s, _| {
-                s.add_track();
-                s.track_menu = None;
-            },
-        ))
         .child(menu_separator(228.))
         .child(track_menu_row("raise", "Move up", "Up", |s, _| {
             s.reorder(-1);

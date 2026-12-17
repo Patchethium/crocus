@@ -89,9 +89,6 @@ pub fn validate_project(project: &Project) -> Result<(), String> {
             s.audio
         ));
     }
-    if project.tracks.is_empty() {
-        return Err("Project must contain at least one track.".into());
-    }
     validate_effects("project", &project.effects)?;
 
     let mut prev_marker: Option<i64> = None;
@@ -284,6 +281,7 @@ pub fn relative_path(target: &Path, base_dir: &Path) -> PathBuf {
 
 pub fn prepare_for_save(project: &Project, project_path: &Path) -> Project {
     let mut out = project.clone();
+    out.prune_trailing_empty_tracks();
     if let Some(dir) = project_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         for source in out.sources.values_mut() {
             source.path = relative_path(&source.path, dir);

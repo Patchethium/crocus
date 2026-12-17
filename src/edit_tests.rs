@@ -571,7 +571,7 @@ fn bin_drop_past_end_keeps_the_scrolled_view() {
 }
 
 #[test]
-fn empty_rows_scroll_without_edits_and_create_through_header() {
+fn empty_rows_scroll_and_create_implicitly_on_drop() {
     let mut rt = runtime(Editor::new());
     let lh = crate::LANE_HEIGHT;
     let (x, y) = rt.find("edit-lanes").unwrap();
@@ -583,22 +583,29 @@ fn empty_rows_scroll_without_edits_and_create_through_header() {
     assert_eq!(rt.state.project.tracks.len(), 2);
     assert_eq!(rt.state.timeline.tracks().len(), 3);
     assert!(!rt.state.is_dirty());
-    assert!(rt.find("new-lane-1001").is_some());
+    assert!(rt.find("new-lane-1001").is_none());
+    assert!(rt.find("empty-lane-1001").is_some());
     let target_scroll = 4. * lh;
     rt.wheel_event(rune::WheelEvent::new(0., 1000. * lh - target_scroll).at(85., y));
     rt.frame(0.25);
     assert_eq!(rt.state.timeline.scroll_y(), target_scroll);
-    rt.click("new-lane-8");
+    // Clicking an empty lane header does not explicitly create tracks.
+    rt.click("empty-lane-8");
     rt.frame(0.3);
-    assert_eq!(rt.state.project.tracks.len(), 9);
-    assert_eq!(rt.state.track, rt.state.project.tracks[8].id);
-    assert_eq!(rt.state.timeline.scroll_y(), target_scroll);
-    assert_eq!(rt.state.timeline.tracks().len(), 9);
+    assert_eq!(rt.state.project.tracks.len(), 2);
+    assert!(!rt.state.is_dirty());
+    // Dropping a clip onto row 5 creates tracks implicitly, and undo removes them.
+    let id = rt.state.import(media(24, 24));
+    rt.state.saved_state = rt.state.project.clone();
+    rt.state.drop_excerpt(id, 5, 0);
+    rt.frame(0.35);
+    assert_eq!(rt.state.project.tracks.len(), 6);
+    assert_eq!(rt.state.project.tracks[5].objects.len(), 1);
     rt.state.command(Undo);
     assert!(!rt.state.is_dirty());
     assert_eq!(rt.state.project.tracks.len(), 2);
     rt.state.command(Redo);
-    assert_eq!(rt.state.project.tracks.len(), 9);
+    assert_eq!(rt.state.project.tracks.len(), 6);
     rt.state.fit_sequence();
     assert_eq!(rt.state.timeline.scroll_y(), 0.);
 }
@@ -793,6 +800,7 @@ fn track_header_context_menu_toggles_switches_tracks_and_edits() {
     assert!(rt.find("tracks-menu").is_some());
     assert_eq!(rt.state.track, "base");
     for removed in [
+        "add-track",
         "track-mute",
         "track-solo",
         "track-vol-dec",

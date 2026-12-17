@@ -135,9 +135,8 @@ do not download the movie. Release builds exclude the sample loader.
   track. Appending uses that track's end. Protect mode rejects overlaps.
   **Timeline** returns to the sequence without adding anything.
 - Right-click a track header in the timeline to open the **Tracks** menu.
-  It sets that track as the destination and offers Rename, Add track, Move up,
-  Move down, Lock, Hide and Remove. Removing a populated track requires
-  confirmation. The top visible clip wins. Each copy has independent trim and
+  It sets that track as the destination and offers Rename, Move up, Move down,
+  Lock, Hide and Remove. Removing a populated track requires confirmation. The top visible clip wins. Each copy has independent trim and
   split points.
 - The preview fits footage to the project aspect ratio. The project rate
   drives playback using source presentation timestamps. The audio rate is
@@ -174,8 +173,10 @@ cannot run on the current selection.
 | Pan through time | Shift+wheel, horizontal trackpad scroll or Shift-drag empty space |
 | Zoom or fit | +/− or Ctrl+wheel, 0 |
 
-Scroll down past the last track to see empty rows. Click **+ Track N** or
-drop a clip there to create tracks through that row. Linked clips keep their
+Scroll down past the last track to see empty rows. Drop or drag a clip onto an
+empty row to create tracks implicitly through that row. Trailing empty tracks
+are omitted when saving, while empty tracks above a populated track are kept to
+preserve row positions. Linked clips keep their
 relative track positions. Undo removes the new tracks and reverses the drop
 together. Scrolling alone leaves the project and export length unchanged.
 

@@ -123,7 +123,8 @@ fn save_and_reopen_preserves_document_uses_relative_paths_and_excludes_runtime_s
     let reopened = storage::load_project(&project_path).unwrap();
     assert_eq!(reopened.settings, project.settings);
     assert_eq!(reopened.markers, vec![10, 45]);
-    assert_eq!(reopened.tracks, project.tracks);
+    // Trailing empty track `base` is pruned on save while populated `Overlay` is kept.
+    assert_eq!(reopened.tracks, vec![project.tracks[0].clone()]);
     assert_eq!(reopened.effects, project.effects);
     assert_eq!(
         fs::canonicalize(&reopened.sources[&SourceId(1)].path).unwrap(),
@@ -163,12 +164,50 @@ fn validation_rejects_damaged_and_unsupported_project_files_with_actionable_erro
     assert!(!parsed.tracks[0].hidden);
     assert!(parsed.markers.is_empty());
 
-    // Semantic validation failures
-    let mut bad = Project::default();
-    bad.tracks.clear();
-    assert!(storage::validate_project(&bad)
-        .unwrap_err()
-        .contains("at least one track"));
+    // Empty projects save without tracks; empty tracks above populated tracks stay to keep rows.
+    let mut empty = Project::default();
+    empty.tracks.clear();
+    assert!(storage::validate_project(&empty).is_ok());
+    let dir = TempDir::new("prune-tracks");
+    let empty_path = dir.path().join("empty.crocus");
+    storage::save_project(&Project::default(), &empty_path).unwrap();
+    let loaded_empty = storage::load_project(&empty_path).unwrap();
+    assert!(loaded_empty.tracks.is_empty());
+
+    let mut editor = Editor::new();
+    assert!(editor.open_project_file(empty_path));
+    assert_eq!(editor.project.tracks.len(), 2);
+    assert!(!editor.is_dirty());
+
+    let mut sparse = Project::default();
+    sparse.sources.insert(
+        SourceId(1),
+        Source {
+            path: dir.path().join("a.mp4"),
+        },
+    );
+    sparse.tracks[1].objects.push(Object {
+        id: "o1".into(),
+        group: None,
+        start: 0,
+        duration: 10,
+        kind: ObjectKind::Video(Playback {
+            source: SourceId(1),
+            stream: 0,
+            source_start: Rational::from_integer(0),
+            speed: Rational::from_integer(1),
+        }),
+        effects: vec![],
+    });
+    sparse
+        .tracks
+        .push(crate::project::Track::new("t3", "Track 3"));
+    let sparse_path = dir.path().join("sparse.crocus");
+    storage::save_project(&sparse, &sparse_path).unwrap();
+    let loaded_sparse = storage::load_project(&sparse_path).unwrap();
+    assert_eq!(loaded_sparse.tracks.len(), 2);
+    assert!(loaded_sparse.tracks[0].objects.is_empty());
+    assert_eq!(loaded_sparse.tracks[1].objects.len(), 1);
 
     let mut bad = Project::default();
     bad.markers = vec![10, 5];
@@ -229,7 +268,7 @@ fn failed_save_preserves_last_good_project_file() {
 
     // 1. Attempt to save an invalid project over the existing file -> must fail before touching disk.
     let mut invalid = good.clone();
-    invalid.tracks.clear();
+    invalid.markers = vec![24, 12];
     assert!(storage::save_project(&invalid, &project_path).is_err());
 
     // 2. Attempt to save into a non-existent directory -> must fail cleanly.
@@ -250,9 +289,11 @@ fn failed_save_preserves_last_good_project_file() {
         "temp files left behind: {leftover_tmps:?}"
     );
 
-    // The original project file must still open intact.
+    // The original project file must still open intact (with trailing empty tracks pruned).
     let reopened = storage::load_project(&project_path).unwrap();
-    assert_eq!(reopened, good);
+    let mut expected = good.clone();
+    expected.prune_trailing_empty_tracks();
+    assert_eq!(reopened, expected);
 }
 
 #[test]

@@ -558,6 +558,9 @@ impl Editor {
 
         self.next_id = storage::next_free_id(&project);
         self.project = project;
+        if self.project.tracks.is_empty() {
+            self.project.tracks = Project::default().tracks;
+        }
         self.configured = true;
         self.project_path = path;
         self.recovered = recovered;
@@ -836,6 +839,7 @@ impl Editor {
             self.sync_object(&id, index);
         }
     }
+    #[cfg(test)]
     fn add_track(&mut self) {
         let before = self.snapshot();
         self.remove_spacer();

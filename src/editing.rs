@@ -141,18 +141,6 @@ impl Editor {
                 .push(Track::new(id, format!("Track {}", state.tracks.len() + 1)));
         }
     }
-    pub fn create_through(&mut self, index: usize) {
-        if index < self.project.tracks.len()
-            || self.edit.pending.is_some()
-            || self.edit.gesture.is_some()
-        {
-            return;
-        }
-        let mut state = self.snapshot();
-        self.extend_tracks(&mut state, index);
-        state.track = state.tracks[index].id.clone();
-        self.commit(state);
-    }
     pub fn remember(&mut self, before: Snapshot) {
         if self.project.tracks == before.tracks && self.project.markers == before.markers {
             return;

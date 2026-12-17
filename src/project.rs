@@ -64,6 +64,13 @@ impl Project {
     pub fn visible(&self, frame: i64) -> Option<(&Track, &Object)> {
         self.visible_layers(frame).into_iter().next()
     }
+    /// Removes trailing tracks with no objects while preserving empty tracks above a populated
+    /// track so remaining tracks keep their row indices.
+    pub fn prune_trailing_empty_tracks(&mut self) {
+        while self.tracks.last().is_some_and(|t| t.objects.is_empty()) {
+            self.tracks.pop();
+        }
+    }
     #[cfg(test)]
     pub fn move_object(
         &mut self,
