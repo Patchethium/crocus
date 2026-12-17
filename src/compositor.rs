@@ -1,12 +1,43 @@
-//! Still image decoding (PNG/JPEG with alpha) and shared multi-layer compositing.
+//! Still image decoding (PNG/JPEG with alpha) and shared multi-layer compositing
+//! with lazily cached mipmap downscaling.
 use crate::project::Effect;
 use ffmpeg_next as ff;
 use rune::TextEdit;
 use serde_json::json;
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, sync::OnceLock};
 
 pub const TRANSFORM_EFFECT: &str = "crocus.transform";
 pub const OPACITY_EFFECT: &str = "crocus.opacity";
+
+#[derive(Clone, Debug)]
+struct MipLevel {
+    width: u32,
+    height: u32,
+    /// Tightly packed BGRA8 pixels (`width * height * 4` bytes), straight alpha.
+    bgra: Vec<u8>,
+}
+
+/// Lazily populated mipmap pyramid cache derived from an `ImageFrame`.
+#[derive(Default, Debug)]
+struct MipCache(OnceLock<Vec<MipLevel>>);
+
+impl Clone for MipCache {
+    fn clone(&self) -> Self {
+        let cell = OnceLock::new();
+        if let Some(levels) = self.0.get() {
+            let _ = cell.set(levels.clone());
+        }
+        Self(cell)
+    }
+}
+
+impl PartialEq for MipCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for MipCache {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageFrame {
@@ -14,6 +45,7 @@ pub struct ImageFrame {
     pub height: u32,
     /// Tightly packed BGRA8 pixels (`width * height * 4` bytes), straight alpha.
     pub bgra: Vec<u8>,
+    mips: MipCache,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -294,14 +326,7 @@ pub fn decode_image(path: &Path) -> Result<(ImageFrame, String), String> {
         let start = y * stride;
         bgra.extend_from_slice(&data[start..start + row_bytes]);
     }
-    Ok((
-        ImageFrame {
-            width: w,
-            height: h,
-            bgra,
-        },
-        format_name,
-    ))
+    Ok((ImageFrame::new(w, h, bgra), format_name))
 }
 
 /// Generates a 96x54 BGRA thumbnail, blending alpha over a subtle dark checkerboard.
@@ -441,27 +466,43 @@ pub fn composite_into(
         let rad = transform.rotation.to_radians();
         let (sin_r, cos_r) = rad.sin_cos();
         let opacity = transform.opacity.clamp(0.0, 1.0);
-        let sw = src.width as usize;
-        let sh = src.height as usize;
 
-        // Fast path: no rotation, 1:1 pixels, and an integer destination offset.
+        // Pick a mip level whose texels stay within a 2x2 bilinear footprint along the
+        // most-minified axis, while preserving the layer's canvas footprint.
+        let min_scale = scale_x.min(scale_y);
+        let mip_index = if min_scale <= 0.5 {
+            (1.0 / min_scale).log2().floor().max(0.0) as usize
+        } else {
+            0
+        };
+        let (mip_w, mip_h, mip_bgra) = src.mip_level(mip_index);
+        let mw = mip_w as usize;
+        let mh = mip_h as usize;
+        let mw_f = mip_w as f64;
+        let mh_f = mip_h as f64;
+        let mip_scale_x = scale_x * sw_f / mw_f;
+        let mip_scale_y = scale_y * sh_f / mh_f;
+
+        // Fast path: no rotation, 1:1 mip pixels, and an integer destination offset.
         if (cos_r - 1.0).abs() <= 1e-12
             && sin_r.abs() <= 1e-12
-            && (scale_x - 1.0).abs() <= 1e-9
-            && (scale_y - 1.0).abs() <= 1e-9
+            && (mip_scale_x - 1.0).abs() <= 1e-9
+            && (mip_scale_y - 1.0).abs() <= 1e-9
         {
-            let off_x = cx - sw_f * 0.5;
-            let off_y = cy - sh_f * 0.5;
+            let off_x = cx - mw_f * 0.5;
+            let off_y = cy - mh_f * 0.5;
             let round_x = off_x.round();
             let round_y = off_y.round();
             if (off_x - round_x).abs() <= 1e-9 && (off_y - round_y).abs() <= 1e-9 {
                 let opaque =
-                    opacity >= 1.0 && src.bgra.chunks_exact(4).all(|pixel| pixel[3] == 255);
+                    opacity >= 1.0 && mip_bgra.chunks_exact(4).all(|pixel| pixel[3] == 255);
                 draw_one_to_one(
                     dst,
                     cw,
                     ch,
-                    src,
+                    mip_bgra,
+                    mw,
+                    mh,
                     round_x as i64,
                     round_y as i64,
                     opacity,
@@ -496,15 +537,15 @@ pub fn composite_into(
             continue;
         }
 
-        let inv_scale_x = 1.0 / scale_x;
-        let inv_scale_y = 1.0 / scale_y;
-        let half_sw = sw_f * 0.5;
-        let half_sh = sh_f * 0.5;
+        let inv_scale_x = 1.0 / mip_scale_x;
+        let inv_scale_y = 1.0 / mip_scale_y;
+        let half_sw = mw_f * 0.5;
+        let half_sh = mh_f * 0.5;
         let step_x = (cos_r * inv_scale_x * FIXED_ONE as f64).round() as i64;
         let step_y = (-sin_r * inv_scale_y * FIXED_ONE as f64).round() as i64;
-        let sw_limit = (sw as i64) << FIXED_SHIFT;
-        let sh_limit = (sh as i64) << FIXED_SHIFT;
-        let opaque = opacity >= 1.0 && src.bgra.chunks_exact(4).all(|pixel| pixel[3] == 255);
+        let sw_limit = (mw as i64) << FIXED_SHIFT;
+        let sh_limit = (mh as i64) << FIXED_SHIFT;
+        let opaque = opacity >= 1.0 && mip_bgra.chunks_exact(4).all(|pixel| pixel[3] == 255);
         let opacity_q = (opacity * 256.0).round() as u32;
 
         if opacity >= 1.0 && opaque {
@@ -520,7 +561,7 @@ pub fn composite_into(
                 let row_offset = dy * cw;
                 for dx in x0..x1 {
                     if sx >= 0 && sx < sw_limit && sy >= 0 && sy < sh_limit {
-                        let [sb, sg, sr, _] = sample_bilinear::<true>(&src.bgra, sw, sh, sx, sy);
+                        let [sb, sg, sr, _] = sample_bilinear::<true>(mip_bgra, mw, mh, sx, sy);
                         let di = (row_offset + dx) * 4;
                         dst[di] = sb;
                         dst[di + 1] = sg;
@@ -544,7 +585,7 @@ pub fn composite_into(
                 let row_offset = dy * cw;
                 for dx in x0..x1 {
                     if sx >= 0 && sx < sw_limit && sy >= 0 && sy < sh_limit {
-                        let [sb, sg, sr, sa] = sample_bilinear::<false>(&src.bgra, sw, sh, sx, sy);
+                        let [sb, sg, sr, sa] = sample_bilinear::<false>(mip_bgra, mw, mh, sx, sy);
                         let aw = ((sa as u32 * opacity_q + 127) / 255).min(256);
                         if aw > 0 {
                             let di = (row_offset + dx) * 4;
@@ -566,18 +607,19 @@ pub fn composite_into(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_one_to_one(
     dst: &mut [u8],
     cw: usize,
     ch: usize,
-    src: &ImageFrame,
+    src_bgra: &[u8],
+    sw: usize,
+    sh: usize,
     off_x: i64,
     off_y: i64,
     opacity: f64,
     opaque: bool,
 ) {
-    let sw = src.width as usize;
-    let sh = src.height as usize;
     let x0 = off_x.clamp(0, cw as i64) as usize;
     let x1 = (off_x + sw as i64).clamp(x0 as i64, cw as i64) as usize;
     let y0 = off_y.clamp(0, ch as i64) as usize;
@@ -593,9 +635,9 @@ fn draw_one_to_one(
         let sp = (sy * sw + src_x) * 4;
         let dp = (dy * cw + x0) * 4;
         if opaque {
-            dst[dp..dp + row_bytes].copy_from_slice(&src.bgra[sp..sp + row_bytes]);
+            dst[dp..dp + row_bytes].copy_from_slice(&src_bgra[sp..sp + row_bytes]);
         } else {
-            let src_row = &src.bgra[sp..sp + row_bytes];
+            let src_row = &src_bgra[sp..sp + row_bytes];
             let dst_row = &mut dst[dp..dp + row_bytes];
             for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
                 let aw = ((s[3] as u32 * opacity_q + 127) / 255).min(256);
@@ -662,16 +704,202 @@ fn sample_bilinear<const OPAQUE: bool>(
     [b, g, r, a]
 }
 
+/// Returns up to three `(index, weight)` taps and their total weight for exact box
+/// downsampling from `src_len` to `dst_len = (src_len / 2).max(1)`.
+#[inline(always)]
+fn mip_taps(dst_i: usize, src_len: usize, dst_len: usize) -> ([(usize, u64); 3], usize, u64) {
+    if src_len == 1 {
+        ([(0, 1), (0, 0), (0, 0)], 1, 1)
+    } else if src_len % 2 == 0 {
+        let base = dst_i * 2;
+        ([(base, 1), (base + 1, 1), (0, 0)], 2, 2)
+    } else {
+        // Odd length `2 * dst_len + 1`: distribute the extra texel uniformly across output bins.
+        let base = dst_i * 2;
+        let w0 = (dst_len - dst_i) as u64;
+        let w1 = dst_len as u64;
+        let w2 = (dst_i + 1) as u64;
+        (
+            [(base, w0), (base + 1, w1), (base + 2, w2)],
+            3,
+            src_len as u64,
+        )
+    }
+}
+
+fn downsample_level(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    nw: usize,
+    nh: usize,
+    opaque: bool,
+) -> Vec<u8> {
+    let mut out = vec![0u8; nw * nh * 4];
+    if sw % 2 == 0 && sh % 2 == 0 {
+        for oy in 0..nh {
+            let row0 = &src[oy * 2 * sw * 4..];
+            let row1 = &src[(oy * 2 + 1) * sw * 4..];
+            let dst_row = &mut out[oy * nw * 4..(oy + 1) * nw * 4];
+            if opaque {
+                for ox in 0..nw {
+                    let s0 = ox * 8;
+                    let d = ox * 4;
+                    for c in 0..3 {
+                        let sum = row0[s0 + c] as u32
+                            + row0[s0 + 4 + c] as u32
+                            + row1[s0 + c] as u32
+                            + row1[s0 + 4 + c] as u32;
+                        dst_row[d + c] = ((sum + 2) >> 2) as u8;
+                    }
+                    dst_row[d + 3] = 255;
+                }
+            } else {
+                // Weight straight-alpha RGB by alpha to avoid dark fringes around transparent edges.
+                for ox in 0..nw {
+                    let s0 = ox * 8;
+                    let p00 = &row0[s0..s0 + 4];
+                    let p10 = &row0[s0 + 4..s0 + 8];
+                    let p01 = &row1[s0..s0 + 4];
+                    let p11 = &row1[s0 + 4..s0 + 8];
+                    let a00 = p00[3] as u32;
+                    let a10 = p10[3] as u32;
+                    let a01 = p01[3] as u32;
+                    let a11 = p11[3] as u32;
+                    let sum_a = a00 + a10 + a01 + a11;
+                    let d = ox * 4;
+                    if sum_a > 0 {
+                        let half_a = sum_a / 2;
+                        for c in 0..3 {
+                            let sum_c = p00[c] as u32 * a00
+                                + p10[c] as u32 * a10
+                                + p01[c] as u32 * a01
+                                + p11[c] as u32 * a11;
+                            dst_row[d + c] = ((sum_c + half_a) / sum_a) as u8;
+                        }
+                        dst_row[d + 3] = ((sum_a + 2) >> 2) as u8;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // General box filter for odd or single-pixel dimensions using u64 to prevent overflow.
+    for oy in 0..nh {
+        let (ytaps, ycount, ysum) = mip_taps(oy, sh, nh);
+        let dst_row = &mut out[oy * nw * 4..(oy + 1) * nw * 4];
+        for ox in 0..nw {
+            let (xtaps, xcount, xsum) = mip_taps(ox, sw, nw);
+            let total_w = xsum * ysum;
+            let half_w = total_w / 2;
+            let d = ox * 4;
+            if opaque {
+                let mut sum = [0u64; 3];
+                for &(sy, wy) in &ytaps[..ycount] {
+                    let row = &src[sy * sw * 4..];
+                    for &(sx, wx) in &xtaps[..xcount] {
+                        let w = wx * wy;
+                        let i = sx * 4;
+                        sum[0] += row[i] as u64 * w;
+                        sum[1] += row[i + 1] as u64 * w;
+                        sum[2] += row[i + 2] as u64 * w;
+                    }
+                }
+                dst_row[d] = ((sum[0] + half_w) / total_w) as u8;
+                dst_row[d + 1] = ((sum[1] + half_w) / total_w) as u8;
+                dst_row[d + 2] = ((sum[2] + half_w) / total_w) as u8;
+                dst_row[d + 3] = 255;
+            } else {
+                let mut sum = [0u64; 3];
+                let mut sum_a = 0u64;
+                for &(sy, wy) in &ytaps[..ycount] {
+                    let row = &src[sy * sw * 4..];
+                    for &(sx, wx) in &xtaps[..xcount] {
+                        let i = sx * 4;
+                        let wa = wx * wy * row[i + 3] as u64;
+                        sum[0] += row[i] as u64 * wa;
+                        sum[1] += row[i + 1] as u64 * wa;
+                        sum[2] += row[i + 2] as u64 * wa;
+                        sum_a += wa;
+                    }
+                }
+                if sum_a > 0 {
+                    let half_a = sum_a / 2;
+                    dst_row[d] = ((sum[0] + half_a) / sum_a) as u8;
+                    dst_row[d + 1] = ((sum[1] + half_a) / sum_a) as u8;
+                    dst_row[d + 2] = ((sum[2] + half_a) / sum_a) as u8;
+                    dst_row[d + 3] = ((sum_a + half_w) / total_w) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_mip_chain(base_bgra: &[u8], base_w: u32, base_h: u32) -> Vec<MipLevel> {
+    let mut levels = Vec::new();
+    let mut w = base_w as usize;
+    let mut h = base_h as usize;
+    if w == 0 || h == 0 || (w == 1 && h == 1) {
+        return levels;
+    }
+    let opaque = base_bgra.chunks_exact(4).all(|p| p[3] == 255);
+    while w > 1 || h > 1 {
+        let nw = (w / 2).max(1);
+        let nh = (h / 2).max(1);
+        let prev = levels
+            .last()
+            .map(|lvl: &MipLevel| lvl.bgra.as_slice())
+            .unwrap_or(base_bgra);
+        let bgra = downsample_level(prev, w, h, nw, nh, opaque);
+        levels.push(MipLevel {
+            width: nw as u32,
+            height: nh as u32,
+            bgra,
+        });
+        w = nw;
+        h = nh;
+    }
+    levels
+}
+
 impl ImageFrame {
+    pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            bgra,
+            mips: MipCache::default(),
+        }
+    }
+
     pub fn from_rgb(frame: crate::video::Frame<'_>) -> Self {
         let width = frame.width as u32;
         let height = frame.height as u32;
         let mut bgra = Vec::new();
         rgb_to_bgra_into(&frame, &mut bgra);
-        Self {
-            width,
-            height,
-            bgra,
+        Self::new(width, height, bgra)
+    }
+
+    /// Returns mip `level` (`0` is the base frame, clamped to the smallest generated level).
+    fn mip_level(&self, level: usize) -> (u32, u32, &[u8]) {
+        if level == 0 || (self.width <= 1 && self.height <= 1) {
+            return (self.width, self.height, &self.bgra);
         }
+        let levels = self
+            .mips
+            .0
+            .get_or_init(|| build_mip_chain(&self.bgra, self.width, self.height));
+        if levels.is_empty() {
+            return (self.width, self.height, &self.bgra);
+        }
+        let mip = &levels[(level - 1).min(levels.len() - 1)];
+        (mip.width, mip.height, &mip.bgra)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mip_count(&self) -> Option<usize> {
+        self.mips.0.get().map(Vec::len)
     }
 }

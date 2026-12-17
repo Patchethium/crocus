@@ -382,11 +382,11 @@ impl Preview {
             }
             Ok(Event::Frame(n, frame)) if target == Some(n) || playing => {
                 self.size = (frame.width, frame.height);
-                self.last_frame = Some(Arc::new(ImageFrame {
-                    width: frame.width,
-                    height: frame.height,
-                    bgra: frame.planes[0].clone(),
-                }));
+                self.last_frame = Some(Arc::new(ImageFrame::new(
+                    frame.width,
+                    frame.height,
+                    frame.planes[0].clone(),
+                )));
                 self.serial += 1;
                 match self.surface.push_bytes(frame, self.serial) {
                     Ok(()) => self.shown = Some(n),

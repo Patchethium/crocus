@@ -107,20 +107,12 @@ fn png_with_transparency_and_jpeg_decode_cleanly() {
 #[test]
 fn compositing_layers_transforms_opacity_rotation_fit_and_fill() {
     // 40x20 green background (2:1 aspect ratio)
-    let mut bg = ImageFrame {
-        width: 40,
-        height: 20,
-        bgra: vec![0; 40 * 20 * 4],
-    };
+    let mut bg = ImageFrame::new(40, 20, vec![0; 40 * 20 * 4]);
     for p in bg.bgra.chunks_exact_mut(4) {
         p.copy_from_slice(&[0, 200, 0, 255]);
     }
     // 20x20 red square overlay with left half opaque, right half transparent
-    let mut fg = ImageFrame {
-        width: 20,
-        height: 20,
-        bgra: vec![0; 20 * 20 * 4],
-    };
+    let mut fg = ImageFrame::new(20, 20, vec![0; 20 * 20 * 4]);
     for y in 0..20 {
         for x in 0..20 {
             let i = (y * 20 + x) * 4;
@@ -469,11 +461,7 @@ fn width_height_chain_lock_sliders_and_on_screen_anchor_drag() {
 
 #[test]
 fn composite_fast_paths_reuse_buffer_and_convert_rgb() {
-    let mut src = ImageFrame {
-        width: 4,
-        height: 4,
-        bgra: vec![0; 4 * 4 * 4],
-    };
+    let mut src = ImageFrame::new(4, 4, vec![0; 4 * 4 * 4]);
     for y in 0..4 {
         for x in 0..4 {
             let i = (y * 4 + x) * 4;
@@ -492,11 +480,11 @@ fn composite_fast_paths_reuse_buffer_and_convert_rgb() {
     assert_eq!(dst, src.bgra);
 
     // A 1:1 layer at an integer offset keeps background opaque black and copies pixels.
-    let small = ImageFrame {
-        width: 2,
-        height: 2,
-        bgra: vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
-    };
+    let small = ImageFrame::new(
+        2,
+        2,
+        vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
+    );
     // Fit base is 2 on the 4x4 canvas; scale 0.5 makes the layer map 1:1 at (2, 0).
     let offset = Transform {
         x: 1.0,
@@ -513,11 +501,7 @@ fn composite_fast_paths_reuse_buffer_and_convert_rgb() {
     assert_eq!(px(&dst, 4, 1, 0), [0, 0, 0, 255]);
 
     // Transparent full-canvas pixels blend against the opaque black canvas.
-    let mut clear = ImageFrame {
-        width: 2,
-        height: 2,
-        bgra: vec![0; 2 * 2 * 4],
-    };
+    let mut clear = ImageFrame::new(2, 2, vec![0; 2 * 2 * 4]);
     clear.bgra[4..8].copy_from_slice(&[0, 0, 200, 255]);
     let out = compositor::composite(2, 2, &[(&clear, Transform::default())]);
     assert_eq!(px(&out, 2, 0, 0), [0, 0, 0, 255]);
@@ -536,4 +520,88 @@ fn composite_fast_paths_reuse_buffer_and_convert_rgb() {
     let image = ImageFrame::from_rgb(frame);
     assert_eq!((image.width, image.height), (2, 1));
     assert_eq!(image.bgra, converted);
+}
+
+#[test]
+fn mipmap_downscaling_avoids_aliasing_and_caches_lazily() {
+    // 16x16 image with 1px white vertical stripes every 4 columns (average luminance = 255 / 4).
+    // Plain 2x2 bilinear sampling at 0.25x skips every white column and outputs solid black.
+    let mut bgra = vec![0u8; 16 * 16 * 4];
+    for y in 0..16 {
+        for x in 0..16 {
+            let i = (y * 16 + x) * 4;
+            let v = if x % 4 == 0 { 255 } else { 0 };
+            bgra[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let frame = ImageFrame::new(16, 16, bgra.clone());
+    let fresh = ImageFrame::new(16, 16, bgra);
+    assert_eq!(frame.mip_count(), None);
+
+    // Scales above 0.5 do not generate mipmaps.
+    let _ = compositor::composite(12, 12, &[(&frame, Transform::default())]);
+    assert_eq!(frame.mip_count(), None);
+
+    // Downscaling to 4x4 (0.25x) builds the mip chain (8, 4, 2, 1) and preserves average brightness.
+    let out = compositor::composite(4, 4, &[(&frame, Transform::default())]);
+    assert_eq!(frame.mip_count(), Some(4));
+    assert_eq!(frame, fresh);
+    for y in 0..4 {
+        for x in 0..4 {
+            let p = px(&out, 4, x, y);
+            assert!(
+                (p[0] as i32 - 64).abs() <= 1
+                    && (p[1] as i32 - 64).abs() <= 1
+                    && (p[2] as i32 - 64).abs() <= 1
+                    && p[3] == 255,
+                "unexpected pixel at ({x}, {y}): {p:?}"
+            );
+        }
+    }
+
+    // Rotating 90 degrees while downscaling also uses the mip level.
+    let rot = Transform {
+        rotation: 90.0,
+        ..Default::default()
+    };
+    let rot_out = compositor::composite(4, 4, &[(&frame, rot)]);
+    let center = px(&rot_out, 4, 2, 2);
+    assert!((center[0] as i32 - 64).abs() <= 1, "{center:?}");
+}
+
+#[test]
+fn mipmap_uses_alpha_weighting_and_handles_odd_dimensions() {
+    // Alternating opaque red and transparent black columns.
+    // Alpha-weighted averaging yields 50% pure red rather than 50% dark red.
+    let mut fg_bgra = vec![0u8; 4 * 4 * 4];
+    for y in 0..4 {
+        for x in 0..4 {
+            let i = (y * 4 + x) * 4;
+            if x % 2 == 0 {
+                fg_bgra[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+    }
+    let fg = ImageFrame::new(4, 4, fg_bgra);
+    let white = ImageFrame::new(2, 2, vec![255; 2 * 2 * 4]);
+    let out = compositor::composite(
+        2,
+        2,
+        &[(&white, Transform::default()), (&fg, Transform::default())],
+    );
+    let blended = px(&out, 2, 0, 0);
+    assert!(
+        blended[2] >= 253 && (blended[1] as i32 - 127).abs() <= 2 && blended[3] == 255,
+        "expected clean red-over-white blend without dark fringe, got {blended:?}"
+    );
+
+    // Odd-width 3x1 image: [black, black, white] must include the trailing pixel (255 / 3 = 85).
+    let odd_opaque = ImageFrame::new(3, 1, vec![0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255]);
+    let odd_out = compositor::composite(1, 1, &[(&odd_opaque, Transform::default())]);
+    assert_eq!(px(&odd_out, 1, 0, 0), [85, 85, 85, 255]);
+
+    // Odd-width transparent 3x1 image: [transparent, transparent, opaque green].
+    let odd_alpha = ImageFrame::new(3, 1, vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255]);
+    let odd_alpha_out = compositor::composite(1, 1, &[(&odd_alpha, Transform::default())]);
+    assert_eq!(px(&odd_alpha_out, 1, 0, 0), [0, 85, 0, 255]);
 }
