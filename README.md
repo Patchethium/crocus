@@ -144,6 +144,22 @@ do not download the movie. Release builds exclude the sample loader.
   drives playback using source presentation timestamps. The audio rate is
   stored for future audio support. See the [project schema](docs/PROJECT.md).
 
+### PSD layer visibility
+
+Select a PSD object, press **T** and open **PSD Layers**. The inspector shows
+the selected document before timeline transforms and effects, even when the
+playhead is outside the clip. The checkerboard marks transparency and appears
+only in the inspector and thumbnails. Hidden layers keep their thumbnails.
+
+Layer changes initially apply to the entire clip. To animate a change, place
+the playhead inside the clip and click **Add layer key** or right-click the
+object and choose **Add layer keyframe**. Move to another frame and toggle a
+layer or group. Each edit records the complete visibility settings at that
+frame. The settings hold until the next layer key. Cyan squares along the
+bottom edge mark these keys. Select a keyed frame and click **Delete layer
+key** to remove its snapshot. Transform keys and easing remain independent.
+The PSDToolKit rules switch applies to the entire clip.
+
 ### Transform keyframes
 
 1. Place the playhead inside a video, still image or PSD object. Right-click

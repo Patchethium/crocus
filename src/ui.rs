@@ -171,7 +171,17 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
     const MENU_W: f32 = 240.;
     let (px, py, target) = s.context_menu.as_ref().unwrap();
     let keys = target.as_ref().and_then(|id| s.keyframe_status(id));
-    let height = if keys.is_some() { 681. } else { 586. };
+    let psd = target
+        .as_ref()
+        .and_then(|id| s.psd_info(id))
+        .filter(|i| !i.doc.nodes.is_empty());
+    let height = if psd.is_some() {
+        710.
+    } else if keys.is_some() {
+        681.
+    } else {
+        586.
+    };
     let (x, y) = menu_position(*px, *py, MENU_W, height, w, h);
     let mut menu = col()
         .key("edit-menu")
@@ -187,6 +197,19 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
         .border(1., Color::srgb(0x44465a))
         .on_press(|_: &mut Editor| {});
     if let Some((editable, exists)) = keys {
+        if let Some(info) = psd {
+            menu = menu.child(command_row(
+                "psd-context-key",
+                if info.keyed {
+                    "Delete layer keyframe"
+                } else {
+                    "Add layer keyframe"
+                },
+                "",
+                editable && info.unlocked,
+                Editor::context_psd_key,
+            ));
+        }
         menu = menu
             .child(command_row(
                 "add-keyframe",
@@ -1225,8 +1248,8 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
     if active_tab == InspectorTab::Easing {
         return panel.child(easing_panel(s, body_h, overlays));
     }
-    if let (InspectorTab::PsdLayers, Some((_, doc, rules, overrides))) = (active_tab, &psd_info) {
-        return panel.child(psd_layers_inspector(doc, *rules, overrides, body_h));
+    if let (InspectorTab::PsdLayers, Some(info)) = (active_tab, &psd_info) {
+        return panel.child(psd_layers_inspector(info, body_h));
     }
 
     let pw = s.project.settings.width.max(1) as f64;
@@ -1660,17 +1683,35 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
             ));
     }
 
-    fn psd_layers_inspector(
-        doc: &psd::PsdDocument,
-        rules: bool,
-        overrides: &std::collections::BTreeMap<String, bool>,
-        body_h: f32,
-    ) -> El {
+    fn psd_layers_inspector(info: &crate::PsdInspector<'_>, body_h: f32) -> El {
+        use crate::PsdEdit;
+        let (doc, rules, overrides) = (info.doc, info.rules, info.overrides);
+        let can_edit = info.unlocked && (!info.animated || info.inside);
+        let preview_h = (body_h * 0.36).clamp(72., 168.);
+        let ratio = doc.width as f32 / doc.height.max(1) as f32;
+        let hash = psd::config_hash(overrides, rules) ^ info.generation;
+        let preview = el()
+            .key("psd-preview")
+            .size(244., preview_h)
+            .radius(5.)
+            .fill(Color::srgb(0x101119))
+            .center()
+            .child(
+                el().key("psd-preview-canvas")
+                    .size((preview_h * ratio).min(244.), (244. / ratio).min(preview_h))
+                    .effect(crate::compositor::PSD_EFFECT_MARK)
+                    .effect_data([
+                        f32::from_bits(hash as u32),
+                        f32::from_bits((hash >> 32) as u32),
+                        0.,
+                        0.,
+                    ]),
+            );
         let local = doc.resolve_local_visibility(overrides, rules);
         let mut list = col()
             .key("psd-layers-list")
             .w(252.)
-            .h((body_h - 68.).max(60.))
+            .h((body_h - preview_h - 72.).max(72.))
             .gap(2.)
             .scroll(ScrollSpec::default());
         if doc.nodes.is_empty() {
@@ -1715,7 +1756,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                 let mut item = row()
                     .key(format!("psd-node-{idx}"))
                     .w(244.)
-                    .h(26.)
+                    .h(34.)
                     .px(6.)
                     .gap(6.)
                     .radius(4.)
@@ -1734,6 +1775,13 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                                 if forced { 0xd9cfff } else { 0xf2eeff },
                             )),
                     )
+                    .child(if let Some(layer) = &node.layer {
+                        el().key(format!("psd-thumb-{idx}"))
+                            .size(28., 28.)
+                            .native_surface(&layer.thumbnail, SurfaceFit::Fit)
+                    } else {
+                        el().w(0.)
+                    })
                     .child(
                         text(title)
                             .font(TextStyle::new(11., if node.is_group { 600. } else { 400. }))
@@ -1742,14 +1790,14 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                             .min_w(0.)
                             .truncate(),
                     );
-                if !forced {
+                if !forced && can_edit {
                     item = item
                         .role("button")
                         .focusable(true)
                         .hover(Color::srgb(0x2b2d3d))
                         .on_press(move |s: &mut Editor, tx: &mut Tx| {
                             tx.instant();
-                            s.toggle_psd_layer(idx);
+                            s.edit_psd(PsdEdit::Toggle(idx));
                         });
                 }
                 list = list.child(item);
@@ -1760,6 +1808,8 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
             .w(252.)
             .h(body_h)
             .gap(8.)
+            .scroll(ScrollSpec::default())
+            .child(preview)
             .child(
                 row()
                     .items_center()
@@ -1768,6 +1818,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                     .child(el().grow(1.))
                     .child(
                         el().key("psd-toolkit-toggle")
+                            .disabled(!info.unlocked)
                             .label("Toggle PSDToolKit naming rules")
                             .role("button")
                             .focusable(true)
@@ -1779,7 +1830,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                             .center()
                             .on_press(|s: &mut Editor, tx: &mut Tx| {
                                 tx.instant();
-                                s.toggle_psd_toolkit_rules();
+                                s.edit_psd(PsdEdit::Rules);
                             })
                             .child(label(if rules { "On" } else { "Off" }, 10., 600., 0xf0effa)),
                     ),
@@ -1787,6 +1838,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
             .child(
                 row()
                     .items_center()
+                    .gap(5.)
                     .child(label(
                         format!("{} layers", doc.layer_count()),
                         11.,
@@ -1794,7 +1846,27 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                         0x9ea0b2,
                     ))
                     .child(el().grow(1.))
-                    .child(button("psd-reset-layers", "Reset", Editor::reset_psd_layers).h(22.)),
+                    .child(
+                        button(
+                            "psd-layer-key",
+                            if info.keyed {
+                                "Delete layer key"
+                            } else {
+                                "Add layer key"
+                            },
+                            |s| s.edit_psd(PsdEdit::Key),
+                        )
+                        .px(6.)
+                        .disabled(!info.inside || !info.unlocked || doc.nodes.is_empty())
+                        .fill(Color::srgb(if info.keyed { 0x24625e } else { 0x353348 }))
+                        .h(22.),
+                    )
+                    .child(
+                        button("psd-reset-layers", "Reset", |s| s.edit_psd(PsdEdit::Reset))
+                            .px(6.)
+                            .disabled(!can_edit)
+                            .h(22.),
+                    ),
             )
             .child(list)
     }
@@ -2222,6 +2294,7 @@ fn monitor(s: &Editor, w: f32, h: f32, overlays: &mut Vec<El>) -> El {
         .fill(Color::srgb(0x090a0e));
     let show_anchors = s.inspector_open
         && s.inspector_tab != InspectorTab::Easing
+        && !(s.inspector_tab == InspectorTab::PsdLayers && s.inspector_psd_info().is_some())
         && s.monitor.is_none()
         && s.inspector_audio_info().is_none()
         && s.inspector_info().is_some();

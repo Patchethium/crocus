@@ -497,6 +497,24 @@ impl Editor {
                         .fill(diamond(2.5, 4.), Color::srgb(0x432a14))
                         .fill(diamond(1.9, 3.1), color);
                 }
+                if let crate::project::ObjectKind::Psd { layer_keys, .. } = &o.kind {
+                    for k in layer_keys
+                        .iter()
+                        .filter(|k| (0..o.duration).contains(&k.frame))
+                    {
+                        let frame = o.start + k.frame;
+                        let x = self.timeline.frame_to_x(frame as f64);
+                        let y = lane_top - 4.;
+                        let color = if frame == self.timeline.playhead() {
+                            0xffffff
+                        } else {
+                            0x56e4de
+                        };
+                        shape = shape
+                            .rect([x - 3., y - 3., 6., 6.], Color::srgb(0x103036))
+                            .rect([x - 2., y - 2., 4., 4.], Color::srgb(color));
+                    }
+                }
                 let crate::project::ObjectKind::Audio(p) = &o.kind else {
                     continue;
                 };

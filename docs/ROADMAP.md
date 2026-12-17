@@ -162,6 +162,8 @@ an intentional gap and an audio fade. Save, quit, reopen and export.
 - [ ] Additional effects, transitions and speed controls.
 - [ ] Text objects, fonts, subtitles and automatic subtitle generation.
 - [x] Layered PSD import (`ObjectKind::Psd`), independent layer-tree inspector and toggleable PSDToolKit naming rules (`!` forced on, `*` mutually exclusive groups).
+- [x] Isolated PSD inspector preview, per-layer thumbnails and transparency checkerboards.
+- [x] Step keyframes for PSD layer and group visibility with timeline markers and matching export.
 - [ ] Unpack `ObjectKind::Psd` into a nested sequence (once nested sequences land) and add scripted layer manipulation.
 - [ ] Nested sequences or smart objects and a scripting API. Evaluate Lua and Rhai.
 - [ ] Themes, localization, customizable keybindings and in-app help.

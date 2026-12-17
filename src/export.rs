@@ -374,8 +374,9 @@ impl Sources {
                 ObjectKind::Psd {
                     source,
                     psd_toolkit_rules,
-                    layer_overrides,
+                    ..
                 } => {
+                    let layer_overrides = obj.psd_overrides(frame).unwrap();
                     let source = *source;
                     if self.gpu.is_none() {
                         self.gpu = Some(compositor::HeadlessCompositor::new()?);
@@ -386,26 +387,10 @@ impl Sources {
                         (source.0, true)
                     } else {
                         let cfg = psd::config_hash(layer_overrides, *psd_toolkit_rules);
-                        let slot = psd::flattened_cache_slot(source.0, cfg);
-                        let sub: Vec<LayerInput<'_>> = doc
-                            .visible_layers(layer_overrides, *psd_toolkit_rules)
-                            .into_iter()
-                            .map(|(ld, opacity)| {
-                                LayerInput::from_frame(
-                                    Some((psd::layer_cache_slot(ld.layer_id), *doc_gen)),
-                                    ld.frame.as_ref(),
-                                    Transform {
-                                        opacity,
-                                        ..Default::default()
-                                    },
-                                    LayerStyle {
-                                        blend: ld.blend,
-                                        clip_to_below: ld.clip_to_below,
-                                        ..Default::default()
-                                    },
-                                )
-                            })
-                            .collect();
+                        // Reuse the stack slot across keys so animation cannot accumulate
+                        // a full-resolution texture for every visibility snapshot.
+                        let slot = psd::flattened_cache_slot(source.0, frames.len() as u64);
+                        let sub = doc.inputs(layer_overrides, *psd_toolkit_rules, *doc_gen);
                         self.gpu.as_mut().unwrap().prepare_composite_source(
                             slot,
                             cfg ^ *doc_gen,

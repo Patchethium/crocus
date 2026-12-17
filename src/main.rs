@@ -104,6 +104,26 @@ pub enum InspectorTab {
     PsdLayers,
     Easing,
 }
+struct PsdInspector<'a> {
+    id: &'a str,
+    doc: &'a psd::PsdDocument,
+    source: SourceId,
+    generation: u64,
+    rules: bool,
+    overrides: &'a BTreeMap<String, bool>,
+    keyed: bool,
+    animated: bool,
+    inside: bool,
+    unlocked: bool,
+}
+
+enum PsdEdit {
+    Toggle(usize),
+    Rules,
+    Reset,
+    Key,
+}
+
 struct PsdCompositeRef {
     doc: Arc<psd::PsdDocument>,
     rules: bool,
@@ -1076,8 +1096,14 @@ impl Editor {
                 ObjectKind::Psd {
                     source,
                     psd_toolkit_rules,
-                    layer_overrides,
-                } => (*source, Some((*psd_toolkit_rules, layer_overrides.clone()))),
+                    ..
+                } => (
+                    *source,
+                    Some((
+                        *psd_toolkit_rules,
+                        obj.psd_overrides(playhead).unwrap().clone(),
+                    )),
+                ),
                 _ => continue,
             };
             let transform = obj.transform_at(playhead);
@@ -1287,79 +1313,118 @@ impl Editor {
     fn set_inspector_tab(&mut self, tab: InspectorTab) {
         self.inspector_tab = tab;
     }
-    fn inspector_psd_info(
-        &self,
-    ) -> Option<(String, Arc<psd::PsdDocument>, bool, BTreeMap<String, bool>)> {
-        let id = self.active_inspector_id()?;
-        let obj = self
-            .project
-            .tracks
-            .iter()
-            .flat_map(|t| &t.objects)
-            .find(|o| o.id == id)?;
-        let ObjectKind::Psd {
-            source,
-            psd_toolkit_rules,
-            layer_overrides,
-        } = &obj.kind
-        else {
-            return None;
-        };
-        let doc = self.previews.get(source)?.psd.clone()?;
-        Some((id, doc, *psd_toolkit_rules, layer_overrides.clone()))
+    fn psd_info(&self, id: &str) -> Option<PsdInspector<'_>> {
+        let at = self.timeline.playhead();
+        self.project.tracks.iter().find_map(|track| {
+            let obj = track.objects.iter().find(|o| o.id == id)?;
+            let ObjectKind::Psd {
+                source,
+                psd_toolkit_rules,
+                layer_keys,
+                ..
+            } = &obj.kind
+            else {
+                return None;
+            };
+            let preview = self.previews.get(source)?;
+            Some(PsdInspector {
+                id: &obj.id,
+                doc: preview.psd.as_deref()?,
+                source: *source,
+                generation: preview.frame_gen,
+                rules: *psd_toolkit_rules,
+                overrides: obj.psd_overrides(at)?,
+                keyed: (obj.start..obj.end()).contains(&at)
+                    && layer_keys
+                        .binary_search_by_key(&(at - obj.start), |k| k.frame)
+                        .is_ok(),
+                animated: !layer_keys.is_empty(),
+                inside: (obj.start..obj.end()).contains(&at),
+                unlocked: !track.locked
+                    && self.edit.pending.is_none()
+                    && self.edit.gesture.is_none()
+                    && self.monitor.is_none(),
+            })
+        })
     }
-    fn mutate_psd_object(
-        &mut self,
-        f: impl FnOnce(&mut bool, &mut BTreeMap<String, bool>, &psd::PsdDocument) -> bool,
-    ) {
-        let Some((target_id, doc, ..)) = self.inspector_psd_info() else {
+    fn inspector_psd_info(&self) -> Option<PsdInspector<'_>> {
+        self.psd_info(&self.active_inspector_id()?)
+    }
+
+    fn edit_psd(&mut self, edit: PsdEdit) {
+        let Some(info) = self.inspector_psd_info() else {
             return;
         };
+        if !info.unlocked
+            || (!info.inside
+                && (matches!(edit, PsdEdit::Key)
+                    || info.animated && !matches!(edit, PsdEdit::Rules)))
+        {
+            return;
+        }
+        let id = info.id.to_owned();
+        let mut overrides = info.overrides.clone();
+        match edit {
+            PsdEdit::Toggle(idx) => {
+                if !info.doc.toggle_node(idx, &mut overrides, info.rules) {
+                    return;
+                }
+            }
+            PsdEdit::Reset => {
+                if overrides.is_empty() {
+                    return;
+                }
+                overrides.clear();
+            }
+            _ => {}
+        }
+        self.pause();
         let before = self.snapshot();
-        let mut changed = false;
-        if let Some(obj) = self
+        let Some(o) = self
             .project
             .tracks
             .iter_mut()
-            .flat_map(|t| &mut t.objects)
-            .find(|o| o.id == target_id)
-        {
-            if let ObjectKind::Psd {
-                psd_toolkit_rules,
-                layer_overrides,
-                ..
-            } = &mut obj.kind
-            {
-                changed = f(psd_toolkit_rules, layer_overrides, &doc);
+            .flat_map(|tr| &mut tr.objects)
+            .find(|o| o.id == id)
+        else {
+            return;
+        };
+        let ObjectKind::Psd {
+            layer_overrides,
+            layer_keys,
+            psd_toolkit_rules,
+            ..
+        } = &mut o.kind
+        else {
+            return;
+        };
+        let frame = before.at - o.start;
+        if matches!(edit, PsdEdit::Rules) {
+            *psd_toolkit_rules = !*psd_toolkit_rules;
+        } else if layer_keys.is_empty() && !matches!(edit, PsdEdit::Key) {
+            *layer_overrides = overrides;
+        } else {
+            match layer_keys.binary_search_by_key(&frame, |k| k.frame) {
+                Ok(i) if matches!(edit, PsdEdit::Key) => {
+                    layer_keys.remove(i);
+                }
+                Ok(i) => layer_keys[i].overrides = overrides,
+                Err(i) => layer_keys.insert(i, project::LayerKey { frame, overrides }),
             }
         }
-        if changed {
-            self.composite_key = None;
-            self.edited = true;
-            self.remember(before);
-        }
+        self.composite_key = None;
+        self.edited = true;
+        self.remember(before);
     }
-    fn toggle_psd_layer(&mut self, node_idx: usize) {
-        self.mutate_psd_object(|rules, overrides, doc| {
-            doc.toggle_node(node_idx, overrides, *rules)
-        });
+
+    fn context_psd_key(&mut self) {
+        let Some((_, _, Some(id))) = self.context_menu.take() else {
+            return;
+        };
+        self.select([id].into());
+        self.edit_psd(PsdEdit::Key);
     }
-    fn toggle_psd_toolkit_rules(&mut self) {
-        self.mutate_psd_object(|rules, _, _| {
-            *rules = !*rules;
-            true
-        });
-    }
-    fn reset_psd_layers(&mut self) {
-        self.mutate_psd_object(|_, overrides, _| {
-            if overrides.is_empty() {
-                false
-            } else {
-                overrides.clear();
-                true
-            }
-        });
-    }
+
     fn inspector_layer_style(&self) -> LayerStyle {
         let Some((target_id, ..)) = self.inspector_info() else {
             return LayerStyle::default();
@@ -2377,6 +2442,7 @@ fn native_menu_items() -> Vec<MenuItem<Editor>> {
 struct CrocusCompositor {
     device_key: Option<DeviceKey>,
     gpu: Option<GpuCompositor>,
+    inspector: Option<(u64, u64)>,
     last_revision: u64,
     last_size: (u32, u32),
 }
@@ -2386,6 +2452,35 @@ impl Compositor<Editor> for CrocusCompositor {
         if self.device_key != Some(f.device_key()) {
             self.release_gpu();
             self.device_key = Some(f.device_key());
+        }
+        let inspector = f
+            .effect_slot(compositor::PSD_EFFECT_MARK)
+            .and_then(|_| f.rt.state.inspector_psd_info());
+        let identity = inspector.as_ref().map(|i| {
+            let hash = psd::config_hash(i.overrides, i.rules);
+            (
+                psd::flattened_cache_slot(i.source.0, hash),
+                hash ^ i.generation,
+            )
+        });
+        let mut refresh_cache = self.inspector != identity;
+        if refresh_cache {
+            self.inspector = identity;
+            if let (Some(info), Some((slot, generation))) = (inspector, identity) {
+                let gpu = self.gpu.get_or_insert_with(|| GpuCompositor::new(f.device));
+                let sub = info.doc.inputs(info.overrides, info.rules, info.generation);
+                gpu.prepare_composite_source(
+                    f.device,
+                    f.queue,
+                    slot,
+                    generation,
+                    info.doc.width,
+                    info.doc.height,
+                    &sub,
+                );
+                // Flattening uses the same scratch canvas as the timeline.
+                self.last_size = (0, 0);
+            }
         }
         if let Some(slot) = f.effect_slot(compositor::VIEWPORT_EFFECT_MARK) {
             let max_dim = f.device.limits().max_texture_dimension_2d;
@@ -2397,26 +2492,7 @@ impl Compositor<Editor> for CrocusCompositor {
                 let ratio = cw as f64 / f.rt.state.project.settings.width.max(1) as f64;
                 for layer in &f.rt.state.composite_layers {
                     if let Some(pr) = &layer.psd {
-                        let sub: Vec<LayerInput<'_>> = pr
-                            .doc
-                            .visible_layers(&pr.overrides, pr.rules)
-                            .into_iter()
-                            .map(|(ld, opacity)| {
-                                LayerInput::from_frame(
-                                    Some((psd::layer_cache_slot(ld.layer_id), layer.frame_gen)),
-                                    ld.frame.as_ref(),
-                                    Transform {
-                                        opacity,
-                                        ..Default::default()
-                                    },
-                                    LayerStyle {
-                                        blend: ld.blend,
-                                        clip_to_below: ld.clip_to_below,
-                                        ..Default::default()
-                                    },
-                                )
-                            })
-                            .collect();
+                        let sub = pr.doc.inputs(&pr.overrides, pr.rules, layer.frame_gen);
                         gpu.prepare_composite_source(
                             f.device,
                             f.queue,
@@ -2454,6 +2530,13 @@ impl Compositor<Editor> for CrocusCompositor {
                         })
                         .collect();
                 gpu.render(f.device, f.queue, f.encoder, cw, ch, &inputs);
+                self.last_revision = rev;
+                self.last_size = (cw, ch);
+                refresh_cache = true;
+            }
+        }
+        if refresh_cache {
+            if let Some(gpu) = self.gpu.as_mut() {
                 let mut live: std::collections::HashSet<u64> =
                     f.rt.state.previews.keys().map(|id| id.0).collect();
                 for preview in f.rt.state.previews.values() {
@@ -2470,25 +2553,33 @@ impl Compositor<Editor> for CrocusCompositor {
                         live.insert(pr.cache_slot);
                     }
                 }
+                if let Some((slot, _)) = identity {
+                    live.insert(slot);
+                }
                 gpu.retain_sources(&live);
-                self.last_revision = rev;
-                self.last_size = (cw, ch);
             }
         }
         let (device, queue, clear) = (f.device, f.queue, f.rt.clear_color());
         f.prepare_ui();
         let gpu = &mut self.gpu;
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
-            if site.mark == compositor::VIEWPORT_EFFECT_MARK {
-                if let Some(gpu) = gpu.as_mut() {
-                    gpu.blit_to_slot(device, queue, pass, site);
+            let source = match site.mark {
+                compositor::VIEWPORT_EFFECT_MARK => None,
+                compositor::PSD_EFFECT_MARK => {
+                    let Some((slot, _)) = identity else { return };
+                    Some(slot)
                 }
+                _ => return,
+            };
+            if let Some(gpu) = gpu.as_mut() {
+                gpu.blit_to_slot(device, queue, pass, site, source);
             }
         });
     }
 
     fn release_gpu(&mut self) {
         self.gpu = None;
+        self.inspector = None;
         self.device_key = None;
         self.last_revision = 0;
         self.last_size = (0, 0);

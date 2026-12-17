@@ -331,3 +331,45 @@ fn acceptance_movie() {
         .contains("relink"));
     assert_eq!(fs::read(&cancel).unwrap(), b"original export");
 }
+
+#[test]
+fn psd_export_switches_on_the_exact_frame_and_seeks_backwards() {
+    let mut p = Project::default();
+    p.settings.width = 4;
+    p.settings.height = 4;
+    let id = SourceId(1);
+    p.tracks[0].objects.push(object(
+        "art",
+        10,
+        20,
+        ObjectKind::Psd {
+            source: id,
+            psd_toolkit_rules: true,
+            layer_overrides: BTreeMap::new(),
+            layer_keys: vec![
+                project::LayerKey {
+                    frame: 5,
+                    overrides: BTreeMap::from([("Red".into(), false)]),
+                },
+                project::LayerKey {
+                    frame: 9,
+                    overrides: BTreeMap::new(),
+                },
+            ],
+        },
+    ));
+    let mut sources = Sources {
+        images: BTreeMap::new(),
+        psds: BTreeMap::from([(id, (psd::tests::red_layer(), 1))]),
+        videos: BTreeMap::new(),
+        gpu: None,
+        next_gen: 2,
+    };
+    let mut out = Vec::new();
+    for (frame, red) in [(14, 255), (15, 0), (18, 0), (19, 255), (16, 0), (10, 255)] {
+        sources
+            .frame_into(&p, &BTreeMap::new(), frame, &mut out)
+            .unwrap();
+        assert_eq!(out, [0, 0, red, 255].repeat(16), "frame {frame}");
+    }
+}

@@ -138,6 +138,14 @@ pub fn validate_project(project: &Project) -> Result<(), String> {
                     obj.id, obj.start, obj.duration
                 ));
             }
+            if let ObjectKind::Psd { layer_keys, .. } = &obj.kind {
+                if layer_keys.windows(2).any(|p| p[0].frame >= p[1].frame) {
+                    return Err(format!(
+                        "PSD layer keys must be strictly ordered on object {:?}.",
+                        obj.id
+                    ));
+                }
+            }
             if !obj.keyframes.is_empty()
                 && (!obj.supports_animation()
                     || obj.keyframes.windows(2).any(|w| w[0].frame >= w[1].frame)

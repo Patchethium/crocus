@@ -142,6 +142,36 @@ A static transform can use a uniform scale or independent axis scales.
 }
 ```
 
+## PSD visibility
+
+A `psd` object references a PSD source. Its optional `layerOverrides` map
+stores visibility by hierarchical layer or group path. Missing entries use
+the document defaults. The clip-wide `psdToolkitRules` flag defaults to true
+and applies forced visibility and mutually exclusive sibling rules.
+
+```json
+{
+  "id": "portrait",
+  "type": "psd",
+  "source": "s1",
+  "start": 90,
+  "duration": 120,
+  "layerOverrides": { "Face/Smile": false },
+  "layerKeys": [
+    { "frame": 15, "overrides": { "Face/Smile": true } },
+    { "frame": 45, "overrides": {} }
+  ]
+}
+```
+
+Optional `layerKeys` hold complete override maps in strictly increasing
+clip-local frame order. The base map applies before the first key. Each key
+replaces the map on its exact frame, so the smile above appears at project
+frame 105 and returns to the PSD default at frame 135. Trims and splits
+retain off-clip keys and rebase them with the clip origin. The inspector
+clamps out-of-range times to the nearest frame in the clip. Visibility
+changes use no interpolation and have no effect on transform curves.
+
 ## Transform animation
 
 Video, image and PSD objects may include a `keyframes` array. An absent or

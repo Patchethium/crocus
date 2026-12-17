@@ -157,6 +157,22 @@ fn decode(
     }
     if psd::is_psd_file(&path) {
         let doc = Arc::new(psd::decode_psd(&path)?);
+        // Populate each retained surface once on the decode worker, including hidden layers.
+        for layer in doc.nodes.iter().filter_map(|node| node.layer.as_ref()) {
+            if progress.cancelled.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            layer.thumbnail.push_bytes(
+                ByteFrame {
+                    width: 64,
+                    height: 64,
+                    format: Format::Bgra,
+                    color: Default::default(),
+                    planes: [compositor::layer_thumbnail(&layer.frame), Vec::new()],
+                },
+                1,
+            )?;
+        }
         let thumb_bytes = compositor::thumbnail_bgra(&doc.merged);
         let thumb = ByteFrame {
             width: 96,
@@ -498,6 +514,62 @@ mod tests {
             deterministic: false,
         };
         (preview, rx, tx)
+    }
+
+    #[test]
+    fn psd_inspector_keys_are_independent_and_undoable() {
+        use crate::{editing::Action, Editor, MediaKind, PsdEdit};
+        let (mut preview, _, _) = preview();
+        let doc = crate::psd::tests::red_layer();
+        preview.last_frame = Some(doc.merged.clone());
+        preview.psd = Some(Arc::new(doc));
+        preview.frame_gen = 1;
+        let mut editor = Editor::new();
+        let mut media = crate::tests::media(30, 150);
+        media.kind = MediaKind::Psd;
+        let id = editor.import(media);
+        editor.previews.insert(id, preview);
+        editor.drop_excerpt(id, 0, 10);
+        let clip = editor.project.tracks[0].objects[0].id.clone();
+        editor.select([clip].into());
+        editor.timeline.set_playhead(12);
+        editor.open_inspector();
+        let mut rt = rune::Runtime::new(
+            editor,
+            crate::ui::view,
+            (1120., 760.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        rt.frame(0.);
+        rt.click("tab-psd-layers");
+        rt.frame(0.01);
+        assert!(rt.find("psd-preview-canvas").is_some());
+        assert!(rt.find("psd-thumb-0").is_some());
+        rt.click("psd-layer-key");
+        rt.state.timeline.set_playhead(16);
+        rt.frame(0.02);
+        rt.click("psd-node-0");
+        let e = &mut rt.state;
+        let obj = &e.project.tracks[0].objects[0];
+        assert!(obj.keyframes.is_empty());
+        assert!(obj.psd_overrides(15).unwrap().is_empty());
+        assert_eq!(obj.psd_overrides(16).unwrap().get("Red"), Some(&false));
+        let mut copy: crate::project::Object =
+            serde_json::from_str(&serde_json::to_string(obj).unwrap()).unwrap();
+        copy.advance(7, (30, 1));
+        copy.start += 7;
+        assert_eq!(copy.psd_overrides(17), obj.psd_overrides(17));
+        e.edit_psd(PsdEdit::Key);
+        assert!(e.inspector_psd_info().unwrap().overrides.is_empty());
+        e.command(Action::Undo);
+        assert!(e.inspector_psd_info().unwrap().keyed);
+        e.timeline.set_playhead(0);
+        e.edit_psd(PsdEdit::Toggle(0));
+        assert!(!e.inspector_psd_info().unwrap().inside);
+        assert!(e.inspector_psd_info().unwrap().overrides.is_empty());
     }
 
     fn frame(index: i64) -> Event {

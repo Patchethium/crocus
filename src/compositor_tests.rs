@@ -801,3 +801,18 @@ fn blend_modes_masks_and_clipping_masks() {
     LayerStyle::default().write_to_effects(&mut effects);
     assert!(effects.is_empty());
 }
+
+#[test]
+fn psd_thumbnail_shows_transparency_even_for_empty_layers() {
+    for frame in [
+        ImageFrame::new(0, 0, vec![]),
+        ImageFrame::new(1, 1, vec![0, 0, 255, 0]),
+    ] {
+        let pixels = compositor::layer_thumbnail(&frame);
+        assert_eq!(pixels.len(), 64 * 64 * 4);
+        assert_ne!(pixels[0], pixels[32]);
+        assert!(pixels
+            .chunks_exact(4)
+            .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255));
+    }
+}

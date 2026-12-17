@@ -22,6 +22,7 @@ pub const BLEND_EFFECT: &str = "crocus.blend";
 pub const MASK_EFFECT: &str = "crocus.mask";
 /// `El::effect` slot tag used for the main composite preview viewport.
 pub const VIEWPORT_EFFECT_MARK: u32 = 1;
+pub const PSD_EFFECT_MARK: u32 = 2;
 
 const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
@@ -689,14 +690,20 @@ pub fn fit_thumbnail_rect(
 /// Generates a 96x54 BGRA thumbnail preserving aspect ratio with dark letterboxing and
 /// blending alpha over a subtle dark checkerboard inside the fitted image bounds.
 pub fn thumbnail_bgra(frame: &ImageFrame) -> Vec<u8> {
-    let tw = 96usize;
-    let th = 54usize;
+    thumbnail(frame, 96, 54, false)
+}
+
+pub fn layer_thumbnail(frame: &ImageFrame) -> Vec<u8> {
+    thumbnail(frame, 64, 64, true)
+}
+
+fn thumbnail(frame: &ImageFrame, tw: usize, th: usize, layer: bool) -> Vec<u8> {
     let pad = [0x19u8, 0x11u8, 0x10u8, 0xffu8]; // Matches `Color::srgb(0x101119)` in the bin UI.
     let mut out = Vec::with_capacity(tw * th * 4);
     let sw = frame.width as usize;
     let sh = frame.height as usize;
     let (ox, oy, fw, fh) = fit_thumbnail_rect(sw, sh, tw, th);
-    if fw == 0 || fh == 0 {
+    if !layer && (fw == 0 || fh == 0) {
         for _ in 0..tw * th {
             out.extend_from_slice(&pad);
         }
@@ -705,7 +712,12 @@ pub fn thumbnail_bgra(frame: &ImageFrame) -> Vec<u8> {
     for y in 0..th {
         for x in 0..tw {
             if x < ox || x >= ox + fw || y < oy || y >= oy + fh {
-                out.extend_from_slice(&pad);
+                if layer {
+                    let c = if (x / 8 + y / 8) % 2 == 0 { 124 } else { 88 };
+                    out.extend_from_slice(&[c, c, c, 255]);
+                } else {
+                    out.extend_from_slice(&pad);
+                }
                 continue;
             }
             let lx = x - ox;
@@ -737,7 +749,10 @@ pub fn thumbnail_bgra(frame: &ImageFrame) -> Vec<u8> {
             let a = sum_a / count;
             let inv = 1.0 - a;
             let checker = ((lx / 6) + (ly / 6)) % 2 == 0;
-            let (bg_b, bg_g, bg_r) = if checker {
+            let (bg_b, bg_g, bg_r) = if layer {
+                let c = if (x / 8 + y / 8) % 2 == 0 { 124 } else { 88 };
+                (c, c, c)
+            } else if checker {
                 (0x30u8, 0x25u8, 0x23u8)
             } else {
                 (0x40u8, 0x31u8, 0x2eu8)
@@ -1007,7 +1022,7 @@ struct BlitParams {
     slot_size: vec2<f32>,
     target_size: vec2<f32>,
     srgb_blend: f32,
-    _pad: f32,
+    checker: f32,
 }
 
 @group(0) @binding(0) var blit_tex: texture_2d<f32>;
@@ -1041,7 +1056,13 @@ fn srgb_to_linear_ch(c: f32) -> f32 {
 
 @fragment
 fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
-    let col = textureSample(blit_tex, blit_smp, in.uv);
+    var col = textureSample(blit_tex, blit_smp, in.uv);
+    // Only the isolated PSD inspector displays a checkerboard.
+    if blit_u.checker > 0.5 {
+        let tile = vec2<u32>(in.uv * blit_u.slot_size / 8.0);
+        let bg = select(0.35, 0.49, (tile.x + tile.y) % 2u == 0u);
+        col = vec4<f32>(mix(vec3<f32>(bg), col.rgb, col.a), 1.0);
+    }
     if blit_u.srgb_blend > 0.5 {
         return vec4<f32>(col.rgb, 1.0);
     }
@@ -1311,7 +1332,7 @@ pub struct GpuCompositor {
     layer_pool: UniformPool,
     blit_layout: wgpu::BindGroupLayout,
     blit_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
-    blit_buffer: wgpu::Buffer,
+    blit_buffer: [wgpu::Buffer; 2],
     src_sampler: wgpu::Sampler,
     blit_sampler: wgpu::Sampler,
     dummy_clip: CanvasTex,
@@ -1502,11 +1523,13 @@ impl GpuCompositor {
                 },
             ],
         });
-        let blit_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("crocus-blit-u"),
-            size: BLIT_UNIFORM_SIZE as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let blit_buffer = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("crocus-blit-u"),
+                size: BLIT_UNIFORM_SIZE as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
 
         let src_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2096,10 +2119,15 @@ impl GpuCompositor {
         queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'_>,
         site: &EffectSite<'_>,
+        psd_slot: Option<u64>,
     ) {
-        let Some(pp) = self.ping_pong.as_ref() else {
-            return;
+        let view = match psd_slot {
+            Some(slot) => self.sources.get(&slot).map(|s| &s.full_view),
+            None => self.ping_pong.as_ref().map(|pp| &pp.read().view),
         };
+        let Some(view) = view else { return };
+        // Two blits in one submission must not overwrite each other's uniforms.
+        let blit_buffer = &self.blit_buffer[usize::from(psd_slot.is_some())];
         let r = site.instance.rect;
         if r[2] <= 0.0
             || r[3] <= 0.0
@@ -2152,14 +2180,14 @@ impl GpuCompositor {
             site.size[0] as f32,
             site.size[1] as f32,
             if site.srgb_blend { 1.0 } else { 0.0 },
-            0.0,
+            if psd_slot.is_some() { 1. } else { 0. },
         ]
         .into_iter()
         .enumerate()
         {
             bytes[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
         }
-        queue.write_buffer(&self.blit_buffer, 0, &bytes);
+        queue.write_buffer(blit_buffer, 0, &bytes);
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("crocus-blit-bind"),
@@ -2167,7 +2195,7 @@ impl GpuCompositor {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&pp.read().view),
+                    resource: wgpu::BindingResource::TextureView(view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -2175,7 +2203,7 @@ impl GpuCompositor {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: self.blit_buffer.as_entire_binding(),
+                    resource: blit_buffer.as_entire_binding(),
                 },
             ],
         });

@@ -238,7 +238,32 @@ impl Keyframe {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayerKey {
+    pub frame: i64,
+    pub overrides: BTreeMap<String, bool>,
+}
+
 impl Object {
+    // Visibility is held until the next layer key and never uses transform easing.
+    pub fn psd_overrides(&self, at: i64) -> Option<&BTreeMap<String, bool>> {
+        let ObjectKind::Psd {
+            layer_overrides,
+            layer_keys,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        let local = (at - self.start).clamp(0, self.duration - 1);
+        let i = layer_keys.partition_point(|key| key.frame <= local);
+        Some(if i == 0 {
+            layer_overrides
+        } else {
+            &layer_keys[i - 1].overrides
+        })
+    }
+
     pub fn supports_animation(&self) -> bool {
         matches!(
             self.kind,
@@ -349,6 +374,11 @@ impl Object {
     }
     pub fn advance(&mut self, frames: i64, rate: (i32, i32)) {
         // Keep off-clip keys so extending a trim can recover the original motion.
+        if let ObjectKind::Psd { layer_keys, .. } = &mut self.kind {
+            for key in layer_keys {
+                key.frame = key.frame.saturating_sub(frames);
+            }
+        }
         for key in &mut self.keyframes {
             key.frame = key.frame.saturating_sub(frames);
         }
@@ -389,6 +419,8 @@ pub enum ObjectKind {
             rename = "layerOverrides"
         )]
         layer_overrides: BTreeMap<String, bool>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "layerKeys")]
+        layer_keys: Vec<LayerKey>,
     },
     Text {
         content: String,

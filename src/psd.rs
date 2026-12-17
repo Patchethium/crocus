@@ -1,5 +1,5 @@
 //! Layered PSD decoding (via the `psd` crate) and PSDToolKit naming-rule evaluation.
-use crate::compositor::{BlendMode, ImageFrame};
+use crate::compositor::{BlendMode, ImageFrame, LayerInput, LayerStyle, Transform};
 use std::{
     collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet},
     fs,
@@ -54,6 +54,7 @@ pub struct PsdLayerData {
     pub frame: Arc<ImageFrame>,
     /// Process-unique ID for GPU texture caching.
     pub layer_id: u64,
+    pub thumbnail: rune::NativeSurface,
     pub blend: BlendMode,
     pub clip_to_below: bool,
 }
@@ -86,6 +87,41 @@ pub struct PsdDocument {
 }
 
 impl PsdDocument {
+    /// Flatten the same stack for the inspector, timeline and export.
+    pub fn inputs(
+        &self,
+        overrides: &BTreeMap<String, bool>,
+        rules: bool,
+        generation: u64,
+    ) -> Vec<LayerInput<'_>> {
+        if self.layer_count() == 0 {
+            return vec![LayerInput::from_frame(
+                None,
+                &self.merged,
+                Transform::default(),
+                LayerStyle::default(),
+            )];
+        }
+        self.visible_layers(overrides, rules)
+            .into_iter()
+            .map(|(ld, opacity)| {
+                LayerInput::from_frame(
+                    Some((layer_cache_slot(ld.layer_id), generation)),
+                    &ld.frame,
+                    Transform {
+                        opacity,
+                        ..Default::default()
+                    },
+                    LayerStyle {
+                        blend: ld.blend,
+                        clip_to_below: ld.clip_to_below,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// Returns the number of leaf layers.
     pub fn layer_count(&self) -> usize {
         self.nodes.iter().filter(|n| !n.is_group).count()
@@ -353,6 +389,7 @@ pub fn decode_psd(path: &Path) -> Result<PsdDocument, String> {
             layer: Some(PsdLayerData {
                 frame,
                 layer_id: next_layer_id(),
+                thumbnail: rune::NativeSurface::new(),
                 blend: map_blend_mode(&blend_name),
                 clip_to_below: layer.is_clipping_mask(),
             }),
@@ -410,17 +447,36 @@ pub const fn layer_cache_slot(layer_id: u64) -> u64 {
     (1u64 << 62) | (layer_id & ((1u64 << 61) - 1))
 }
 
-/// GPU source cache slot for a flattened PSD instance keyed by source ID and config hash.
-pub fn flattened_cache_slot(source_id: u64, cfg_hash: u64) -> u64 {
+/// GPU source cache slot for a flattened PSD instance keyed by source ID and variant.
+pub fn flattened_cache_slot(source_id: u64, variant: u64) -> u64 {
     let mut h = DefaultHasher::new();
     source_id.hash(&mut h);
-    cfg_hash.hash(&mut h);
+    variant.hash(&mut h);
     (1u64 << 61) | (h.finish() & ((1u64 << 60) - 1))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn red_layer() -> PsdDocument {
+        let merged = Arc::new(ImageFrame::new(4, 4, [0, 0, 255, 255].repeat(16)));
+        let mut node = mock_node("Red", "Red", true, false);
+        node.layer = Some(PsdLayerData {
+            frame: merged.clone(),
+            layer_id: next_layer_id(),
+            thumbnail: rune::NativeSurface::new(),
+            blend: BlendMode::Normal,
+            clip_to_below: false,
+        });
+        PsdDocument {
+            width: 4,
+            height: 4,
+            nodes: vec![node],
+            roots: vec![0],
+            merged,
+        }
+    }
 
     fn mock_node(name: &str, key: &str, default_visible: bool, is_group: bool) -> PsdNode {
         PsdNode {
@@ -567,6 +623,7 @@ mod tests {
             duration: 60,
             kind: ObjectKind::Psd {
                 source: SourceId(1),
+                layer_keys: vec![],
                 psd_toolkit_rules: false,
                 layer_overrides: overrides.clone(),
             },
@@ -578,6 +635,7 @@ mod tests {
             parsed.tracks[0].objects[0].kind,
             ObjectKind::Psd {
                 source: SourceId(1),
+                layer_keys: vec![],
                 psd_toolkit_rules: false,
                 layer_overrides: overrides,
             }

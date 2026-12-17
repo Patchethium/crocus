@@ -751,6 +751,7 @@ impl Editor {
             let kind = if media.kind == crate::media::MediaKind::Psd {
                 ObjectKind::Psd {
                     source: id,
+                    layer_keys: vec![],
                     psd_toolkit_rules: true,
                     layer_overrides: std::collections::BTreeMap::new(),
                 }
