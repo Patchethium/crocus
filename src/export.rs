@@ -277,6 +277,7 @@ impl Sources {
         if visible.len() == 1 {
             let obj = visible[0].1;
             let transform = Transform::from_effects(&obj.effects);
+            let style = LayerStyle::from_effects(&obj.effects);
             match &obj.kind {
                 ObjectKind::Video(v) => {
                     let index = obj
@@ -294,7 +295,8 @@ impl Sources {
                         rgb.width as u32,
                         rgb.height as u32,
                         transform,
-                    ) {
+                    ) && style.is_default()
+                    {
                         compositor::rgb_to_bgra_into(&rgb, out);
                         return Ok(());
                     }
@@ -304,6 +306,7 @@ impl Sources {
                         key: Some((v.source.0, gen)),
                         frame: &image,
                         transform,
+                        style,
                     };
                     return self.gpu()?.render_bgra(
                         p.settings.width,
@@ -319,6 +322,7 @@ impl Sources {
                         key: Some((source.0, *gen)),
                         frame: image,
                         transform,
+                        style,
                     };
                     if self.gpu.is_none() {
                         self.gpu = Some(compositor::HeadlessCompositor::new()?);
@@ -357,18 +361,23 @@ impl Sources {
                 ObjectKind::Image { source } => (*source, OwnedOrCached::Cached(*source)),
                 _ => continue,
             };
-            frames.push((item, Transform::from_effects(&obj.effects)));
+            frames.push((
+                item,
+                Transform::from_effects(&obj.effects),
+                LayerStyle::from_effects(&obj.effects),
+            ));
         }
         if self.gpu.is_none() {
             self.gpu = Some(compositor::HeadlessCompositor::new()?);
         }
         let layers: Vec<_> = frames
             .iter()
-            .map(|((src_id, item), transform)| match item {
+            .map(|((src_id, item), transform, style)| match item {
                 OwnedOrCached::Owned(image, gen) => LayerInput {
                     key: Some((src_id.0, *gen)),
                     frame: image,
                     transform: *transform,
+                    style: *style,
                 },
                 OwnedOrCached::Cached(id) => {
                     let (image, gen) = &self.images[id];
@@ -376,6 +385,7 @@ impl Sources {
                         key: Some((id.0, *gen)),
                         frame: image,
                         transform: *transform,
+                        style: *style,
                     }
                 }
             })

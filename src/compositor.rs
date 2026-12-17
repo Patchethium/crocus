@@ -18,10 +18,308 @@ use std::{
 
 pub const TRANSFORM_EFFECT: &str = "crocus.transform";
 pub const OPACITY_EFFECT: &str = "crocus.opacity";
+pub const BLEND_EFFECT: &str = "crocus.blend";
+pub const MASK_EFFECT: &str = "crocus.mask";
 /// `El::effect` slot tag used for the main composite preview viewport.
 pub const VIEWPORT_EFFECT_MARK: u32 = 1;
 
 const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Add,
+    Darken,
+    Lighten,
+    Difference,
+    SoftLight,
+}
+
+impl BlendMode {
+    pub const ALL: &'static [Self] = &[
+        Self::Normal,
+        Self::Multiply,
+        Self::Screen,
+        Self::Overlay,
+        Self::Add,
+        Self::Darken,
+        Self::Lighten,
+        Self::Difference,
+        Self::SoftLight,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Multiply => "multiply",
+            Self::Screen => "screen",
+            Self::Overlay => "overlay",
+            Self::Add => "add",
+            Self::Darken => "darken",
+            Self::Lighten => "lighten",
+            Self::Difference => "difference",
+            Self::SoftLight => "softLight",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Multiply => "Multiply",
+            Self::Screen => "Screen",
+            Self::Overlay => "Overlay",
+            Self::Add => "Add",
+            Self::Darken => "Darken",
+            Self::Lighten => "Lighten",
+            Self::Difference => "Difference",
+            Self::SoftLight => "Soft Light",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "normal" => Some(Self::Normal),
+            "multiply" => Some(Self::Multiply),
+            "screen" => Some(Self::Screen),
+            "overlay" => Some(Self::Overlay),
+            "add" => Some(Self::Add),
+            "darken" => Some(Self::Darken),
+            "lighten" => Some(Self::Lighten),
+            "difference" => Some(Self::Difference),
+            "softLight" => Some(Self::SoftLight),
+            _ => None,
+        }
+    }
+
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Normal => 0,
+            Self::Multiply => 1,
+            Self::Screen => 2,
+            Self::Overlay => 3,
+            Self::Add => 4,
+            Self::Darken => 5,
+            Self::Lighten => 6,
+            Self::Difference => 7,
+            Self::SoftLight => 8,
+        }
+    }
+
+    pub fn step(self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as isize;
+        let len = Self::ALL.len() as isize;
+        Self::ALL[((idx + delta).rem_euclid(len)) as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MaskShape {
+    #[default]
+    None,
+    Rectangle,
+    Ellipse,
+}
+
+impl MaskShape {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Rectangle => "rectangle",
+            Self::Ellipse => "ellipse",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Self::None),
+            "rectangle" => Some(Self::Rectangle),
+            "ellipse" => Some(Self::Ellipse),
+            _ => None,
+        }
+    }
+
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Rectangle => 1,
+            Self::Ellipse => 2,
+        }
+    }
+}
+
+/// Optional geometric mask evaluated in canvas pixel space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mask {
+    pub shape: MaskShape,
+    /// Offset from canvas center in canvas pixels.
+    pub x: f64,
+    pub y: f64,
+    /// Width and height as fractions of the canvas size (`0.0..=2.0`).
+    pub width: f64,
+    pub height: f64,
+    /// Clockwise rotation in degrees.
+    pub rotation: f64,
+    /// Soft edge feather in canvas pixels (`>= 0.0`).
+    pub feather: f64,
+    /// Keeps pixels outside the shape when true.
+    pub invert: bool,
+}
+
+impl Default for Mask {
+    fn default() -> Self {
+        Self {
+            shape: MaskShape::None,
+            x: 0.0,
+            y: 0.0,
+            width: 0.5,
+            height: 0.5,
+            rotation: 0.0,
+            feather: 0.0,
+            invert: false,
+        }
+    }
+}
+
+impl Mask {
+    pub fn is_active(self) -> bool {
+        self.shape != MaskShape::None
+    }
+
+    pub fn scaled_for_canvas(mut self, ratio: f64) -> Self {
+        self.x *= ratio;
+        self.y *= ratio;
+        self.feather *= ratio;
+        self
+    }
+}
+
+/// Per-layer compositing style stored in `crocus.blend` and `crocus.mask` effects.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct LayerStyle {
+    pub blend: BlendMode,
+    /// Clips this layer to the alpha of the nearest unclipped layer below it.
+    pub clip_to_below: bool,
+    pub mask: Mask,
+}
+
+impl LayerStyle {
+    pub fn is_default(self) -> bool {
+        self.blend == BlendMode::Normal && !self.clip_to_below && !self.mask.is_active()
+    }
+
+    pub fn scaled_for_canvas(mut self, ratio: f64) -> Self {
+        self.mask = self.mask.scaled_for_canvas(ratio);
+        self
+    }
+
+    pub fn from_effects(effects: &[Effect]) -> Self {
+        let mut s = Self::default();
+        for effect in effects.iter().filter(|e| e.enabled) {
+            match effect.kind.as_str() {
+                BLEND_EFFECT => {
+                    if let Some(m) = effect
+                        .params
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .and_then(BlendMode::parse)
+                    {
+                        s.blend = m;
+                    }
+                    if let Some(c) = effect.params.get("clipToBelow").and_then(|v| v.as_bool()) {
+                        s.clip_to_below = c;
+                    }
+                }
+                MASK_EFFECT => {
+                    if let Some(sh) = effect
+                        .params
+                        .get("shape")
+                        .and_then(|v| v.as_str())
+                        .and_then(MaskShape::parse)
+                    {
+                        s.mask.shape = sh;
+                    }
+                    if let Some(v) = effect.params.get("x").and_then(|v| v.as_f64()) {
+                        s.mask.x = v;
+                    }
+                    if let Some(v) = effect.params.get("y").and_then(|v| v.as_f64()) {
+                        s.mask.y = v;
+                    }
+                    if let Some(v) = effect.params.get("width").and_then(|v| v.as_f64()) {
+                        s.mask.width = v.clamp(0.01, 2.0);
+                    }
+                    if let Some(v) = effect.params.get("height").and_then(|v| v.as_f64()) {
+                        s.mask.height = v.clamp(0.01, 2.0);
+                    }
+                    if let Some(v) = effect.params.get("rotation").and_then(|v| v.as_f64()) {
+                        s.mask.rotation = v;
+                    }
+                    if let Some(v) = effect.params.get("feather").and_then(|v| v.as_f64()) {
+                        s.mask.feather = v.max(0.0);
+                    }
+                    if let Some(v) = effect.params.get("invert").and_then(|v| v.as_bool()) {
+                        s.mask.invert = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn write_to_effects(self, effects: &mut Vec<Effect>) {
+        if self.blend == BlendMode::Normal && !self.clip_to_below {
+            effects.retain(|e| e.kind != BLEND_EFFECT);
+        } else {
+            let mut params = BTreeMap::new();
+            params.insert("mode".into(), json!(self.blend.as_str()));
+            if self.clip_to_below {
+                params.insert("clipToBelow".into(), json!(true));
+            }
+            if let Some(existing) = effects.iter_mut().find(|e| e.kind == BLEND_EFFECT) {
+                existing.enabled = true;
+                existing.params = params;
+            } else {
+                effects.push(Effect {
+                    id: "blend".into(),
+                    kind: BLEND_EFFECT.into(),
+                    enabled: true,
+                    params,
+                });
+            }
+        }
+
+        if !self.mask.is_active() {
+            effects.retain(|e| e.kind != MASK_EFFECT);
+        } else {
+            let mut params = BTreeMap::new();
+            params.insert("shape".into(), json!(self.mask.shape.as_str()));
+            params.insert("x".into(), json!(self.mask.x));
+            params.insert("y".into(), json!(self.mask.y));
+            params.insert("width".into(), json!(self.mask.width));
+            params.insert("height".into(), json!(self.mask.height));
+            params.insert("rotation".into(), json!(self.mask.rotation));
+            params.insert("feather".into(), json!(self.mask.feather));
+            if self.mask.invert {
+                params.insert("invert".into(), json!(true));
+            }
+            if let Some(existing) = effects.iter_mut().find(|e| e.kind == MASK_EFFECT) {
+                existing.enabled = true;
+                existing.params = params;
+            } else {
+                effects.push(Effect {
+                    id: "mask".into(),
+                    kind: MASK_EFFECT.into(),
+                    enabled: true,
+                    params,
+                });
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageFrame {
@@ -38,6 +336,7 @@ pub struct LayerInput<'a> {
     pub key: Option<(u64, u64)>,
     pub frame: &'a ImageFrame,
     pub transform: Transform,
+    pub style: LayerStyle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -479,26 +778,118 @@ struct LayerParams {
     rot: vec2<f32>,
     opacity: f32,
     lod: f32,
+    blend_mode: u32,
+    mask_shape: u32,
+    mask_invert: u32,
+    use_clip: u32,
+    mask_center: vec2<f32>,
+    mask_half: vec2<f32>,
+    mask_rot: vec2<f32>,
+    mask_feather: f32,
+    _pad: f32,
 }
 
 @group(0) @binding(0) var dst_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_smp: sampler;
+@group(0) @binding(3) var clip_tex: texture_2d<f32>;
 @group(1) @binding(0) var<uniform> layer_u: LayerParams;
 
-@fragment
-fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
-    let dst = textureLoad(dst_tex, vec2<i32>(in.pos.xy), 0);
-    let d = in.pos.xy - layer_u.center;
+fn eval_mask(pos: vec2<f32>) -> f32 {
+    if layer_u.mask_shape == 0u {
+        return 1.0;
+    }
+    let md = pos - layer_u.mask_center;
+    let p = vec2<f32>(
+        md.x * layer_u.mask_rot.x + md.y * layer_u.mask_rot.y,
+        -md.x * layer_u.mask_rot.y + md.y * layer_u.mask_rot.x,
+    );
+    let half_size = max(layer_u.mask_half, vec2<f32>(0.5));
+    var sd = 0.0;
+    if layer_u.mask_shape == 1u {
+        let q = abs(p) - half_size;
+        sd = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
+    } else {
+        let k0 = length(p / half_size);
+        let k1 = length(p / (half_size * half_size));
+        sd = select(-min(half_size.x, half_size.y), k0 * (k0 - 1.0) / max(k1, 1e-6), k1 > 1e-6);
+    }
+    let f = max(layer_u.mask_feather, 0.0);
+    let half_f = max(f * 0.5, 0.5);
+    var cov = 1.0 - smoothstep(-half_f, half_f, sd);
+    if layer_u.mask_invert != 0u {
+        cov = 1.0 - cov;
+    }
+    return cov;
+}
+
+fn soft_light_ch(b: f32, s: f32) -> f32 {
+    if s <= 0.5 {
+        return b - (1.0 - 2.0 * s) * b * (1.0 - b);
+    }
+    let d = select(sqrt(b), ((16.0 * b - 12.0) * b + 4.0) * b, b <= 0.25);
+    return b + (2.0 * s - 1.0) * (d - b);
+}
+
+fn apply_blend(b: vec3<f32>, s: vec3<f32>, mode: u32) -> vec3<f32> {
+    switch mode {
+        case 1u: { return b * s; }
+        case 2u: { return b + s - b * s; }
+        case 3u: {
+            return select(
+                vec3<f32>(1.0) - 2.0 * (vec3<f32>(1.0) - b) * (vec3<f32>(1.0) - s),
+                2.0 * b * s,
+                b < vec3<f32>(0.5),
+            );
+        }
+        case 4u: { return min(b + s, vec3<f32>(1.0)); }
+        case 5u: { return min(b, s); }
+        case 6u: { return max(b, s); }
+        case 7u: { return abs(b - s); }
+        case 8u: {
+            return vec3<f32>(
+                soft_light_ch(b.r, s.r),
+                soft_light_ch(b.g, s.g),
+                soft_light_ch(b.b, s.b),
+            );
+        }
+        default: { return s; }
+    }
+}
+
+fn sample_layer(pos: vec2<f32>) -> vec4<f32> {
+    let d = pos - layer_u.center;
     let lx = d.x * layer_u.rot.x + d.y * layer_u.rot.y;
     let ly = -d.x * layer_u.rot.y + d.y * layer_u.rot.x;
     let src_uv = vec2<f32>(lx, ly) * layer_u.inv_extent + vec2<f32>(0.5);
     if src_uv.x < 0.0 || src_uv.x >= 1.0 || src_uv.y < 0.0 || src_uv.y >= 1.0 {
-        return dst;
+        return vec4<f32>(0.0);
     }
     let src = textureSampleLevel(src_tex, src_smp, src_uv, layer_u.lod);
-    let a = clamp(src.a * layer_u.opacity, 0.0, 1.0);
-    return vec4<f32>(mix(dst.rgb, src.rgb, a), 1.0);
+    let mask_a = eval_mask(pos);
+    return vec4<f32>(src.rgb, clamp(src.a * layer_u.opacity * mask_a, 0.0, 1.0));
+}
+
+@fragment
+fn fs_clip_base(in: VsOut) -> @location(0) vec4<f32> {
+    let sampled = sample_layer(in.pos.xy);
+    return vec4<f32>(sampled.a, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(in.pos.xy);
+    let dst = textureLoad(dst_tex, coord, 0);
+    let sampled = sample_layer(in.pos.xy);
+    var a = sampled.a;
+    if layer_u.use_clip != 0u {
+        a *= textureLoad(clip_tex, coord, 0).r;
+    }
+    if a <= 0.0 {
+        return dst;
+    }
+    let blended = apply_blend(dst.rgb, sampled.rgb, layer_u.blend_mode);
+    return vec4<f32>(mix(dst.rgb, blended, a), 1.0);
 }
 
 struct BlitParams {
@@ -554,7 +945,7 @@ fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
 "#;
 
 const MIP_UNIFORM_SIZE: usize = 16;
-const LAYER_UNIFORM_SIZE: usize = 32;
+const LAYER_UNIFORM_SIZE: usize = 80;
 const BLIT_UNIFORM_SIZE: usize = 32;
 
 fn align_up(value: usize, align: usize) -> usize {
@@ -788,9 +1179,14 @@ struct PendingMip {
     offset: u32,
 }
 
-struct PendingLayer {
-    slot: u64,
-    offset: u32,
+enum PendingOp {
+    ClearClip,
+    Draw {
+        slot: u64,
+        offset: u32,
+        use_clip: bool,
+        save_clip_base: bool,
+    },
 }
 
 /// GPU multi-layer compositor backed by a `wgpu` ping-pong canvas and mipmapped source cache.
@@ -801,12 +1197,15 @@ pub struct GpuCompositor {
     mip_pool: UniformPool,
     comp_tex_layout: wgpu::BindGroupLayout,
     comp_pipeline: wgpu::RenderPipeline,
+    clip_pipeline: wgpu::RenderPipeline,
     layer_pool: UniformPool,
     blit_layout: wgpu::BindGroupLayout,
     blit_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     blit_buffer: wgpu::Buffer,
     src_sampler: wgpu::Sampler,
     blit_sampler: wgpu::Sampler,
+    dummy_clip: CanvasTex,
+    clip_tex: Option<CanvasTex>,
     ping_pong: Option<PingPong>,
     sources: HashMap<u64, CachedSource>,
     transient_gen: u64,
@@ -893,6 +1292,16 @@ impl GpuCompositor {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let layer_pool = UniformPool::new(device, "crocus-layer-u", LAYER_UNIFORM_SIZE, 8);
@@ -916,6 +1325,31 @@ impl GpuCompositor {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_composite"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: CANVAS_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let clip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("crocus-clip-pipeline"),
+            layout: Some(&comp_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_clip_base"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: CANVAS_FORMAT,
@@ -984,6 +1418,8 @@ impl GpuCompositor {
             ..Default::default()
         });
 
+        let dummy_clip = CanvasTex::new(device, "crocus-clip-dummy", 1, 1);
+
         Self {
             shader,
             mip_tex_layout,
@@ -991,12 +1427,15 @@ impl GpuCompositor {
             mip_pool,
             comp_tex_layout,
             comp_pipeline,
+            clip_pipeline,
             layer_pool,
             blit_layout,
             blit_pipelines: HashMap::new(),
             blit_buffer,
             src_sampler,
             blit_sampler,
+            dummy_clip,
+            clip_tex: None,
             ping_pong: None,
             sources: HashMap::new(),
             transient_gen: 0,
@@ -1034,19 +1473,31 @@ impl GpuCompositor {
         let mut transient_idx = 0u64;
         let mut seen_this_frame: HashMap<u64, u64> = HashMap::new();
         let mut pending_mips = Vec::new();
-        let mut pending_layers = Vec::new();
+        let mut pending_ops = Vec::new();
+        let mut has_clip_base = false;
+        let mut needs_clip_tex = false;
         self.mip_pool.clear();
         self.layer_pool.clear();
 
-        for layer in layers {
+        for (idx, layer) in layers.iter().enumerate() {
             let src = layer.frame;
             let t = layer.transform;
+            let st = layer.style;
+            let is_clip_base =
+                !st.clip_to_below && layers.get(idx + 1).is_some_and(|n| n.style.clip_to_below);
             if src.width == 0
                 || src.height == 0
                 || t.scale_x <= 0.0
                 || t.scale_y <= 0.0
                 || t.opacity <= 0.0
             {
+                if is_clip_base {
+                    pending_ops.push(PendingOp::ClearClip);
+                    has_clip_base = true;
+                    needs_clip_tex = true;
+                } else if !st.clip_to_below {
+                    has_clip_base = false;
+                }
                 continue;
             }
             let sw_f = src.width as f64;
@@ -1058,6 +1509,13 @@ impl GpuCompositor {
             let scale_x = base * t.scale_x;
             let scale_y = base * t.scale_y;
             if scale_x <= 0.0 || scale_y <= 0.0 {
+                if is_clip_base {
+                    pending_ops.push(PendingOp::ClearClip);
+                    has_clip_base = true;
+                    needs_clip_tex = true;
+                } else if !st.clip_to_below {
+                    has_clip_base = false;
+                }
                 continue;
             }
 
@@ -1128,6 +1586,14 @@ impl GpuCompositor {
                 self.sources[&slot].mip_count
             };
 
+            let use_clip = st.clip_to_below && has_clip_base;
+            if !st.clip_to_below {
+                has_clip_base = is_clip_base;
+            }
+            if is_clip_base {
+                needs_clip_tex = true;
+            }
+
             let min_scale = scale_x.min(scale_y);
             let lod = if min_scale <= 0.5 && mip_count > 1 {
                 ((1.0 / min_scale).log2().floor() as f32).clamp(0.0, (mip_count - 1) as f32)
@@ -1140,24 +1606,48 @@ impl GpuCompositor {
             let inv_ext_y = (1.0 / (sh_f * scale_y)) as f32;
             let (sin_r, cos_r) = t.rotation.to_radians().sin_cos();
             let opacity = t.opacity.clamp(0.0, 1.0) as f32;
+            let m = st.mask;
+            let mcx = (cw_f * 0.5 + m.x) as f32;
+            let mcy = (ch_f * 0.5 + m.y) as f32;
+            let mhx = (cw_f * m.width.clamp(0.0, 2.0) * 0.5) as f32;
+            let mhy = (ch_f * m.height.clamp(0.0, 2.0) * 0.5) as f32;
+            let (msin, mcos) = m.rotation.to_radians().sin_cos();
+            let mfeather = m.feather.max(0.0) as f32;
+
             let mut bytes = [0u8; LAYER_UNIFORM_SIZE];
-            for (i, val) in [
-                cx,
-                cy,
-                inv_ext_x,
-                inv_ext_y,
-                cos_r as f32,
-                sin_r as f32,
-                opacity,
-                lod,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                bytes[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+            let mut cursor = 0usize;
+            let mut put_f32 = |v: f32| {
+                bytes[cursor..cursor + 4].copy_from_slice(&v.to_le_bytes());
+                cursor += 4;
+            };
+            put_f32(cx);
+            put_f32(cy);
+            put_f32(inv_ext_x);
+            put_f32(inv_ext_y);
+            put_f32(cos_r as f32);
+            put_f32(sin_r as f32);
+            put_f32(opacity);
+            put_f32(lod);
+            for v in [
+                st.blend.as_u32(),
+                m.shape.as_u32(),
+                u32::from(m.invert),
+                u32::from(use_clip),
+            ] {
+                bytes[cursor..cursor + 4].copy_from_slice(&v.to_le_bytes());
+                cursor += 4;
+            }
+            for v in [mcx, mcy, mhx, mhy, mcos as f32, msin as f32, mfeather, 0.0] {
+                bytes[cursor..cursor + 4].copy_from_slice(&v.to_le_bytes());
+                cursor += 4;
             }
             let offset = self.layer_pool.push(&bytes);
-            pending_layers.push(PendingLayer { slot, offset });
+            pending_ops.push(PendingOp::Draw {
+                slot,
+                offset,
+                use_clip,
+                save_clip_base: is_clip_base,
+            });
         }
 
         // Flush dynamic uniform buffers once before recording render passes.
@@ -1217,51 +1707,122 @@ impl GpuCompositor {
             });
         }
 
-        for item in pending_layers {
-            let src_entry = &self.sources[&item.slot];
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("crocus-comp-bg"),
-                layout: &self.comp_tex_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&pp.read().view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&src_entry.full_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.src_sampler),
-                    },
-                ],
-            });
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("crocus-comp-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &pp.write().view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::DontCare(unsafe {
-                                wgpu::LoadOpDontCare::enabled()
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.comp_pipeline);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.set_bind_group(1, &self.layer_pool.bind_group, &[item.offset]);
-                pass.draw(0..3, 0..1);
+        if needs_clip_tex
+            && self
+                .clip_tex
+                .as_ref()
+                .is_none_or(|c| c.texture.width() != cw || c.texture.height() != ch)
+        {
+            self.clip_tex = Some(CanvasTex::new(device, "crocus-clip-base", cw, ch));
+        }
+
+        for op in pending_ops {
+            match op {
+                PendingOp::ClearClip => {
+                    let clip_view = &self.clip_tex.as_ref().unwrap().view;
+                    let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("crocus-clip-clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: clip_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                }
+                PendingOp::Draw {
+                    slot,
+                    offset,
+                    use_clip,
+                    save_clip_base,
+                } => {
+                    let src_entry = &self.sources[&slot];
+                    let clip_view = if use_clip {
+                        &self.clip_tex.as_ref().unwrap().view
+                    } else {
+                        &self.dummy_clip.view
+                    };
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("crocus-comp-bg"),
+                        layout: &self.comp_tex_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&pp.read().view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&src_entry.full_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&self.src_sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(clip_view),
+                            },
+                        ],
+                    });
+                    if save_clip_base {
+                        let target_view = &self.clip_tex.as_ref().unwrap().view;
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("crocus-clip-base-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: target_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::DontCare(unsafe {
+                                        wgpu::LoadOpDontCare::enabled()
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(&self.clip_pipeline);
+                        pass.set_bind_group(0, &bg, &[]);
+                        pass.set_bind_group(1, &self.layer_pool.bind_group, &[offset]);
+                        pass.draw(0..3, 0..1);
+                    }
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("crocus-comp-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &pp.write().view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::DontCare(unsafe {
+                                        wgpu::LoadOpDontCare::enabled()
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(&self.comp_pipeline);
+                        pass.set_bind_group(0, &bg, &[]);
+                        pass.set_bind_group(1, &self.layer_pool.bind_group, &[offset]);
+                        pass.draw(0..3, 0..1);
+                    }
+                    pp.swap();
+                }
             }
-            pp.swap();
         }
     }
 
@@ -1537,6 +2098,7 @@ pub fn composite_into(
             key: None,
             frame,
             transform,
+            style: LayerStyle::default(),
         })
         .collect();
     shared_headless()
@@ -1544,6 +2106,31 @@ pub fn composite_into(
         .unwrap()
         .render_bgra(canvas_w, canvas_h, &inputs, dst)
         .expect("GPU composite failed");
+}
+
+/// Composites styled layers onto an opaque black BGRA canvas using the GPU.
+#[cfg(test)]
+pub fn composite_styled(
+    canvas_w: u32,
+    canvas_h: u32,
+    layers: &[(&ImageFrame, Transform, LayerStyle)],
+) -> Vec<u8> {
+    let inputs: Vec<LayerInput<'_>> = layers
+        .iter()
+        .map(|&(frame, transform, style)| LayerInput {
+            key: None,
+            frame,
+            transform,
+            style,
+        })
+        .collect();
+    let mut dst = Vec::new();
+    shared_headless()
+        .lock()
+        .unwrap()
+        .render_bgra(canvas_w, canvas_h, &inputs, &mut dst)
+        .expect("GPU composite failed");
+    dst
 }
 
 impl ImageFrame {

@@ -22,7 +22,9 @@ mod ui;
 mod video;
 
 use audio::{AudioBuffer, AudioEngine, AudioMix};
-use compositor::{FitMode, GpuCompositor, ImageFrame, LayerInput, Transform};
+use compositor::{
+    FitMode, GpuCompositor, ImageFrame, LayerInput, LayerStyle, MaskShape, Transform,
+};
 use preview::{Input, Preview};
 use rune::{
     compose::{Compositor, DeviceKey, Frame},
@@ -63,6 +65,11 @@ pub enum SliderParam {
     Pan,
     FadeIn,
     FadeOut,
+    MaskX,
+    MaskY,
+    MaskWidth,
+    MaskHeight,
+    MaskFeather,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnchorKind {
@@ -91,13 +98,14 @@ struct ViewerDrag {
 #[derive(PartialEq)]
 struct CompositeKey {
     project: (u32, u32),
-    layers: Vec<(SourceId, u64, Transform)>,
+    layers: Vec<(SourceId, u64, Transform, LayerStyle)>,
 }
 struct CompositeLayer {
     source: SourceId,
     frame_gen: u64,
     frame: Arc<ImageFrame>,
     transform: Transform,
+    style: LayerStyle,
 }
 #[derive(Clone, PartialEq, Eq)]
 enum PendingIntent {
@@ -1016,6 +1024,7 @@ impl Editor {
             || visible.iter().any(|(_, o)| {
                 matches!(o.kind, ObjectKind::Image { .. })
                     || !Transform::from_effects(&o.effects).is_default()
+                    || !LayerStyle::from_effects(&o.effects).is_default()
             });
         if !needs_composite {
             self.composite_active = false;
@@ -1034,18 +1043,20 @@ impl Editor {
                 _ => continue,
             };
             let transform = Transform::from_effects(&obj.effects);
+            let style = LayerStyle::from_effects(&obj.effects);
             let Some(preview) = self.previews.get(&src_id) else {
                 continue;
             };
             let Some(frame) = preview.last_frame.clone() else {
                 continue;
             };
-            key_layers.push((src_id, preview.frame_gen, transform));
+            key_layers.push((src_id, preview.frame_gen, transform, style));
             layers.push(CompositeLayer {
                 source: src_id,
                 frame_gen: preview.frame_gen,
                 frame,
                 transform,
+                style,
             });
         }
         if layers.is_empty() {
@@ -1203,6 +1214,52 @@ impl Editor {
         }
         self.sync_inspector_fields();
     }
+    fn inspector_layer_style(&self) -> LayerStyle {
+        let Some((target_id, ..)) = self.inspector_info() else {
+            return LayerStyle::default();
+        };
+        self.project
+            .tracks
+            .iter()
+            .flat_map(|tr| &tr.objects)
+            .find(|o| o.id == target_id)
+            .map(|o| LayerStyle::from_effects(&o.effects))
+            .unwrap_or_default()
+    }
+    fn mutate_layer_style(&mut self, record_undo: bool, f: impl FnOnce(&mut LayerStyle)) {
+        let Some((target_id, ..)) = self.inspector_info() else {
+            return;
+        };
+        let before = record_undo.then(|| self.snapshot());
+        let mut style = self.inspector_layer_style();
+        f(&mut style);
+        if let Some(obj) = self
+            .project
+            .tracks
+            .iter_mut()
+            .flat_map(|tr| &mut tr.objects)
+            .find(|o| o.id == target_id)
+        {
+            style.write_to_effects(&mut obj.effects);
+        }
+        self.composite_key = None;
+        self.edited = true;
+        if let Some(before) = before {
+            self.remember(before);
+        }
+    }
+    fn step_layer_blend(&mut self, delta: isize) {
+        self.mutate_layer_style(true, |s| s.blend = s.blend.step(delta));
+    }
+    fn toggle_layer_clip(&mut self) {
+        self.mutate_layer_style(true, |s| s.clip_to_below = !s.clip_to_below);
+    }
+    fn set_layer_mask_shape(&mut self, shape: MaskShape) {
+        self.mutate_layer_style(true, |s| s.mask.shape = shape);
+    }
+    fn toggle_layer_mask_invert(&mut self) {
+        self.mutate_layer_style(true, |s| s.mask.invert = !s.mask.invert);
+    }
     fn toggle_aspect_lock(&mut self) {
         self.mutate_layer_transform(true, |t, _| {
             t.lock_aspect = !t.lock_aspect;
@@ -1276,9 +1333,24 @@ impl Editor {
         self.notice.clear();
     }
     fn reset_inspector(&mut self) {
-        self.mutate_layer_transform(true, |t, _| {
-            *t = Transform::default();
-        });
+        let Some((target_id, ..)) = self.inspector_info() else {
+            return;
+        };
+        let before = self.snapshot();
+        if let Some(obj) = self
+            .project
+            .tracks
+            .iter_mut()
+            .flat_map(|tr| &mut tr.objects)
+            .find(|o| o.id == target_id)
+        {
+            Transform::default().write_to_effects(&mut obj.effects);
+            LayerStyle::default().write_to_effects(&mut obj.effects);
+        }
+        self.composite_key = None;
+        self.edited = true;
+        self.remember(before);
+        self.sync_inspector_fields();
         self.notice.clear();
     }
     fn slider_drag(&mut self, param: SliderParam, width: f32, d: &Drag, tx: &mut Tx) {
@@ -1318,6 +1390,30 @@ impl Editor {
         }
         let pw = self.project.settings.width.max(1) as f64;
         let ph = self.project.settings.height.max(1) as f64;
+        if matches!(
+            param,
+            SliderParam::MaskX
+                | SliderParam::MaskY
+                | SliderParam::MaskWidth
+                | SliderParam::MaskHeight
+                | SliderParam::MaskFeather
+        ) {
+            self.mutate_layer_style(false, |s| match param {
+                SliderParam::MaskX => s.mask.x = (-pw * 0.5 + u * pw).round(),
+                SliderParam::MaskY => s.mask.y = (-ph * 0.5 + u * ph).round(),
+                SliderParam::MaskWidth => s.mask.width = (0.02 + u * 1.48).clamp(0.01, 2.0),
+                SliderParam::MaskHeight => s.mask.height = (0.02 + u * 1.48).clamp(0.01, 2.0),
+                SliderParam::MaskFeather => s.mask.feather = (u * 200.0).round(),
+                _ => {}
+            });
+            if matches!(d.phase, Phase::Up) {
+                if let Some(drag) = self.param_drag.take() {
+                    self.remember(drag.before);
+                }
+            }
+            tx.request_poll();
+            return;
+        }
         self.mutate_layer_transform(false, |t, (bw, bh)| match param {
             SliderParam::Width => {
                 let target_w = 16.0 + u * (pw * 2.0 - 16.0);
@@ -2136,6 +2232,7 @@ impl Compositor<Editor> for CrocusCompositor {
                             key: Some((layer.source.0, layer.frame_gen)),
                             frame: layer.frame.as_ref(),
                             transform: layer.transform.scaled_for_canvas(ratio),
+                            style: layer.style.scaled_for_canvas(ratio),
                         })
                         .collect();
                 gpu.render(f.device, f.queue, f.encoder, cw, ch, &inputs);

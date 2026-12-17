@@ -126,7 +126,9 @@ do not download the movie. Release builds exclude the sample loader.
   can be stretched from either edge. Double-click an object on the timeline (or
   press `T`) to open the right-hand **Object Parameters** panel with Width/Height controls, an aspect-ratio chain
   lock, live sliders for size, position, rotation and opacity, Fit/Fill framing,
-  and draggable on-screen resize/move/rotate anchor handles on the viewer.
+  blend modes, clipping masks (clip to below), rectangle/ellipse masks with
+  feathering and invert, and draggable on-screen resize/move/rotate anchor
+  handles on the viewer.
   BestSource reports progress during slow video indexing. The first command-line
   video goes straight to the timeline. Additional paths go to the bin.
 - Click a bin item to preview it. Scrub the bar below the viewer or step by

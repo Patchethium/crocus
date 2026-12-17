@@ -615,3 +615,189 @@ fn mipmap_uses_alpha_weighting_and_handles_odd_dimensions() {
     let odd_alpha_out = compositor::composite(1, 1, &[(&odd_alpha, Transform::default())]);
     assert_eq!(px(&odd_alpha_out, 1, 0, 0), [0, 85, 0, 255]);
 }
+
+#[test]
+fn blend_modes_masks_and_clipping_masks() {
+    use crate::compositor::{BlendMode, LayerStyle, Mask, MaskShape};
+
+    let solid = |b: u8, g: u8, r: u8, a: u8| {
+        let mut bgra = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..256 {
+            bgra.extend_from_slice(&[b, g, r, a]);
+        }
+        ImageFrame::new(16, 16, bgra)
+    };
+    let t = Transform::default();
+    let base = solid(0, 128, 255, 255); // R=255, G=128, B=0
+    let top = solid(200, 128, 128, 255); // R=128, G=128, B=200
+
+    // Multiply: R=128, G=64, B=0
+    let mul = compositor::composite_styled(
+        16,
+        16,
+        &[
+            (&base, t, LayerStyle::default()),
+            (
+                &top,
+                t,
+                LayerStyle {
+                    blend: BlendMode::Multiply,
+                    ..Default::default()
+                },
+            ),
+        ],
+    );
+    let p = px(&mul, 16, 8, 8);
+    assert!(
+        p[2].abs_diff(128) <= 2 && p[1].abs_diff(64) <= 2 && p[0] <= 1,
+        "{p:?}"
+    );
+
+    // Add: R=255, G=255, B=200
+    let add = compositor::composite_styled(
+        16,
+        16,
+        &[
+            (&base, t, LayerStyle::default()),
+            (
+                &top,
+                t,
+                LayerStyle {
+                    blend: BlendMode::Add,
+                    ..Default::default()
+                },
+            ),
+        ],
+    );
+    let p = px(&add, 16, 8, 8);
+    assert!(
+        p[2] >= 253 && p[1] >= 253 && p[0].abs_diff(200) <= 2,
+        "{p:?}"
+    );
+
+    // Screen: R=255, G=192, B=200
+    let scr = compositor::composite_styled(
+        16,
+        16,
+        &[
+            (&base, t, LayerStyle::default()),
+            (
+                &top,
+                t,
+                LayerStyle {
+                    blend: BlendMode::Screen,
+                    ..Default::default()
+                },
+            ),
+        ],
+    );
+    let p = px(&scr, 16, 8, 8);
+    assert!(
+        p[2] >= 253 && p[1].abs_diff(192) <= 2 && p[0].abs_diff(200) <= 2,
+        "{p:?}"
+    );
+
+    // Difference: |255-128|=127, |128-128|=0, |0-200|=200
+    let diff = compositor::composite_styled(
+        16,
+        16,
+        &[
+            (&base, t, LayerStyle::default()),
+            (
+                &top,
+                t,
+                LayerStyle {
+                    blend: BlendMode::Difference,
+                    ..Default::default()
+                },
+            ),
+        ],
+    );
+    let p = px(&diff, 16, 8, 8);
+    assert!(
+        p[2].abs_diff(127) <= 2 && p[1] <= 1 && p[0].abs_diff(200) <= 2,
+        "{p:?}"
+    );
+
+    // Rectangle mask: centered 8x8 keeps center opaque and hides corners.
+    let white = solid(255, 255, 255, 255);
+    let rect_style = LayerStyle {
+        mask: Mask {
+            shape: MaskShape::Rectangle,
+            width: 0.5,
+            height: 0.5,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let masked = compositor::composite_styled(16, 16, &[(&white, t, rect_style)]);
+    assert_eq!(px(&masked, 16, 8, 8), [255, 255, 255, 255]);
+    assert_eq!(px(&masked, 16, 1, 1), [0, 0, 0, 255]);
+
+    // Inverted ellipse mask: center is hidden, corners remain white.
+    let mut inv_style = rect_style;
+    inv_style.mask.shape = MaskShape::Ellipse;
+    inv_style.mask.invert = true;
+    let inv = compositor::composite_styled(16, 16, &[(&white, t, inv_style)]);
+    assert_eq!(px(&inv, 16, 8, 8), [0, 0, 0, 255]);
+    assert_eq!(px(&inv, 16, 1, 1), [255, 255, 255, 255]);
+
+    // Clipping mask: green layer clipped to red base layer's 8x8 rect mask (plus chained Multiply).
+    let red = solid(0, 0, 255, 255);
+    let green = solid(0, 200, 0, 255);
+    let bg = solid(255, 0, 0, 255); // blue background
+    let clipped = compositor::composite_styled(
+        16,
+        16,
+        &[
+            (&bg, t, LayerStyle::default()),
+            (&red, t, rect_style),
+            (
+                &green,
+                t,
+                LayerStyle {
+                    clip_to_below: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                &solid(255, 128, 255, 255),
+                t,
+                LayerStyle {
+                    blend: BlendMode::Multiply,
+                    clip_to_below: true,
+                    ..Default::default()
+                },
+            ),
+        ],
+    );
+    // Outside red's mask -> pure blue background (neither clipped layer leaks).
+    assert_eq!(px(&clipped, 16, 1, 1), [255, 0, 0, 255]);
+    // Inside red's mask -> green (200) multiplied by 128/255 (~100).
+    let inside = px(&clipped, 16, 8, 8);
+    assert!(
+        inside[1].abs_diff(100) <= 2 && inside[0] <= 1 && inside[2] <= 1,
+        "{inside:?}"
+    );
+
+    // LayerStyle round-trips cleanly through object effects.
+    let mut effects = Vec::new();
+    let sample = LayerStyle {
+        blend: BlendMode::Overlay,
+        clip_to_below: true,
+        mask: Mask {
+            shape: MaskShape::Ellipse,
+            x: 12.0,
+            y: -8.0,
+            width: 0.75,
+            height: 0.4,
+            rotation: 15.0,
+            feather: 24.0,
+            invert: true,
+        },
+    };
+    sample.write_to_effects(&mut effects);
+    assert_eq!(LayerStyle::from_effects(&effects), sample);
+    LayerStyle::default().write_to_effects(&mut effects);
+    assert!(effects.is_empty());
+}
