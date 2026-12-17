@@ -10,7 +10,9 @@ use rune::{
     SurfaceFit, TextStyle,
 };
 use rune::{text_input, FileDialogOptions, ScrollSpec, TextEdit, Tx};
-use rune_kit_core::{format_timecode, glyphs, Kit, Timeline};
+use rune_kit_core::{
+    format_timecode, glyphs, Kit, Select, SelectAppearance, SelectOption, Timeline,
+};
 
 fn placement_review(s: &Editor, next: &crate::editing::Snapshot, w: f32, h: f32) -> El {
     let column = |after: bool| {
@@ -169,7 +171,7 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
     const MENU_W: f32 = 240.;
     let (px, py, target) = s.context_menu.as_ref().unwrap();
     let keys = target.as_ref().and_then(|id| s.keyframe_status(id));
-    let height = if keys.is_some() { 652. } else { 586. };
+    let height = if keys.is_some() { 681. } else { 586. };
     let (x, y) = menu_position(*px, *py, MENU_W, height, w, h);
     let mut menu = col()
         .key("edit-menu")
@@ -199,6 +201,13 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
                 "",
                 editable && exists,
                 |s| s.change_keyframe(false),
+            ))
+            .child(command_row(
+                "edit-easing",
+                "Edit easing…",
+                "",
+                editable,
+                Editor::open_easing,
             ))
             .child(menu_separator(228.));
     }
@@ -795,7 +804,216 @@ fn step_btn(key: &'static str, glyph: &'static str, action: fn(&mut Editor)) -> 
         })
         .child(label(glyph, 14., 600., 0xe8e8f2))
 }
-fn inspector_sidebar(s: &Editor, h: f32) -> El {
+fn easing_panel(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
+    use crate::{
+        easing::{Easing, Y_MAX, Y_MIN, Y_RANGE},
+        editing::CURVE_PAD,
+    };
+    let mut body = col()
+        .key("easing-panel")
+        .w(252.)
+        .h(h)
+        .gap(10.)
+        .scroll(ScrollSpec::default());
+    let Some(seg) = s.easing_segment() else {
+        return body
+            .child(label(
+                "Add two transform keyframes, then",
+                12.,
+                500.,
+                0xc9cadb,
+            ))
+            .child(label(
+                "move the playhead inside the clip.",
+                12.,
+                500.,
+                0xc9cadb,
+            ));
+    };
+    let curve = seg.easing;
+    let presets = [
+        ("ease-linear", "Linear", Easing::LINEAR),
+        ("ease-in", "Ease in", Easing::IN),
+        ("ease-out", "Ease out", Easing::OUT),
+        ("ease-in-out", "In-out", Easing::IN_OUT),
+        ("ease-overshoot", "Overshoot", Easing::OVERSHOOT),
+        ("ease-spring", "Spring", Easing::Spring),
+        ("ease-bounce", "Bounce", Easing::Bounce),
+    ];
+    let current = presets
+        .iter()
+        .find(|(_, _, value)| seg.range.is_none() && *value == curve)
+        .map(|(id, _, _)| *id);
+    let selector = Select::options(
+        "easing-preset",
+        presets.map(|(id, name, _)| SelectOption::new(id, name)),
+    )
+    .label("Easing preset")
+    .appearance(SelectAppearance::Field)
+    .width(244.)
+    .match_trigger_width()
+    .max_height(240.)
+    .disabled(!seg.editable)
+    .current(current)
+    .current_label(current.is_none().then_some(if seg.range.is_some() {
+        "Section"
+    } else {
+        "Custom"
+    }))
+    .open_state(&s.easing_picker, |s: &mut Editor| &mut s.easing_picker)
+    .on_toggle(Editor::pause)
+    .on_choose(move |s: &mut Editor, id, tx| {
+        if let Some((_, _, value)) = presets.iter().find(|(key, _, _)| *key == id) {
+            tx.instant();
+            s.set_easing(*value);
+        }
+    })
+    .build(&Kit::neutral(true), overlays);
+    body = body
+        .child(label(
+            format!("Clip frames {} → {}", seg.first, seg.last),
+            12.,
+            600.,
+            0xe8e8f2,
+        ))
+        .child(selector);
+
+    let (width, height) = (244., 184.);
+    let pt = |[x, y]: [f64; 2]| {
+        [
+            CURVE_PAD + x as f32 * (width - 2. * CURVE_PAD),
+            CURVE_PAD + ((Y_MAX - y) / Y_RANGE) as f32 * (height - 2. * CURVE_PAD),
+        ]
+    };
+    let mut graph = Shape::new();
+    let start = pt([0., 0.]);
+    let end = pt([1., 1.]);
+    let [lo, hi] = seg.range.unwrap_or([0., 1.]);
+    let time = lo + (hi - lo) * seg.time;
+    let progress = curve.progress(time);
+    let play = pt([time, progress]);
+    graph = graph.rect(
+        [start[0], end[1], end[0] - start[0], start[1] - end[1]],
+        Color::srgb(0x1c1e2b),
+    );
+    for n in 0..=4 {
+        let u = n as f64 / 4.;
+        graph = graph
+            .line(
+                pt([u, Y_MIN]),
+                pt([u, Y_MAX]),
+                1.,
+                LineCap::Round,
+                Color::srgb(0x303241),
+            )
+            .line(
+                pt([0., u]),
+                pt([1., u]),
+                1.,
+                LineCap::Round,
+                Color::srgb(if n == 0 || n == 4 { 0x60657a } else { 0x303241 }),
+            );
+    }
+    let warm = 0xffb75d;
+    let cool = 0x64dfce;
+    let mut dots = vec![
+        (start, 3., 0xcabaff),
+        (end, 3., 0xcabaff),
+        (play, 4., 0xffffff),
+    ];
+    let mut info = row().w(width).items_center();
+    let handles = match curve {
+        Easing::Bezier(points) if seg.range.is_none() => Some(points),
+        _ => None,
+    };
+    if let Some([x1, y1, x2, y2]) = handles {
+        let (a, b) = (pt([x1, y1]), pt([x2, y2]));
+        graph = graph
+            .line(start, a, 1.5, LineCap::Round, Color::srgb(warm))
+            .line(end, b, 1.5, LineCap::Round, Color::srgb(cool));
+        dots.extend([(a, 5., warm), (b, 5., cool)]);
+        info = info
+            .child(label(format!("P1   {:.2}, {:.2}", x1, y1), 11., 600., warm))
+            .child(el().grow(1.))
+            .child(label(format!("P2   {:.2}, {:.2}", x2, y2), 11., 600., cool));
+    }
+    let path: Vec<_> = (0..=160)
+        .map(|i| pt(curve.point(i as f64 / 160.)))
+        .collect();
+    graph = graph
+        .line(start, end, 1., LineCap::Round, Color::srgb(0x454759))
+        .line(
+            pt([time, 0.]),
+            play,
+            1.,
+            LineCap::Round,
+            Color::srgb(0x9287bc),
+        )
+        .stroke(path, 2.5, Color::srgb(0xbca9ff));
+    for ([x, y], r, color) in dots {
+        graph = graph
+            .rounded_rect(
+                [x - r - 1., y - r - 1., 2. * r + 2., 2. * r + 2.],
+                r + 1.,
+                Color::srgb(0x101119),
+            )
+            .rounded_rect([x - r, y - r, 2. * r, 2. * r], r, Color::srgb(color));
+    }
+    if seg.range.is_some() {
+        for (a, b) in [(0., lo), (hi, 1.)] {
+            let x = pt([a, 0.])[0];
+            graph = graph.rect(
+                [x, 0., pt([b, 0.])[0] - x, height],
+                Color::srgb(0x101119).alpha(0.72),
+            );
+        }
+    }
+    let mut plot = el()
+        .key("bezier-curve")
+        .label("Easing curve")
+        .size(width, height)
+        .radius(7.)
+        .fill(Color::srgb(0x101119));
+    if handles.is_some() && seg.editable {
+        plot = plot.on_drag(Editor::drag_curve);
+    }
+    body = body.child(plot.child(canvas(graph).size(width, height)));
+    if handles.is_some() {
+        body = body.child(info);
+    }
+    let hint = if !seg.editable {
+        "Curve editing is disabled."
+    } else if seg.range.is_some() {
+        "Choose a preset to replace this section."
+    } else if handles.is_some() {
+        "Drag beyond the band for overshoot."
+    } else if curve == Easing::Spring {
+        "Oscillates past the target, then settles."
+    } else {
+        "Rebounds with each impact."
+    };
+    body.child(
+        row()
+            .w(width)
+            .items_center()
+            .child(label(
+                format!("Time   {:.0}%", time * 100.),
+                11.,
+                500.,
+                0xb6b6c8,
+            ))
+            .child(el().grow(1.))
+            .child(label(
+                format!("Progress   {:.1}%", progress * 100.),
+                11.,
+                600.,
+                0xcabaff,
+            )),
+    )
+    .child(label(hint, 11., 500., 0xb6b6c8))
+}
+
+fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
     let header = row()
         .h(40.)
         .items_center()
@@ -951,12 +1169,11 @@ fn inspector_sidebar(s: &Editor, h: f32) -> El {
 
     let psd_info = s.inspector_psd_info();
     let is_psd = psd_info.is_some();
-    let active_tab = if is_psd {
-        s.inspector_tab
-    } else {
-        InspectorTab::Transform
+    let active_tab = match s.inspector_tab {
+        InspectorTab::PsdLayers if !is_psd => InspectorTab::Transform,
+        tab => tab,
     };
-    let tab_bar = if is_psd {
+    let tab_bar = {
         let tab_btn = |key: &'static str, title: &'static str, tab: InspectorTab| {
             let active = active_tab == tab;
             el().key(key)
@@ -975,38 +1192,40 @@ fn inspector_sidebar(s: &Editor, h: f32) -> El {
                 })
                 .child(label(title, 11., 500., 0xf0effa))
         };
-        Some(
-            row()
-                .w(252.)
-                .h(30.)
-                .gap(4.)
-                .items_center()
-                .child(tab_btn(
-                    "tab-transform",
-                    "Transform",
-                    InspectorTab::Transform,
-                ))
-                .child(tab_btn(
-                    "tab-psd-layers",
-                    "PSD Layers",
-                    InspectorTab::PsdLayers,
-                )),
-        )
-    } else {
-        None
-    };
-    let body_h = (h - 42. - if is_psd { 32. } else { 0. }).max(80.);
-    if let (InspectorTab::PsdLayers, Some((_, doc, rules, overrides))) = (active_tab, &psd_info) {
-        let mut panel = col()
-            .key("inspector-panel")
-            .w(276.)
-            .h(h)
-            .px(12.)
-            .fill(Color::srgb(0x15161e))
-            .child(header);
-        if let Some(tabs) = tab_bar {
-            panel = panel.child(tabs);
+        let tabs = row()
+            .w(252.)
+            .h(30.)
+            .gap(4.)
+            .items_center()
+            .child(tab_btn(
+                "tab-transform",
+                "Transform",
+                InspectorTab::Transform,
+            ))
+            .child(tab_btn("tab-easing", "Easing", InspectorTab::Easing));
+        if is_psd {
+            tabs.child(tab_btn(
+                "tab-psd-layers",
+                "PSD Layers",
+                InspectorTab::PsdLayers,
+            ))
+        } else {
+            tabs
         }
+    };
+    let body_h = (h - 74.).max(80.);
+    let panel = col()
+        .key("inspector-panel")
+        .w(276.)
+        .h(h)
+        .px(12.)
+        .fill(Color::srgb(0x15161e))
+        .child(header)
+        .child(tab_bar);
+    if active_tab == InspectorTab::Easing {
+        return panel.child(easing_panel(s, body_h, overlays));
+    }
+    if let (InspectorTab::PsdLayers, Some((_, doc, rules, overrides))) = (active_tab, &psd_info) {
         return panel.child(psd_layers_inspector(doc, *rules, overrides, body_h));
     }
 
@@ -1580,16 +1799,6 @@ fn inspector_sidebar(s: &Editor, h: f32) -> El {
             .child(list)
     }
 
-    let mut panel = col()
-        .key("inspector-panel")
-        .w(276.)
-        .h(h)
-        .px(12.)
-        .fill(Color::srgb(0x15161e))
-        .child(header);
-    if let Some(tabs) = tab_bar {
-        panel = panel.child(tabs);
-    }
     panel.child(body)
 }
 fn project(s: &Editor) -> El {
@@ -2003,7 +2212,7 @@ fn bin(s: &Editor, h: f32) -> El {
     }
     panel.child(list)
 }
-fn monitor(s: &Editor, w: f32, h: f32) -> El {
+fn monitor(s: &Editor, w: f32, h: f32, overlays: &mut Vec<El>) -> El {
     let right_w = if s.inspector_open { 276. } else { 0. };
     let width = (w - 272. - right_w).max(160.);
     let mut area = el()
@@ -2012,6 +2221,7 @@ fn monitor(s: &Editor, w: f32, h: f32) -> El {
         .center()
         .fill(Color::srgb(0x090a0e));
     let show_anchors = s.inspector_open
+        && s.inspector_tab != InspectorTab::Easing
         && s.monitor.is_none()
         && s.inspector_audio_info().is_none()
         && s.inspector_info().is_some();
@@ -2119,7 +2329,7 @@ fn monitor(s: &Editor, w: f32, h: f32) -> El {
     }
     let mut layout = row().h(h).child(bin(s, h)).child(area);
     if s.inspector_open {
-        layout = layout.child(inspector_sidebar(s, h));
+        layout = layout.child(inspector_sidebar(s, h, overlays));
     }
     layout
 }
@@ -2351,6 +2561,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
     let timeline_h = s.clamped_timeline_height(h);
     let lanes_h = timeline_h - crate::RULER_HEIGHT;
     let preview_h = h - 48. - 54. - crate::DIVIDER_HEIGHT - review_h - timeline_h - 30.;
+    let mut overlays = Vec::new();
     let viewer = if let Some(intent) = &s.unsaved_prompt {
         el().key("unsaved-panel")
             .size(w, preview_h)
@@ -2365,7 +2576,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         placement_review(s, next, w, preview_h)
     } else {
         match s.panel {
-            Panel::Monitor => monitor(s, w, preview_h).key("monitor"),
+            Panel::Monitor => monitor(s, w, preview_h, &mut overlays).key("monitor"),
             Panel::Export => el()
                 .key("export-panel")
                 .size(w, preview_h)
@@ -2602,6 +2813,9 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         && s.recovery_offer.is_none()
     {
         root = root.child(tracks_menu(s, w, h));
+    }
+    for overlay in overlays {
+        root = root.child(overlay);
     }
     root
 }

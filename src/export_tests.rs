@@ -168,6 +168,7 @@ fn acceptance_movie() {
             ..Default::default()
         },
     );
+    logo.keyframes[0].easing = crate::easing::Easing::IN;
     let photo = &mut p.tracks[1].objects[3];
     photo.set_keyframe(630, Transform::default());
     photo.set_keyframe(
@@ -177,6 +178,22 @@ fn acceptance_movie() {
             ..Default::default()
         },
     );
+    photo.keyframes[0].easing = crate::easing::Easing::Bezier([0., 0., 0.5, 1.]);
+    use crate::easing::Easing;
+    for (at, opacity, easing) in [
+        (672, 1., Easing::Bounce),
+        (692, 0., Easing::Spring),
+        (712, 0.6, Easing::OVERSHOOT),
+    ] {
+        photo.keyframes.last_mut().unwrap().easing = easing;
+        photo.set_keyframe(
+            at,
+            Transform {
+                opacity,
+                ..Default::default()
+            },
+        );
+    }
     let mut music = object("music", 180, 720, ObjectKind::Audio(play(5)));
     AudioMix {
         fade_out: 1.,
@@ -225,7 +242,7 @@ fn acceptance_movie() {
         (270, [255, 127, 127]),
         (299, [255, 127, 127]),
         (300, [127, 127, 255]),
-        (314, [64, 64, 255]),
+        (314, [87, 87, 255]),
         (328, [0, 0, 255]),
         (330, [0, 0, 255]),
         (449, [0, 0, 255]),
@@ -233,8 +250,13 @@ fn acceptance_movie() {
         (600, [0, 0, 0]),
         (629, [0, 0, 0]),
         (630, [255, 255, 0]),
-        (640, [128, 128, 0]),
+        // At half time the custom curve reaches 72.19% of the fade.
+        (640, [71, 71, 0]),
         (650, [0, 0, 0]),
+        (661, [195, 195, 0]),
+        (676, [0, 0, 0]),
+        (680, [20, 20, 0]),
+        (704, [179, 179, 0]),
         (899, [255, 0, 0]),
     ] {
         let preview = preview_rgb(&mut editor, f);

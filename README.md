@@ -153,7 +153,7 @@ do not download the movie. Release builds exclude the sample loader.
    or change the transform in **Object Parameters**. Once animation starts,
    edits automatically create or update a keyframe at the playhead.
 3. Scrub or play to see the result. Position, horizontal and vertical scale,
-   rotation and opacity change linearly. The first and last poses hold outside
+   rotation and opacity change linearly by default. The end poses hold outside
    the keyed interval. Fit/Fill and aspect lock change at the keyed frame.
 
 To remove a keyframe, place the playhead on its diamond, right-click the
@@ -161,6 +161,36 @@ object and choose **Delete keyframe**. Removing the last keyframe keeps
 its pose as a static transform. Both commands support undo and redo and
 affect only the clicked object, even when clips are linked. Locked tracks
 and frames outside the object disable both commands.
+
+### Easing and Bézier curves
+
+Place the playhead between two transform keyframes. Right-click the object
+and choose **Edit easing…**, or open **Object Parameters → Easing**. The panel
+shows the clip-relative frame range. At an interior keyframe you edit the
+following segment. At the final keyframe you edit the preceding segment.
+
+Open the preset dropdown above the curve and choose **Linear**, **Ease in**,
+**Ease out** or **In-out** for a direct move. The dropdown shows **Custom**
+for a hand-edited curve and **Section** for part of a split rebound.
+Three more presets give the motion a different finish.
+
+| Preset | Motion |
+| --- | --- |
+| Overshoot | Pass the target once and ease back. Drag either handle to tune the curve. |
+| Spring | Oscillate around the target with decreasing amplitude. |
+| Bounce | Drop toward the target and rebound three times with decreasing height. |
+
+The white dot follows the playhead. The horizontal axis shows elapsed time
+and the vertical axis shows progress. The shaded band spans 0% to 100%.
+For a custom Bézier curve, drag the orange or teal handle above the band
+to overshoot or below it to wind up in the opposite direction. Spring and
+Bounce use fixed curves. Opacity stays within 0–100% and scale cannot go
+negative, even when the curve goes outside the band.
+
+Each drag counts as one undo step. Press Escape during a drag to cancel it.
+Adding a keyframe inside a curve preserves the motion. For a rebound, the
+panel highlights the retained section of the original curve. Choose a preset
+to replace just that section. Editing a pose keeps its easing.
 
 ### Timeline controls
 

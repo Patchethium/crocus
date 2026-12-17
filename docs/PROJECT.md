@@ -151,7 +151,7 @@ the following array moves an object 120 pixels and fades it out in 30 frames.
 
 ```json
 [
-  { "frame": 0, "transform": {
+  { "frame": 0, "easing": [0.42, 0, 0.58, 1], "transform": {
     "x": 0, "y": 0, "scaleX": 1, "scaleY": 1, "lockAspect": true,
     "rotation": 0, "opacity": 1, "fit": "fit"
   }},
@@ -163,10 +163,28 @@ the following array moves an object 120 pixels and fades it out in 30 frames.
 ```
 
 Frames must increase strictly. Scale values are nonnegative and opacity
-ranges from 0 to 1. The inspector, preview and export interpolate numeric
-values linearly, including rotation in degrees without wrapping. Fit mode
-and aspect lock hold until the next key. Outside the keyed interval the
-closest pose holds. Layer blend and mask settings remain static.
+ranges from 0 to 1. Each key stores the timing of the segment leading to
+the next key. An omitted `easing` means linear timing. An array
+`[x1, y1, x2, y2]` defines the two interior control points of a cubic
+Bézier from (0, 0) to (1, 1). Time coordinates satisfy
+`0 <= x1 <= x2 <= 1`. Each progress coordinate may range from -0.6 to
+1.6. The example uses In-out. Overshoot uses `[0.25, 0.9, 0.35, 1.5]`.
+The strings `"spring"` and `"bounce"` select a damped oscillation and a
+sequence of parabolic rebounds, respectively.
+
+For normalized elapsed time u, the editor solves x(t) = u and uses y(t)
+as the interpolation fraction for numeric channels. Position and rotation
+can go beyond the keyframe values. Rotation uses degrees without wrapping.
+The final opacity stays in [0, 1] and scale stays nonnegative. Fit mode and
+aspect lock hold until the next key. Outside the keyed interval the closest
+pose holds. Layer blend and mask settings remain static.
+
+Inserting a key divides an ordered, monotone cubic at t and normalizes each
+half. For other curves, a key can store a `section` with the original
+`from` and `to` transforms and a normalized time `range` of [start, end].
+This preserves motion even between two impacts with identical poses.
+Changes to the new endpoints add a linearly interpolated correction.
+Choosing a preset clears the section for that segment.
 
 Moves and copies preserve local offsets. A left trim subtracts the trim
 length from each offset. A split applies the same adjustment to the right

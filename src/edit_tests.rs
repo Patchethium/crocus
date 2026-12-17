@@ -272,6 +272,178 @@ fn object_menu_animates_only_the_clicked_layer_at_the_playhead() {
 }
 
 #[test]
+fn easing_selector_dismissal_keeps_the_pose_and_selection() {
+    let mut s = pair();
+    let o = &mut s.project.tracks[0].objects[0];
+    let id = o.id.clone();
+    o.set_keyframe(0, crate::Transform::default());
+    o.set_keyframe(
+        20,
+        crate::Transform {
+            x: 100.,
+            ..Default::default()
+        },
+    );
+    s.select([id].into());
+    s.timeline.set_playhead(10);
+    s.open_inspector();
+    let before = s.project.clone();
+    let selection = s.selected();
+    let mut rt = runtime(s);
+    rt.click("tab-easing");
+    rt.frame(0.01);
+    assert!(rt.find("easing-preset-option-ease-in").is_none());
+    rt.click("easing-preset-trigger");
+    rt.frame(0.02);
+    for key in [
+        "linear",
+        "in",
+        "out",
+        "in-out",
+        "overshoot",
+        "spring",
+        "bounce",
+    ] {
+        assert!(rt
+            .find(&format!("easing-preset-option-ease-{key}"))
+            .is_some());
+    }
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.03);
+    assert!(!rt.state.easing_picker.is_open());
+    rt.click("easing-preset-trigger");
+    rt.frame(0.04);
+    assert!(rt.state.easing_picker.is_open());
+    rt.pointer_down(400., 250.);
+    rt.pointer_up(400., 250.);
+    rt.frame(0.05);
+    assert!(!rt.state.easing_picker.is_open());
+    assert_eq!(rt.state.selected(), selection);
+    assert_eq!(rt.state.project, before);
+    rt.state.project.tracks[0].locked = true;
+    rt.frame(0.06);
+    rt.click("easing-preset-trigger");
+    rt.frame(0.07);
+    assert!(!rt.state.easing_picker.is_open());
+}
+
+#[test]
+fn easing_menu_drag_presets_undo_cancel_and_lock() {
+    use crate::{easing::Easing, Transform};
+    let mut s = pair();
+    s.timeline.set_playhead(10);
+    s.timeline.set_px_per_frame(12.);
+    s.timeline.set_scroll_frame(0.);
+    let o = &mut s.project.tracks[1].objects[0];
+    for (at, x) in [(4, 0.), (16, 120.), (24, 200.)] {
+        o.set_keyframe(
+            at,
+            Transform {
+                x,
+                ..Default::default()
+            },
+        );
+    }
+    let mut rt = runtime(s);
+    let [x, y, ..] = rt.presented("edit-lanes").unwrap().0;
+    rt.secondary_down(x + 140., y + 54.);
+    rt.secondary_up(x + 140., y + 54.);
+    rt.frame(0.01);
+    rt.click("edit-easing");
+    rt.frame(0.02);
+    rt.click("easing-preset-trigger");
+    rt.frame(0.025);
+    rt.click("easing-preset-option-ease-in");
+    rt.frame(0.03);
+    assert!(!rt.state.easing_picker.is_open());
+    let before = rt.state.project.clone();
+    assert_eq!(before.tracks[1].objects[0].keyframes[0].easing, Easing::IN);
+    assert_eq!(
+        before.tracks[1].objects[0].keyframes[1].easing,
+        Easing::LINEAR
+    );
+    assert!(rt.state.inspector_info().unwrap().2.x < 45.);
+    let [left, top, w, h] = rt.presented("bezier-curve").unwrap().0;
+    let (x, y) = (
+        left + 12. + (w - 24.) * 0.42,
+        top + 12. + (h - 24.) * (1.6 / 2.2),
+    );
+    rt.pointer_down(x, y);
+    rt.pointer_move(x - 30., y - 50.);
+    rt.frame(0.04);
+    assert_ne!(rt.state.project, before);
+    rt.cancel_pointer();
+    rt.frame(0.05);
+    assert_eq!(rt.state.project, before);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x - 10., y - 10.);
+    rt.pointer_move(x - 45., y - 100.);
+    rt.pointer_up(x - 45., y - 100.);
+    rt.frame(0.06);
+    let after = rt.state.project.clone();
+    assert_ne!(before, after);
+    assert!(rt.state.inspector_info().unwrap().2.x > 60.);
+    rt.state.command(Undo);
+    assert_eq!(rt.state.project, before);
+    rt.state.command(Redo);
+    assert_eq!(rt.state.project, after);
+    rt.state.timeline.set_playhead(16);
+    assert_eq!(rt.state.easing_segment().unwrap().index, 1);
+    rt.state.timeline.set_playhead(24);
+    assert_eq!(rt.state.easing_segment().unwrap().index, 1);
+    rt.state.project.tracks[1].locked = true;
+    rt.state.set_easing(Easing::OUT);
+    assert_eq!(rt.state.easing_segment().unwrap().easing, Easing::LINEAR);
+}
+
+#[test]
+fn inserting_a_key_and_splitting_preserve_eased_motion() {
+    use crate::{easing::Easing, Transform};
+    let mut p = pair().project;
+    let o = &mut p.tracks[0].objects[0];
+    o.set_keyframe(0, Transform::default());
+    o.set_keyframe(
+        23,
+        Transform {
+            x: 100.,
+            opacity: 0.,
+            ..Default::default()
+        },
+    );
+    let curve = Easing::Bezier([0.2, 0.01, 0.3, 0.91]);
+    o.keyframes[0].easing = curve;
+    o.set_keyframe(
+        0,
+        Transform {
+            rotation: 60.,
+            ..Default::default()
+        },
+    );
+    assert_eq!(o.keyframes[0].easing, curve);
+    let old = o.clone();
+    o.set_keyframe(8, o.transform_at(8));
+    let right = o.split(12, "right".into(), p.settings.rate);
+    for at in 0..24 {
+        let actual = if at < 12 {
+            o.transform_at(at)
+        } else {
+            right.transform_at(at)
+        };
+        let expected = old.transform_at(at);
+        assert!((actual.x - expected.x).abs() < 1e-9);
+        assert!((actual.opacity - expected.opacity).abs() < 1e-9);
+        assert!((actual.rotation - expected.rotation).abs() < 1e-9);
+    }
+    p.tracks[0].objects[0].keyframes[0].easing = Easing::Bezier([-0.1, 0., 0., 1.]);
+    assert!(crate::storage::validate_project(&p)
+        .unwrap_err()
+        .contains("keyframes"));
+}
+
+#[test]
 fn keyframe_timing_survives_trim_split_and_copy() {
     let s = pair();
     let mut o = s.project.tracks[1].objects[0].clone();
@@ -1056,4 +1228,110 @@ fn timeline_divider_drag_resizes_timeline_and_clamps() {
     rt.pointer_up(dx, dy + 600.);
     rt.frame(0.04);
     assert_eq!(rt.state.timeline_height, crate::MIN_TIMELINE_HEIGHT);
+}
+
+#[test]
+fn rebound_sections_retain_motion_even_at_repeated_impacts() {
+    use crate::{easing::Easing, Transform};
+    for easing in [
+        Easing::OVERSHOOT,
+        Easing::Spring,
+        Easing::Bounce,
+        Easing::Bezier([0.2, -0.5, 0.8, 1.6]),
+    ] {
+        let mut o = pair().project.tracks[0].objects[0].clone();
+        o.set_keyframe(0, Transform::default());
+        o.set_keyframe(
+            22,
+            Transform {
+                x: 100.,
+                scale_x: 0.,
+                opacity: 0.,
+                ..Default::default()
+            },
+        );
+        o.keyframes[0].easing = easing;
+        let old = o.clone();
+        // Frames 8 and 16 are consecutive contacts for Bounce.
+        for f in [8, 16, 4] {
+            o.set_keyframe(f, o.transform_at(f));
+        }
+        let data = serde_json::to_string(&o).unwrap();
+        let mut loaded: crate::Object = serde_json::from_str(&data).unwrap();
+        for f in 0..=22 {
+            let t = loaded.transform_at(f);
+            let expected = old.transform_at(f);
+            assert!((t.x - expected.x).abs() < 1e-9);
+            assert!((t.opacity - expected.opacity).abs() < 1e-9);
+            assert!(t.scale_x >= 0. && (0.0..=1.0).contains(&t.opacity));
+        }
+        for i in [3, 2, 1] {
+            loaded.remove_keyframe(i);
+        }
+        assert_eq!(loaded.keyframes, old.keyframes);
+    }
+}
+
+#[test]
+fn rebound_presets_and_vertical_handle_limits() {
+    use crate::{easing::Easing, Transform};
+    let mut s = pair();
+    let o = &mut s.project.tracks[0].objects[0];
+    let id = o.id.clone();
+    o.set_keyframe(0, Transform::default());
+    o.set_keyframe(
+        20,
+        Transform {
+            x: 100.,
+            rotation: 90.,
+            scale_y: 0.,
+            opacity: 0.,
+            ..Default::default()
+        },
+    );
+    s.select([id].into());
+    s.timeline.set_playhead(4);
+    s.open_inspector();
+    let mut rt = runtime(s);
+    rt.click("tab-easing");
+    rt.frame(0.01);
+    rt.click("easing-preset-trigger");
+    rt.frame(0.015);
+    rt.click("easing-preset-option-ease-spring");
+    rt.frame(0.02);
+    let t = rt.state.inspector_info().unwrap().2;
+    assert!(t.x > 130. && t.rotation > 90.);
+    assert_eq!((t.scale_y, t.opacity), (0., 0.));
+    assert!(Easing::Spring.progress(0.4) < 1. && Easing::Spring.progress(0.6) > 1.);
+    rt.click("easing-preset-trigger");
+    rt.frame(0.025);
+    rt.click("easing-preset-option-ease-bounce");
+    rt.frame(0.03);
+    assert_eq!(rt.state.easing_segment().unwrap().easing, Easing::Bounce);
+    assert_eq!(Easing::Bounce.progress(4. / 11.), 1.);
+    assert_eq!(Easing::Bounce.progress(6. / 11.), 0.75);
+    assert_eq!(Easing::Bounce.progress(9. / 11.), 0.9375);
+    rt.click("easing-preset-trigger");
+    rt.frame(0.035);
+    rt.click("easing-preset-option-ease-overshoot");
+    rt.frame(0.04);
+    assert_eq!(rt.state.easing_segment().unwrap().easing, Easing::OVERSHOOT);
+    assert!(Easing::OVERSHOOT.progress(0.6) > 1.);
+    let [left, top, w, h] = rt.presented("bezier-curve").unwrap().0;
+    let (x, y) = (
+        left + 12. + (w - 24.) * 0.25,
+        top + 12. + (h - 24.) * 0.7 / 2.2,
+    );
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y + 180.);
+    rt.pointer_up(x, y + 180.);
+    rt.frame(0.05);
+    let custom = rt.state.easing_segment().unwrap().easing;
+    assert_eq!(custom, Easing::Bezier([0.25, -0.6, 0.35, 1.5]));
+    assert!(custom.progress(0.05) < 0.);
+    for curve in [custom, Easing::Spring, Easing::Bounce, Easing::OVERSHOOT] {
+        assert_eq!(curve.progress(0.), 0.);
+        assert_eq!(curve.progress(1.), 1.);
+    }
+    assert!(!Easing::Bezier([0.1, 0., 0.3, 1.61]).valid());
 }

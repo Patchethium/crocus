@@ -156,7 +156,8 @@ an intentional gap and an audio fade. Save, quit, reopen and export.
 
 ## Later work
 
-- [x] Transform keyframes for video, image and PSD objects with linear interpolation, timeline indicators and matching preview and export.
+- [x] Transform keyframes for video, image and PSD objects with timeline indicators and matching preview and export.
+- [x] Per-segment easing with editable cubic Bézier curves, overshoot, spring and bounce.
 - [x] Additional blend modes, shape masks and clipping masks.
 - [ ] Additional effects, transitions and speed controls.
 - [ ] Text objects, fonts, subtitles and automatic subtitle generation.

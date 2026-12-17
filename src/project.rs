@@ -1,4 +1,5 @@
 //! Version 1 project document. Only this model crosses the JSON boundary.
+use crate::easing::Easing;
 use num_rational::Ratio;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -164,8 +165,77 @@ pub struct Object {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Keyframe {
+    #[serde(default, skip_serializing_if = "Easing::is_linear")]
+    pub easing: Easing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<CurveSection>,
     pub frame: i64,
     pub transform: crate::Transform,
+}
+
+// A rebound can cross the target before it stops. Retain the original
+// displacement even when the two new endpoints have the same pose.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CurveSection {
+    pub range: [f64; 2],
+    pub from: crate::Transform,
+    pub to: crate::Transform,
+}
+
+impl CurveSection {
+    pub fn valid(self) -> bool {
+        let [a, b] = self.range;
+        0. <= a
+            && a < b
+            && b <= 1.
+            && [self.from, self.to]
+                .iter()
+                .all(|t| t.scale_x >= 0. && t.scale_y >= 0. && (0.0..=1.0).contains(&t.opacity))
+    }
+}
+
+fn interpolate(x: crate::Transform, y: crate::Transform, f: f64) -> crate::Transform {
+    let mix = |a: f64, b: f64| a * (1. - f) + b * f;
+    crate::Transform {
+        x: mix(x.x, y.x),
+        y: mix(x.y, y.y),
+        scale_x: mix(x.scale_x, y.scale_x).max(0.),
+        scale_y: mix(x.scale_y, y.scale_y).max(0.),
+        rotation: mix(x.rotation, y.rotation),
+        opacity: mix(x.opacity, y.opacity).clamp(0., 1.),
+        ..x
+    }
+}
+
+impl Keyframe {
+    fn sample(self, next: Self, time: f64) -> crate::Transform {
+        let Some(section) = self.section else {
+            return interpolate(self.transform, next.transform, self.easing.progress(time));
+        };
+        let [a, b] = section.range;
+        let pose = |u| interpolate(section.from, section.to, self.easing.progress(u));
+        let (start, end, current) = (pose(a), pose(b), pose(a + (b - a) * time));
+        // Blend subsequent endpoint edits into the retained motion.
+        let adjust = |field: fn(crate::Transform) -> f64| {
+            field(current)
+                + (field(self.transform) - field(start)) * (1. - time)
+                + (field(next.transform) - field(end)) * time
+        };
+        crate::Transform {
+            x: adjust(|t| t.x),
+            y: adjust(|t| t.y),
+            scale_x: adjust(|t| t.scale_x).max(0.),
+            scale_y: adjust(|t| t.scale_y).max(0.),
+            rotation: adjust(|t| t.rotation),
+            opacity: adjust(|t| t.opacity).clamp(0., 1.),
+            ..self.transform
+        }
+    }
+
+    pub fn fraction(self, next: Self, frame: i64) -> f64 {
+        (frame as i128 - self.frame as i128) as f64
+            / (next.frame as i128 - self.frame as i128) as f64
+    }
 }
 
 impl Object {
@@ -192,31 +262,77 @@ impl Object {
             Err(i) if i == keys.len() => keys[i - 1].transform,
             Err(i) => {
                 let (a, b) = (keys[i - 1], keys[i]);
-                let fraction = ((at - self.start) as i128 - a.frame as i128) as f64
-                    / (b.frame as i128 - a.frame as i128) as f64;
-                let mix = |x: f64, y: f64| x * (1.0 - fraction) + y * fraction;
-                let (x, y) = (a.transform, b.transform);
-                crate::Transform {
-                    x: mix(x.x, y.x),
-                    y: mix(x.y, y.y),
-                    scale_x: mix(x.scale_x, y.scale_x),
-                    scale_y: mix(x.scale_y, y.scale_y),
-                    rotation: mix(x.rotation, y.rotation),
-                    opacity: mix(x.opacity, y.opacity),
-                    ..x
-                }
+                a.sample(b, a.fraction(b, at - self.start))
             }
         }
     }
 
     pub fn set_keyframe(&mut self, at: i64, transform: crate::Transform) {
-        let key = Keyframe {
-            frame: at - self.start,
-            transform,
-        };
+        let frame = at - self.start;
         match self.key_index(at) {
-            Ok(i) => self.keyframes[i] = key,
-            Err(i) => self.keyframes.insert(i, key),
+            Ok(i) => self.keyframes[i].transform = transform,
+            Err(i) => {
+                let mut easing = Easing::LINEAR;
+                let mut section = None;
+                if i > 0 && i < self.keyframes.len() {
+                    let a = self.keyframes[i - 1];
+                    let time = a.fraction(self.keyframes[i], frame);
+                    if a.section.is_none() && a.easing.can_subdivide() {
+                        (self.keyframes[i - 1].easing, easing) = a.easing.split(time);
+                    } else {
+                        let source = a.section.unwrap_or(CurveSection {
+                            range: [0., 1.],
+                            from: a.transform,
+                            to: self.keyframes[i].transform,
+                        });
+                        let [start, end] = source.range;
+                        let cut = start + (end - start) * time;
+                        self.keyframes[i - 1].section = Some(CurveSection {
+                            range: [start, cut],
+                            ..source
+                        });
+                        section = Some(CurveSection {
+                            range: [cut, end],
+                            ..source
+                        });
+                        easing = a.easing;
+                    }
+                }
+                self.keyframes.insert(
+                    i,
+                    Keyframe {
+                        frame,
+                        transform,
+                        easing,
+                        section,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn remove_keyframe(&mut self, index: usize) {
+        let removed = self.keyframes.remove(index);
+        if index == 0 {
+            return;
+        }
+        let has_next = index < self.keyframes.len();
+        let previous = &mut self.keyframes[index - 1];
+        // Join adjacent sections when deleting an inserted key.
+        if let Some(mut left) = previous.section.take() {
+            if let Some(right) = removed.section {
+                if has_next
+                    && previous.easing == removed.easing
+                    && left.range[1] == right.range[0]
+                    && left.from == right.from
+                    && left.to == right.to
+                {
+                    left.range[1] = right.range[1];
+                    if left.range != [0., 1.] {
+                        previous.section = Some(left);
+                    }
+                }
+            }
         }
     }
 

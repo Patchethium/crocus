@@ -79,6 +79,7 @@ commands in sync with the pinned Rune revision and its required dx version.
 | File | Responsibility |
 | --- | --- |
 | [src/project.rs](src/project.rs) | Versioned document, nested tracks, typed objects, rational playback and effects. See [schema](docs/PROJECT.md) |
+| [src/easing.rs](src/easing.rs) | Cubic Bézier timing, overshoot, spring, bounce and subdivision at inserted keyframes |
 | [src/storage.rs](src/storage.rs) | `.crocus` file validation, migration hook, relative paths, atomic saves and crash recovery |
 | [src/storage_tests.rs](src/storage_tests.rs) | Persistence, validation, atomic failure, autosave recovery, unsaved prompt and relink tests |
 | [src/compositor.rs](src/compositor.rs) | PNG/JPEG decoding with alpha, transform/opacity effects and shared multi-layer compositing |

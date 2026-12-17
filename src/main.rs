@@ -5,6 +5,7 @@ mod audio_tests;
 mod compositor;
 #[cfg(test)]
 mod compositor_tests;
+mod easing;
 #[cfg(test)]
 mod edit_tests;
 mod editing;
@@ -101,6 +102,7 @@ pub enum InspectorTab {
     #[default]
     Transform,
     PsdLayers,
+    Easing,
 }
 struct PsdCompositeRef {
     doc: Arc<psd::PsdDocument>,
@@ -181,6 +183,7 @@ struct Editor {
     track_menu: Option<(f32, f32)>,
     inspector_open: bool,
     inspector_tab: InspectorTab,
+    easing_picker: rune_kit_core::SelectState,
     inspector_target: Option<(String, Transform)>,
     inspector_fields: [TextEdit; 6],
     param_drag: Option<ParamDrag>,
@@ -248,6 +251,7 @@ impl Editor {
             track_menu: None,
             inspector_open: false,
             inspector_tab: InspectorTab::Transform,
+            easing_picker: Default::default(),
             inspector_target: None,
             inspector_fields: Transform::default().fields(1920.0, 1080.0),
             param_drag: None,
@@ -2125,6 +2129,12 @@ fn command_char(event: &KeyEvent) -> Option<char> {
 }
 
 fn key(s: &mut Editor, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.edit.curve_drag.is_some() {
+        if event.key == Key::Escape {
+            tx.cancel_pointer();
+        }
+        return true;
+    }
     if s.unsaved_prompt.is_some() {
         if event.key == Key::Escape {
             s.unsaved_prompt = None;

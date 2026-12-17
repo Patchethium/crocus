@@ -143,7 +143,11 @@ pub fn validate_project(project: &Project) -> Result<(), String> {
                     || obj.keyframes.windows(2).any(|w| w[0].frame >= w[1].frame)
                     || obj.keyframes.iter().any(|k| {
                         let t = k.transform;
-                        t.scale_x < 0. || t.scale_y < 0. || !(0.0..=1.0).contains(&t.opacity)
+                        !k.easing.valid()
+                            || k.section.is_some_and(|part| !part.valid())
+                            || t.scale_x < 0.
+                            || t.scale_y < 0.
+                            || !(0.0..=1.0).contains(&t.opacity)
                     }))
             {
                 return Err(format!(

@@ -1,6 +1,7 @@
 //! Timeline edits are staged against a copy of the track data. Media and decoders
 //! live outside history, so undo never reopens a file or undoes an import.
 use crate::{
+    easing::{Easing, Y_MAX, Y_MIN, Y_RANGE},
     lane,
     project::{Object, ObjectKind, Playback, Rational, Track},
     Editor, Panel, SourceId,
@@ -65,6 +66,7 @@ pub enum Action {
 }
 #[derive(Default)]
 pub struct Editing {
+    pub(super) curve_drag: Option<CurveDrag>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     clipboard: Items,
@@ -76,6 +78,166 @@ pub struct Editing {
     pub preview: Option<crate::gesture::DragPreview>,
     pub marquee: Option<[f32; 4]>,
 }
+pub(super) struct CurveDrag {
+    before: Snapshot,
+    id: String,
+    index: usize,
+    original: [f64; 4],
+    handle: usize,
+}
+
+pub struct Segment {
+    pub id: String,
+    pub index: usize,
+    pub first: i64,
+    pub last: i64,
+    pub time: f64,
+    pub range: Option<[f64; 2]>,
+    pub easing: Easing,
+    pub editable: bool,
+}
+
+impl Editor {
+    pub fn open_easing(&mut self) {
+        if let Some((_, _, Some(id))) = self.context_menu.take() {
+            self.select([id].into());
+            self.open_inspector();
+            self.inspector_tab = crate::InspectorTab::Easing;
+        }
+    }
+
+    pub fn easing_segment(&self) -> Option<Segment> {
+        let id = self.active_inspector_id()?;
+        let at = self.timeline.playhead();
+        for track in &self.project.tracks {
+            let Some(o) = track.objects.iter().find(|o| o.id == id) else {
+                continue;
+            };
+            let keys = &o.keyframes;
+            if keys.len() < 2 || !(o.start..o.end()).contains(&at) {
+                return None;
+            }
+            // At a key, prefer its outgoing segment. The last key edits the incoming one.
+            let local = at - o.start;
+            let index = keys
+                .partition_point(|k| k.frame <= local)
+                .saturating_sub(1)
+                .min(keys.len() - 2);
+            let (a, b) = (keys[index], keys[index + 1]);
+            return Some(Segment {
+                id,
+                index,
+                first: a.frame,
+                last: b.frame,
+                time: a.fraction(b, local).clamp(0., 1.),
+                easing: a.easing,
+                range: a.section.map(|s| s.range),
+                editable: !track.locked
+                    && self.edit.pending.is_none()
+                    && self.edit.gesture.is_none()
+                    && self.monitor.is_none(),
+            });
+        }
+        None
+    }
+
+    fn write_easing(&mut self, id: &str, index: usize, curve: Easing) {
+        let Some(key) = self
+            .project
+            .tracks
+            .iter_mut()
+            .filter(|t| !t.locked)
+            .flat_map(|t| &mut t.objects)
+            .find(|o| o.id == id)
+            .and_then(|o| o.keyframes.get_mut(index))
+        else {
+            return;
+        };
+        key.easing = curve;
+        key.section = None;
+        self.edited = true;
+        self.sync_inspector_fields();
+    }
+
+    pub fn set_easing(&mut self, curve: Easing) {
+        let Some(seg) = self.easing_segment() else {
+            return;
+        };
+        if !seg.editable || (seg.easing == curve && seg.range.is_none()) || !curve.valid() {
+            return;
+        }
+        self.pause();
+        let before = self.snapshot();
+        self.write_easing(&seg.id, seg.index, curve);
+        self.remember(before);
+    }
+
+    pub fn drag_curve(&mut self, d: &mut rune::Drag, tx: &mut rune::Tx) {
+        use rune::Phase;
+        tx.instant();
+        let w = d.w - 2. * CURVE_PAD;
+        let h = d.h - 2. * CURVE_PAD;
+        if matches!(d.phase, Phase::Down) {
+            let Some(seg) = self.easing_segment() else {
+                return;
+            };
+            if !seg.editable {
+                return;
+            }
+            let Easing::Bezier(p) = seg.easing else {
+                return;
+            };
+            if seg.range.is_some() {
+                return;
+            }
+            let distance = |i: usize| {
+                let dx = d.x - CURVE_PAD - w * p[i] as f32;
+                let dy = d.y - CURVE_PAD - h * ((Y_MAX - p[i + 1]) / Y_RANGE) as f32;
+                dx.hypot(dy)
+            };
+            let (a, b) = (distance(0), distance(2));
+            if a.min(b) > 14. {
+                return;
+            }
+            // Overlapping handles remain reachable from opposite sides.
+            let first = a < b || (a == b && d.x < CURVE_PAD + w * p[0] as f32);
+            let handle = if first { 0 } else { 2 };
+            self.pause();
+            self.edit.curve_drag = Some(CurveDrag {
+                before: self.snapshot(),
+                id: seg.id,
+                index: seg.index,
+                original: p,
+                handle,
+            });
+            return;
+        }
+        let Some(drag) = self.edit.curve_drag.take() else {
+            return;
+        };
+        let mut curve = drag.original;
+        let i = drag.handle;
+        if !d.cancelled() {
+            let (lo, hi) = if i == 0 {
+                (0., curve[2])
+            } else {
+                (curve[0], 1.)
+            };
+            curve[i] = (curve[i] + (d.dx / w) as f64).clamp(lo, hi);
+            curve[i + 1] = (curve[i + 1] - (d.dy / h) as f64 * Y_RANGE).clamp(Y_MIN, Y_MAX);
+        }
+        self.write_easing(&drag.id, drag.index, Easing::Bezier(curve));
+        if matches!(d.phase, Phase::Up) {
+            self.remember(drag.before);
+        } else {
+            self.edit.curve_drag = Some(drag);
+        }
+        tx.request_poll();
+    }
+}
+
+pub const CURVE_PAD: f32 = 12.;
+
 pub fn members(tracks: &[Track], ids: &Selection) -> Items {
     tracks
         .iter()
@@ -276,7 +438,7 @@ impl Editor {
         if add {
             o.set_keyframe(at, pose);
         } else if let Ok(i) = o.key_index(at) {
-            o.keyframes.remove(i);
+            o.remove_keyframe(i);
             if o.keyframes.is_empty() {
                 pose.write_to_effects(&mut o.effects);
             }
