@@ -516,11 +516,10 @@ mod tests {
         (preview, rx, tx)
     }
 
-    #[test]
-    fn psd_inspector_keys_are_independent_and_undoable() {
-        use crate::{editing::Action, Editor, MediaKind, PsdEdit};
+    fn psd_runtime(doc: crate::psd::PsdDocument) -> rune::Runtime<crate::Editor> {
+        use crate::{Editor, MediaKind};
         let (mut preview, _, _) = preview();
-        let doc = crate::psd::tests::red_layer();
+
         preview.last_frame = Some(doc.merged.clone());
         preview.psd = Some(Arc::new(doc));
         preview.frame_gen = 1;
@@ -534,7 +533,7 @@ mod tests {
         editor.select([clip].into());
         editor.timeline.set_playhead(12);
         editor.open_inspector();
-        let mut rt = rune::Runtime::new(
+        rune::Runtime::new(
             editor,
             crate::ui::view,
             (1120., 760.),
@@ -542,9 +541,120 @@ mod tests {
                 system_dark: true,
                 scale: 1.,
             },
-        );
+        )
+    }
+
+    #[test]
+    fn blink_menu_and_pose_selectors_do_not_write_layer_keys() {
+        use crate::editing::Action;
+        let mut rt = psd_runtime(crate::psd::tests::two_poses());
+        let id = rt.state.project.tracks[0].objects[0].id.clone();
+        rt.state.context_menu = Some((300., 500., Some(id.clone())));
         rt.frame(0.);
-        rt.click("tab-psd-layers");
+        rt.click("psd-blink");
+        rt.frame(0.02);
+        assert!(rt.find("blink-panel").is_some());
+        rt.click("blink-open-trigger");
+        rt.frame(0.04);
+        rt.click("blink-open-option-Red");
+        rt.frame(0.06);
+        rt.click("blink-closed-trigger");
+        rt.frame(0.08);
+        rt.click("blink-closed-option-Green");
+        rt.frame(0.10);
+        rt.click("blink-offset-inc");
+        rt.frame(0.12);
+        let e = &mut rt.state;
+        let b = e.psd_info(&id).unwrap().blink.unwrap();
+        assert_eq!(b.offset_frames, 1);
+        assert_eq!(b.pose(121, 30.), Some("Green"));
+        let obj = &e.project.tracks[0].objects[0];
+        assert!(obj.keyframes.is_empty());
+        assert!(
+            matches!(&obj.kind,crate::project::ObjectKind::Psd{layer_keys,..} if layer_keys.is_empty())
+        );
+        e.project.tracks[0].locked = true;
+        e.update_blink(|b| b.enabled = false);
+        assert!(e.psd_info(&id).unwrap().blink.unwrap().enabled);
+        e.project.tracks[0].locked = false;
+        rt.click("blink-remove");
+        rt.frame(0.14);
+        assert!(rt.state.psd_info(&id).unwrap().blink.is_none());
+        rt.state.command(Action::Undo);
+        assert!(rt.state.psd_info(&id).unwrap().blink.is_some());
+    }
+
+    #[test]
+    fn effect_stack_is_ordered_foldable_and_persistent() {
+        use crate::{
+            editing::Action,
+            project::{BLINK, EASING},
+            AnimationEdit,
+        };
+        let mut rt = psd_runtime(crate::psd::tests::two_poses());
+        rt.frame(0.);
+        assert!(rt.find("section-transform").is_some() && rt.find("section-layers").is_some());
+        assert!(rt.find("section-easing").is_none() && rt.find("section-blink").is_none());
+        let elements = rt.elements();
+        let trigger = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("add-effect-trigger"))
+            .unwrap();
+        assert_eq!(trigger.help.as_deref(), Some("Add effect"));
+        rt.click("add-effect-trigger");
+        rt.frame(0.01);
+        rt.click("add-effect-option-blink");
+        rt.frame(0.02);
+        rt.click("blink-toggle");
+        rt.frame(0.03);
+        rt.click("add-effect-trigger");
+        rt.frame(0.04);
+        assert!(rt.find("add-effect-option-blink").is_none());
+        rt.click("add-effect-option-easing");
+        rt.frame(0.05);
+        rt.click("section-blink");
+        rt.frame(0.06);
+        assert!(rt.find("blink-panel").is_some() && rt.find("easing-panel").is_some());
+        let e = &mut rt.state;
+        e.edit_animation(BLINK, AnimationEdit::Add);
+        let saved = serde_json::to_value(&e.project).unwrap();
+        let reloaded = crate::storage::parse_project_value(saved.clone()).unwrap();
+        let o = &reloaded.tracks[0].objects[0];
+        assert_eq!(
+            o.effects
+                .iter()
+                .map(|e| e.kind.as_str())
+                .collect::<Vec<_>>(),
+            [BLINK, EASING]
+        );
+        assert!(!o.blink().unwrap().enabled);
+        let mut legacy = saved.clone();
+        let clip = &mut legacy["tracks"][0]["objects"][0];
+        let effect = clip["effects"].as_array_mut().unwrap().remove(0);
+        clip["blink"] = effect["params"].clone();
+        clip["blink"]["enabled"] = effect["enabled"].clone();
+        let converted = crate::storage::parse_project_value(legacy).unwrap();
+        assert_eq!(converted.tracks[0].objects[0].blink(), o.blink());
+        let mut duplicate = saved;
+        let list = duplicate["tracks"][0]["objects"][0]["effects"]
+            .as_array_mut()
+            .unwrap();
+        let mut copy = list[0].clone();
+        copy["id"] = "second".into();
+        list.push(copy);
+        assert!(crate::storage::parse_project_value(duplicate).is_err());
+        e.command(Action::Undo);
+        assert_eq!(e.project.tracks[0].objects[0].effects.len(), 1);
+        e.command(Action::Redo);
+        assert_eq!(e.project, reloaded);
+    }
+
+    #[test]
+    fn psd_inspector_keys_are_independent_and_undoable() {
+        use crate::{editing::Action, PsdEdit};
+        let mut rt = psd_runtime(crate::psd::tests::red_layer());
+        rt.frame(0.);
+        assert!(rt.find("section-layers").is_some());
         rt.frame(0.01);
         assert!(rt.find("psd-preview-canvas").is_some());
         assert!(rt.find("psd-thumb-0").is_some());

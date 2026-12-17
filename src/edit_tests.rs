@@ -287,11 +287,13 @@ fn easing_selector_dismissal_keeps_the_pose_and_selection() {
     s.select([id].into());
     s.timeline.set_playhead(10);
     s.open_inspector();
-    let before = s.project.clone();
     let selection = s.selected();
     let mut rt = runtime(s);
-    rt.click("tab-easing");
+    rt.click("add-effect-trigger");
+    rt.frame(0.005);
+    rt.click("add-effect-option-easing");
     rt.frame(0.01);
+    let before = rt.state.project.clone();
     assert!(rt.find("easing-preset-option-ease-in").is_none());
     rt.click("easing-preset-trigger");
     rt.frame(0.02);
@@ -1293,7 +1295,9 @@ fn rebound_presets_and_vertical_handle_limits() {
     s.timeline.set_playhead(4);
     s.open_inspector();
     let mut rt = runtime(s);
-    rt.click("tab-easing");
+    rt.click("add-effect-trigger");
+    rt.frame(0.005);
+    rt.click("add-effect-option-easing");
     rt.frame(0.01);
     rt.click("easing-preset-trigger");
     rt.frame(0.015);
@@ -1334,4 +1338,38 @@ fn rebound_presets_and_vertical_handle_limits() {
         assert_eq!(curve.progress(1.), 1.);
     }
     assert!(!Easing::Bezier([0.1, 0., 0.3, 1.61]).valid());
+}
+
+#[test]
+fn easing_effect_bypass_and_removal_keep_transform_poses() {
+    use crate::{easing::Easing, project::EASING, AnimationEdit};
+    let mut s = pair();
+    let obj = &mut s.project.tracks[0].objects[0];
+    let id = obj.id.clone();
+    obj.set_keyframe(0, crate::Transform::default());
+    obj.set_keyframe(
+        20,
+        crate::Transform {
+            x: 100.,
+            ..Default::default()
+        },
+    );
+    s.select([id].into());
+    s.timeline.set_playhead(10);
+    s.open_inspector();
+    s.edit_animation(EASING, AnimationEdit::Add);
+    s.set_easing(Easing::IN);
+    let eased = s.project.tracks[0].objects[0].transform_at(10);
+    assert!(eased.x < 50.);
+    s.edit_animation(EASING, AnimationEdit::Toggle);
+    assert_eq!(s.project.tracks[0].objects[0].transform_at(10).x, 50.);
+    s.edit_animation(EASING, AnimationEdit::Toggle);
+    assert_eq!(s.project.tracks[0].objects[0].transform_at(10), eased);
+    s.edit_animation(EASING, AnimationEdit::Remove);
+    let obj = &s.project.tracks[0].objects[0];
+    assert_eq!(obj.keyframes.len(), 2);
+    assert_eq!(obj.transform_at(10).x, 50.);
+    assert!(!obj.has_curves());
+    s.command(crate::editing::Action::Undo);
+    assert_eq!(s.project.tracks[0].objects[0].transform_at(10), eased);
 }

@@ -3,7 +3,8 @@ use crate::{
     compositor::{FitMode, MaskShape},
     editing::Action,
     media::MediaKind,
-    psd, Editor, InspectorTab, Panel, PendingIntent, SliderParam,
+    project::{BLINK, EASING},
+    psd, AnimationEdit, Editor, Panel, PendingIntent, Section, SliderParam,
 };
 use rune::{
     canvas, col, el, icon, row, text, Color, Cursor, Cx, El, LineCap, PointerPress, Shape,
@@ -176,7 +177,7 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
         .and_then(|id| s.psd_info(id))
         .filter(|i| !i.doc.nodes.is_empty());
     let height = if psd.is_some() {
-        710.
+        739.
     } else if keys.is_some() {
         681.
     } else {
@@ -198,17 +199,29 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
         .on_press(|_: &mut Editor| {});
     if let Some((editable, exists)) = keys {
         if let Some(info) = psd {
-            menu = menu.child(command_row(
-                "psd-context-key",
-                if info.keyed {
-                    "Delete layer keyframe"
-                } else {
-                    "Add layer keyframe"
-                },
-                "",
-                editable && info.unlocked,
-                Editor::context_psd_key,
-            ));
+            menu = menu
+                .child(command_row(
+                    "psd-context-key",
+                    if info.keyed {
+                        "Delete layer keyframe"
+                    } else {
+                        "Add layer keyframe"
+                    },
+                    "",
+                    editable && info.unlocked,
+                    Editor::context_psd_key,
+                ))
+                .child(command_row(
+                    "psd-blink",
+                    if info.blink.is_some() {
+                        "Edit blink…"
+                    } else {
+                        "Add blink…"
+                    },
+                    "",
+                    info.unlocked,
+                    |s| s.context_animation(BLINK),
+                ));
         }
         menu = menu
             .child(command_row(
@@ -227,10 +240,23 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
             ))
             .child(command_row(
                 "edit-easing",
-                "Edit easing…",
+                if target
+                    .as_ref()
+                    .and_then(|id| s.effect_target(id))
+                    .is_some_and(|(obj, _)| {
+                        obj.has_curves() || obj.effects.iter().any(|e| e.kind == EASING)
+                    })
+                {
+                    "Edit easing…"
+                } else {
+                    "Add easing…"
+                },
                 "",
-                editable,
-                Editor::open_easing,
+                target
+                    .as_ref()
+                    .and_then(|id| s.effect_target(id))
+                    .is_some_and(|(_, ok)| ok),
+                |s| s.context_animation(EASING),
             ))
             .child(menu_separator(228.));
     }
@@ -827,17 +853,207 @@ fn step_btn(key: &'static str, glyph: &'static str, action: fn(&mut Editor)) -> 
         })
         .child(label(glyph, 14., 600., 0xe8e8f2))
 }
-fn easing_panel(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
+fn psd_canvas(info: &crate::PsdInspector<'_>, width: f32, height: f32) -> El {
+    let ratio = info.doc.width as f32 / info.doc.height.max(1) as f32;
+    let hash = psd::config_hash(&info.rendered, info.rules) ^ info.generation;
+    el().key("psd-preview")
+        .size(width, height)
+        .radius(5.)
+        .fill(Color::srgb(0x101119))
+        .center()
+        .child(
+            el().key("psd-preview-canvas")
+                .size((height * ratio).min(width), (width / ratio).min(height))
+                .effect(crate::compositor::PSD_EFFECT_MARK)
+                .effect_data([
+                    f32::from_bits(hash as u32),
+                    f32::from_bits((hash >> 32) as u32),
+                    0.,
+                    0.,
+                ]),
+        )
+}
+
+fn blink_panel(
+    s: &Editor,
+    info: &crate::PsdInspector<'_>,
+    b: &crate::project::Blink,
+    preview: bool,
+    overlays: &mut Vec<El>,
+) -> El {
+    let compatible = info.doc.blink_compatible(b, info.rules);
+    let active = compatible && b.enabled && b.poses[0].is_some() && b.poses[4].is_some();
+    let status = if !compatible {
+        "Check layer paths"
+    } else if b.poses[0].is_none() || b.poses[4].is_none() {
+        "Set Open and Closed"
+    } else if b.enabled {
+        "Blink active"
+    } else {
+        "Blink paused"
+    };
+    let mut top = row().items_center().gap(10.);
+    if preview {
+        top = top.child(psd_canvas(info, 88., 54.));
+    }
+    let mut body = col()
+        .key("blink-panel")
+        .w(252.)
+        .gap(4.)
+        .child(top.child(label(
+            status,
+            12.,
+            600.,
+            if active { 0x82dec7 } else { 0xd4d2e4 },
+        )));
+    for (i, (key, title, value)) in [
+        (
+            "interval",
+            "Interval",
+            format!("{:.1} s", b.interval_seconds),
+        ),
+        ("speed", "Speed", format!("{} f / pose", b.speed_frames)),
+        ("offset", "Offset", format!("{:+} f", b.offset_frames)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let step = |delta: i32| {
+            el().key(format!(
+                "blink-{key}-{}",
+                if delta < 0 { "dec" } else { "inc" }
+            ))
+            .role("button")
+            .label(format!(
+                "{title} {}",
+                if delta > 0 { "increase" } else { "decrease" }
+            ))
+            .disabled(!info.unlocked)
+            .size(26., 23.)
+            .radius(5.)
+            .fill(Color::srgb(0x292936))
+            .hover(Color::srgb(0x484563))
+            .center()
+            .on_press(move |s: &mut Editor| {
+                s.update_blink(|b| match i {
+                    0 => {
+                        b.interval_seconds =
+                            ((b.interval_seconds * 10.).round() + delta as f64) / 10.
+                    }
+                    1 => b.speed_frames = b.speed_frames.saturating_add_signed(delta),
+                    _ => b.offset_frames += delta,
+                })
+            })
+            .child(label(
+                if delta < 0 { "−" } else { "+" },
+                14.,
+                600.,
+                0xecebf9,
+            ))
+        };
+        body = body.child(
+            row()
+                .w(244.)
+                .items_center()
+                .child(label(title, 12., 500., 0xc8c7d6))
+                .child(el().grow(1.))
+                .child(step(-1))
+                .child(
+                    el().w(97.)
+                        .center()
+                        .child(label(value, 12., 600., 0xeeeeff)),
+                )
+                .child(step(1)),
+        );
+    }
+    let order = info.doc.display_order();
+    for (i, (key, title)) in [
+        ("open", "Open"),
+        ("mostly-open", "Mostly open"),
+        ("half", "Half open"),
+        ("mostly-closed", "Mostly closed"),
+        ("closed", "Closed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let options = std::iter::once(SelectOption::new(
+            "",
+            if i == 0 || i == 4 {
+                "Choose layer"
+            } else {
+                "Skip"
+            },
+        ))
+        .chain(
+            order
+                .iter()
+                .map(|&idx| &info.doc.nodes[idx])
+                .filter(|node| !(info.rules && psd::is_forced_on(&node.name)))
+                .map(|node| {
+                    SelectOption::new(node.key.clone(), node.key.clone()).disabled(
+                        b.poses
+                            .iter()
+                            .enumerate()
+                            .any(|(j, p)| i != j && p.as_ref() == Some(&node.key)),
+                    )
+                }),
+        );
+        let selector = Select::options(format!("blink-{key}"), options)
+            .label(title)
+            .appearance(SelectAppearance::Field)
+            .width(149.)
+            .menu_width(300.)
+            .current_label(
+                b.poses[i]
+                    .as_deref()
+                    .and_then(|path| path.rsplit('/').next()),
+            )
+            .max_height(220.)
+            .disabled(!info.unlocked)
+            .current(Some(b.poses[i].as_deref().unwrap_or("")))
+            .open_state(&s.blink_pickers[i], move |s: &mut Editor| {
+                &mut s.blink_pickers[i]
+            })
+            .on_toggle(Editor::pause)
+            .on_choose(move |s: &mut Editor, id, tx| {
+                tx.instant();
+                s.update_blink(|b| b.poses[i] = (!id.is_empty()).then(|| id.to_owned()))
+            })
+            .build(&Kit::neutral(true), overlays);
+        body = body.child(
+            row()
+                .w(244.)
+                .items_center()
+                .child(label(
+                    title,
+                    12.,
+                    500.,
+                    if active
+                        && b.poses[i]
+                            .as_ref()
+                            .is_some_and(|path| info.rendered.get(path) == Some(&true))
+                    {
+                        0x82dec7
+                    } else if i == 0 || i == 4 {
+                        0xeeeeff
+                    } else {
+                        0xaaa9be
+                    },
+                ))
+                .child(el().grow(1.))
+                .child(selector),
+        );
+    }
+    body
+}
+
+fn easing_panel(s: &Editor, overlays: &mut Vec<El>) -> El {
     use crate::{
         easing::{Easing, Y_MAX, Y_MIN, Y_RANGE},
         editing::CURVE_PAD,
     };
-    let mut body = col()
-        .key("easing-panel")
-        .w(252.)
-        .h(h)
-        .gap(10.)
-        .scroll(ScrollSpec::default());
+    let mut body = col().key("easing-panel").w(252.).gap(8.);
     let Some(seg) = s.easing_segment() else {
         return body
             .child(label(
@@ -1174,7 +1390,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
             .child(body);
     }
 
-    let Some((_, name, t, _, (pixel_w, pixel_h))) = s.inspector_info() else {
+    let Some((id, name, t, _, (pixel_w, pixel_h))) = s.inspector_info() else {
         return col()
             .key("inspector-panel")
             .w(276.)
@@ -1191,168 +1407,283 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
     };
 
     let psd_info = s.inspector_psd_info();
-    let is_psd = psd_info.is_some();
-    let active_tab = match s.inspector_tab {
-        InspectorTab::PsdLayers if !is_psd => InspectorTab::Transform,
-        tab => tab,
+    let Some((obj, editable)) = s.effect_target(&id) else {
+        return col()
+            .key("inspector-panel")
+            .w(276.)
+            .h(h)
+            .px(12.)
+            .fill(Color::srgb(0x15161e))
+            .child(header);
     };
-    let tab_bar = {
-        let tab_btn = |key: &'static str, title: &'static str, tab: InspectorTab| {
-            let active = active_tab == tab;
-            el().key(key)
-                .label(title)
-                .role("button")
-                .focusable(true)
-                .grow(1.)
-                .h(24.)
-                .radius(5.)
-                .fill(Color::srgb(if active { 0x49406c } else { 0x20222d }))
-                .hover(Color::srgb(0x5a4f84))
-                .center()
-                .on_press(move |s: &mut Editor, tx: &mut Tx| {
-                    tx.instant();
-                    s.set_inspector_tab(tab);
-                })
-                .child(label(title, 11., 500., 0xf0effa))
-        };
-        let tabs = row()
-            .w(252.)
-            .h(30.)
-            .gap(4.)
-            .items_center()
-            .child(tab_btn(
-                "tab-transform",
-                "Transform",
-                InspectorTab::Transform,
-            ))
-            .child(tab_btn("tab-easing", "Easing", InspectorTab::Easing));
-        if is_psd {
-            tabs.child(tab_btn(
-                "tab-psd-layers",
-                "PSD Layers",
-                InspectorTab::PsdLayers,
-            ))
-        } else {
-            tabs
+    let is_psd = matches!(obj.kind, crate::project::ObjectKind::Psd { .. });
+    let expanded = s.expanded(&id, is_psd);
+    let mut added = Vec::new();
+    for effect in &obj.effects {
+        match effect.kind.as_str() {
+            BLINK => added.push(Section::Blink),
+            EASING => added.push(Section::Easing),
+            _ => {}
         }
-    };
-    let body_h = (h - 74.).max(80.);
+    }
+    if !added.contains(&Section::Easing) && obj.has_curves() {
+        added.push(Section::Easing)
+    }
+    let mut options = Vec::new();
+    if psd_info.as_ref().is_some_and(|i| !i.doc.nodes.is_empty())
+        && !added.contains(&Section::Blink)
+    {
+        options.push(SelectOption::new("blink", "Blink"));
+    }
+    if !added.contains(&Section::Easing) {
+        options.push(SelectOption::new("easing", "Easing"));
+    }
+    let disabled = !editable || options.is_empty();
+    let picker = rune_kit_core::headless::Select::new("add-effect")
+        .label("Add effect")
+        .disabled(disabled)
+        .open_state(&s.effect_picker, |s: &mut Editor| &mut s.effect_picker)
+        .on_toggle(Editor::pause)
+        .build_trigger()
+        .help("Add effect")
+        .size(24., 24.)
+        .radius(6.)
+        .fill(Color::srgb(if s.effect_picker.is_open() {
+            0x49406c
+        } else {
+            0x2a2b34
+        }))
+        .hover(Color::srgb(0x414352))
+        .center()
+        .child(label(
+            "+",
+            17.,
+            500.,
+            if disabled { 0x77778a } else { 0xe5e5ee },
+        ));
+    Select::options("add-effect", options)
+        .label("Add effect")
+        .menu_width(160.)
+        .disabled(disabled)
+        .open_state(&s.effect_picker, |s: &mut Editor| &mut s.effect_picker)
+        .on_choose(|s: &mut Editor, key, tx| {
+            tx.instant();
+            s.edit_animation(
+                if key == "blink" { BLINK } else { EASING },
+                AnimationEdit::Add,
+            )
+        })
+        .build_overlay(&Kit::neutral(true), overlays);
     let panel = col()
         .key("inspector-panel")
         .w(276.)
         .h(h)
         .px(12.)
         .fill(Color::srgb(0x15161e))
-        .child(header)
-        .child(tab_bar);
-    if active_tab == InspectorTab::Easing {
-        return panel.child(easing_panel(s, body_h, overlays));
-    }
-    if let (InspectorTab::PsdLayers, Some(info)) = (active_tab, &psd_info) {
-        return panel.child(psd_layers_inspector(info, body_h));
-    }
-
-    let pw = s.project.settings.width.max(1) as f64;
-    let ph = s.project.settings.height.max(1) as f64;
-    let w_norm = (pixel_w - 16.0) / (pw * 2.0 - 16.0);
-    let h_norm = (pixel_h - 16.0) / (ph * 2.0 - 16.0);
-    let x_norm = (t.x + pw) / (pw * 2.0);
-    let y_norm = (t.y + ph) / (ph * 2.0);
-    let r_norm = (t.rotation + 180.0) / 360.0;
-    let o_norm = t.opacity;
-
-    let size_rows = col()
-        .gap(6.)
         .child(
             row()
-                .gap(4.)
+                .h(40.)
                 .items_center()
-                .child(el().w(44.).child(label("Width", 11., 500., 0xbfc1ce)))
+                .gap(7.)
+                .child(label("Effects", 14., 600., 0xebe9fa))
+                .child(el().grow(1.))
+                .child(picker)
                 .child(
-                    field("Width px", &s.inspector_fields[0], |s| {
-                        &mut s.inspector_fields[0]
-                    })
-                    .w(64.)
-                    .h(28.),
-                )
-                .child(step_btn("w-dec", "−", |s| s.step_layer_width(-10.0)))
-                .child(step_btn("w-inc", "+", |s| s.step_layer_width(10.0))),
-        )
-        .child(
-            row()
-                .gap(4.)
-                .items_center()
-                .child(el().w(44.).child(label("Height", 11., 500., 0xbfc1ce)))
-                .child(
-                    field("Height px", &s.inspector_fields[1], |s| {
-                        &mut s.inspector_fields[1]
-                    })
-                    .w(64.)
-                    .h(28.),
-                )
-                .child(step_btn("h-dec", "−", |s| s.step_layer_height(-10.0)))
-                .child(step_btn("h-inc", "+", |s| s.step_layer_height(10.0))),
+                    button("close-inspector", "×", |s| s.inspector_open = false)
+                        .size(24., 24.)
+                        .px(0.),
+                ),
         );
+    let mut stack = col()
+        .key(format!("effect-stack-{id}"))
+        .w(252.)
+        .h((h - 42.).max(72.))
+        .gap(6.)
+        .scroll(ScrollSpec::default());
+    let section_header = |section: Section| {
+        let (key, name, extra) = match section {
+            Section::Transform => ("transform", "Transform", None),
+            Section::Layers => ("layers", "Layers", None),
+            Section::Blink => (
+                "blink",
+                "Blink",
+                Some((
+                    BLINK,
+                    psd_info
+                        .as_ref()
+                        .and_then(|i| i.blink.as_ref())
+                        .is_some_and(|b| b.enabled),
+                )),
+            ),
+            Section::Easing => ("easing", "Easing", Some((EASING, obj.easing_enabled()))),
+        };
+        let open = expanded[section as usize];
+        let owner = id.clone();
+        let mut bar = row()
+            .w(244.)
+            .h(28.)
+            .radius(5.)
+            .items_center()
+            .px(5.)
+            .gap(4.)
+            .fill(Color::srgb(if open { 0x393451 } else { 0x242531 }))
+            .child(
+                row()
+                    .key(format!("section-{key}"))
+                    .role("button")
+                    .label(name)
+                    .grow(1.)
+                    .h(28.)
+                    .gap(6.)
+                    .items_center()
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                        tx.instant();
+                        let mut flags = s.expanded(&owner, is_psd);
+                        flags[section as usize] = !open;
+                        s.sections = Some((owner.clone(), flags));
+                    })
+                    .child(label(if open { "▾" } else { "▸" }, 12., 600., 0xb4a6f8))
+                    .child(label(name, 12., 600., 0xf2efff)),
+            );
+        if let Some((kind, enabled)) = extra {
+            let control =
+                |suffix: &str, title: &str, caption: &str, w: f32, color: u32, remove: bool| {
+                    el().key(format!("{key}-{suffix}"))
+                        .role("button")
+                        .label(format!("{title} {name}"))
+                        .disabled(!editable)
+                        .size(w, 20.)
+                        .radius(4.)
+                        .fill(Color::srgb(color))
+                        .hover(Color::srgb(0x555075))
+                        .center()
+                        .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                            tx.instant();
+                            s.edit_animation(
+                                kind,
+                                if remove {
+                                    AnimationEdit::Remove
+                                } else {
+                                    AnimationEdit::Toggle
+                                },
+                            );
+                        })
+                        .child(label(caption, 11., 600., 0xf2efff))
+                };
+            bar = bar
+                .child(control(
+                    "toggle",
+                    if enabled { "Disable" } else { "Enable" },
+                    if enabled { "On" } else { "Off" },
+                    36.,
+                    if enabled { 0x24625e } else { 0x505061 },
+                    false,
+                ))
+                .child(control("remove", "Remove", "×", 20., 0x292938, true));
+        }
+        bar
+    };
+    stack = stack.child(section_header(Section::Transform));
+    if expanded[Section::Transform as usize] {
+        let pw = s.project.settings.width.max(1) as f64;
+        let ph = s.project.settings.height.max(1) as f64;
+        let w_norm = (pixel_w - 16.0) / (pw * 2.0 - 16.0);
+        let h_norm = (pixel_h - 16.0) / (ph * 2.0 - 16.0);
+        let x_norm = (t.x + pw) / (pw * 2.0);
+        let y_norm = (t.y + ph) / (ph * 2.0);
+        let r_norm = (t.rotation + 180.0) / 360.0;
+        let o_norm = t.opacity;
 
-    let bc = Color::srgb(0x6f7185);
-    let bracket = Shape::new()
-        .line([0., 12.], [10., 12.], 1.4, LineCap::Round, bc)
-        .line([10., 12.], [10., 22.], 1.4, LineCap::Round, bc)
-        .line([10., 40.], [10., 50.], 1.4, LineCap::Round, bc)
-        .line([10., 50.], [0., 50.], 1.4, LineCap::Round, bc);
+        let size_rows = col()
+            .gap(6.)
+            .child(
+                row()
+                    .gap(4.)
+                    .items_center()
+                    .child(el().w(44.).child(label("Width", 11., 500., 0xbfc1ce)))
+                    .child(
+                        field("Width px", &s.inspector_fields[0], |s| {
+                            &mut s.inspector_fields[0]
+                        })
+                        .w(64.)
+                        .h(28.),
+                    )
+                    .child(step_btn("w-dec", "−", |s| s.step_layer_width(-10.0)))
+                    .child(step_btn("w-inc", "+", |s| s.step_layer_width(10.0))),
+            )
+            .child(
+                row()
+                    .gap(4.)
+                    .items_center()
+                    .child(el().w(44.).child(label("Height", 11., 500., 0xbfc1ce)))
+                    .child(
+                        field("Height px", &s.inspector_fields[1], |s| {
+                            &mut s.inspector_fields[1]
+                        })
+                        .w(64.)
+                        .h(28.),
+                    )
+                    .child(step_btn("h-dec", "−", |s| s.step_layer_height(-10.0)))
+                    .child(step_btn("h-inc", "+", |s| s.step_layer_height(10.0))),
+            );
 
-    let chain = el()
-        .size(34., 62.)
-        .child(canvas(bracket).size(34., 62.))
-        .child(
-            el().absolute(3., 17.)
-                .key("lock-aspect")
-                .label(if t.lock_aspect {
-                    "Unlock aspect ratio"
-                } else {
-                    "Lock aspect ratio"
-                })
+        let bc = Color::srgb(0x6f7185);
+        let bracket = Shape::new()
+            .line([0., 12.], [10., 12.], 1.4, LineCap::Round, bc)
+            .line([10., 12.], [10., 22.], 1.4, LineCap::Round, bc)
+            .line([10., 40.], [10., 50.], 1.4, LineCap::Round, bc)
+            .line([10., 50.], [0., 50.], 1.4, LineCap::Round, bc);
+
+        let chain = el()
+            .size(34., 62.)
+            .child(canvas(bracket).size(34., 62.))
+            .child(
+                el().absolute(3., 17.)
+                    .key("lock-aspect")
+                    .label(if t.lock_aspect {
+                        "Unlock aspect ratio"
+                    } else {
+                        "Lock aspect ratio"
+                    })
+                    .role("button")
+                    .focusable(true)
+                    .size(28., 28.)
+                    .radius(6.)
+                    .fill(Color::srgb(if t.lock_aspect { 0x4b4072 } else { 0x282a36 }))
+                    .hover(Color::srgb(0x5e518f))
+                    .center()
+                    .on_press(|s: &mut Editor, tx: &mut Tx| {
+                        tx.instant();
+                        s.toggle_aspect_lock();
+                    })
+                    .child(canvas(chain_icon(t.lock_aspect)).size(16., 18.)),
+            );
+
+        let fit_btn = |key: &'static str, title: &'static str, mode: FitMode| {
+            let active = t.fit == mode;
+            el().key(key)
+                .label(title)
                 .role("button")
                 .focusable(true)
-                .size(28., 28.)
-                .radius(6.)
-                .fill(Color::srgb(if t.lock_aspect { 0x4b4072 } else { 0x282a36 }))
-                .hover(Color::srgb(0x5e518f))
+                .h(26.)
+                .px(10.)
+                .radius(5.)
+                .fill(Color::srgb(if active { 0x49406c } else { 0x262834 }))
+                .hover(Color::srgb(0x5a4f84))
                 .center()
-                .on_press(|s: &mut Editor, tx: &mut Tx| {
+                .on_press(move |s: &mut Editor, tx: &mut Tx| {
                     tx.instant();
-                    s.toggle_aspect_lock();
+                    s.set_layer_fit(mode);
                 })
-                .child(canvas(chain_icon(t.lock_aspect)).size(16., 18.)),
-        );
+                .child(label(title, 11., 500., 0xf0effa))
+        };
 
-    let fit_btn = |key: &'static str, title: &'static str, mode: FitMode| {
-        let active = t.fit == mode;
-        el().key(key)
-            .label(title)
-            .role("button")
-            .focusable(true)
-            .h(26.)
-            .px(10.)
-            .radius(5.)
-            .fill(Color::srgb(if active { 0x49406c } else { 0x262834 }))
-            .hover(Color::srgb(0x5a4f84))
-            .center()
-            .on_press(move |s: &mut Editor, tx: &mut Tx| {
-                tx.instant();
-                s.set_layer_fit(mode);
-            })
-            .child(label(title, 11., 500., 0xf0effa))
-    };
-
-    let slider_w = 244.;
-    let half_slider_w = 118.;
-    let body =
-        col()
+        let slider_w = 244.;
+        let half_slider_w = 118.;
+        let body = col()
             .w(252.)
-            .h(body_h)
             .gap(6.)
-            .scroll(ScrollSpec::default())
             .child(
                 row()
                     .items_center()
@@ -1490,197 +1821,200 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                     .child(button("reset-transform", "Reset", Editor::reset_inspector).h(26.)),
             );
 
-    let style = s.inspector_layer_style();
-    let mask_btn = |key: &'static str, title: &'static str, shape: MaskShape| {
-        let active = style.mask.shape == shape;
-        el().key(key)
-            .label(title)
-            .role("button")
-            .focusable(true)
-            .h(24.)
-            .px(9.)
-            .radius(5.)
-            .fill(Color::srgb(if active { 0x49406c } else { 0x262834 }))
-            .hover(Color::srgb(0x5a4f84))
-            .center()
-            .on_press(move |s: &mut Editor, tx: &mut Tx| {
-                tx.instant();
-                s.set_layer_mask_shape(shape);
-            })
-            .child(label(title, 11., 500., 0xf0effa))
-    };
-    let mut body = body
-        .child(el().w(slider_w).h(1.).my(4.).fill(Color::srgb(0x2a2c38)))
-        .child(label("Compositing", 12., 600., 0xe4e5f0))
-        .child(
-            row()
-                .items_center()
-                .gap(4.)
-                .child(label("Blend", 11., 500., 0xbfc1ce))
-                .child(el().grow(1.))
-                .child(step_btn("blend-prev", "‹", |s| s.step_layer_blend(-1)).h(24.))
-                .child(
-                    el().key("blend-mode")
-                        .label("Cycle blend mode")
-                        .role("button")
-                        .focusable(true)
-                        .w(88.)
-                        .h(24.)
-                        .radius(4.)
-                        .fill(Color::srgb(
-                            if style.blend == crate::compositor::BlendMode::Normal {
-                                0x262834
-                            } else {
-                                0x49406c
-                            },
-                        ))
-                        .hover(Color::srgb(0x5a4f84))
-                        .center()
-                        .on_press(|s: &mut Editor, tx: &mut Tx| {
-                            tx.instant();
-                            s.step_layer_blend(1);
-                        })
-                        .child(label(style.blend.title(), 11., 500., 0xf0effa)),
-                )
-                .child(step_btn("blend-next", "›", |s| s.step_layer_blend(1)).h(24.)),
-        )
-        .child(
-            row()
-                .items_center()
-                .child(label("Clip to below", 11., 500., 0xbfc1ce))
-                .child(el().grow(1.))
-                .child(
-                    el().key("clip-toggle")
-                        .label("Toggle clipping mask")
-                        .role("button")
-                        .focusable(true)
-                        .h(24.)
-                        .px(10.)
-                        .radius(5.)
-                        .fill(Color::srgb(if style.clip_to_below {
-                            0x49406c
-                        } else {
-                            0x262834
-                        }))
-                        .hover(Color::srgb(0x5a4f84))
-                        .center()
-                        .on_press(|s: &mut Editor, tx: &mut Tx| {
-                            tx.instant();
-                            s.toggle_layer_clip();
-                        })
-                        .child(label(
-                            if style.clip_to_below { "On" } else { "Off" },
-                            11.,
-                            500.,
-                            0xf0effa,
-                        )),
-                ),
-        )
-        .child(el().w(slider_w).h(1.).my(4.).fill(Color::srgb(0x2a2c38)))
-        .child(
-            row()
-                .items_center()
-                .gap(5.)
-                .child(label("Mask", 12., 600., 0xe4e5f0))
-                .child(el().grow(1.))
-                .child(mask_btn("mask-none", "None", MaskShape::None))
-                .child(mask_btn("mask-rect", "Rect", MaskShape::Rectangle))
-                .child(mask_btn("mask-ellipse", "Ellipse", MaskShape::Ellipse)),
-        );
-    if style.mask.is_active() {
-        let m = style.mask;
-        let mx_norm = (m.x + pw * 0.5) / pw;
-        let my_norm = (m.y + ph * 0.5) / ph;
-        let mw_norm = (m.width - 0.02) / 1.48;
-        let mh_norm = (m.height - 0.02) / 1.48;
-        let mf_norm = m.feather / 200.0;
-        body = body
-            .child(
-                row()
-                    .gap(8.)
-                    .child(
-                        col()
-                            .gap(1.)
-                            .child(label("Mask X", 10., 500., 0x9ea0b2))
-                            .child(param_slider(
-                                "slider-mask-x",
-                                SliderParam::MaskX,
-                                mx_norm,
-                                half_slider_w,
-                            )),
-                    )
-                    .child(
-                        col()
-                            .gap(1.)
-                            .child(label("Mask Y", 10., 500., 0x9ea0b2))
-                            .child(param_slider(
-                                "slider-mask-y",
-                                SliderParam::MaskY,
-                                my_norm,
-                                half_slider_w,
-                            )),
-                    ),
-            )
-            .child(
-                row()
-                    .gap(8.)
-                    .child(
-                        col()
-                            .gap(1.)
-                            .child(label("Mask W", 10., 500., 0x9ea0b2))
-                            .child(param_slider(
-                                "slider-mask-w",
-                                SliderParam::MaskWidth,
-                                mw_norm,
-                                half_slider_w,
-                            )),
-                    )
-                    .child(
-                        col()
-                            .gap(1.)
-                            .child(label("Mask H", 10., 500., 0x9ea0b2))
-                            .child(param_slider(
-                                "slider-mask-h",
-                                SliderParam::MaskHeight,
-                                mh_norm,
-                                half_slider_w,
-                            )),
-                    ),
-            )
+        let style = s.inspector_layer_style();
+        let mask_btn = |key: &'static str, title: &'static str, shape: MaskShape| {
+            let active = style.mask.shape == shape;
+            el().key(key)
+                .label(title)
+                .role("button")
+                .focusable(true)
+                .h(24.)
+                .px(9.)
+                .radius(5.)
+                .fill(Color::srgb(if active { 0x49406c } else { 0x262834 }))
+                .hover(Color::srgb(0x5a4f84))
+                .center()
+                .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                    tx.instant();
+                    s.set_layer_mask_shape(shape);
+                })
+                .child(label(title, 11., 500., 0xf0effa))
+        };
+        let mut body = body
+            .child(el().w(slider_w).h(1.).my(4.).fill(Color::srgb(0x2a2c38)))
+            .child(label("Compositing", 12., 600., 0xe4e5f0))
             .child(
                 row()
                     .items_center()
-                    .child(label(
-                        format!("Feather  {} px", m.feather.round() as i64),
-                        11.,
-                        500.,
-                        0xbfc1ce,
-                    ))
+                    .gap(4.)
+                    .child(label("Blend", 11., 500., 0xbfc1ce))
                     .child(el().grow(1.))
+                    .child(step_btn("blend-prev", "‹", |s| s.step_layer_blend(-1)).h(24.))
                     .child(
-                        el().key("mask-invert")
-                            .label("Invert mask")
+                        el().key("blend-mode")
+                            .label("Cycle blend mode")
                             .role("button")
                             .focusable(true)
-                            .h(22.)
-                            .px(8.)
+                            .w(88.)
+                            .h(24.)
                             .radius(4.)
-                            .fill(Color::srgb(if m.invert { 0x49406c } else { 0x262834 }))
+                            .fill(Color::srgb(
+                                if style.blend == crate::compositor::BlendMode::Normal {
+                                    0x262834
+                                } else {
+                                    0x49406c
+                                },
+                            ))
                             .hover(Color::srgb(0x5a4f84))
                             .center()
                             .on_press(|s: &mut Editor, tx: &mut Tx| {
                                 tx.instant();
-                                s.toggle_layer_mask_invert();
+                                s.step_layer_blend(1);
                             })
-                            .child(label("Invert", 10., 500., 0xf0effa)),
+                            .child(label(style.blend.title(), 11., 500., 0xf0effa)),
+                    )
+                    .child(step_btn("blend-next", "›", |s| s.step_layer_blend(1)).h(24.)),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .child(label("Clip to below", 11., 500., 0xbfc1ce))
+                    .child(el().grow(1.))
+                    .child(
+                        el().key("clip-toggle")
+                            .label("Toggle clipping mask")
+                            .role("button")
+                            .focusable(true)
+                            .h(24.)
+                            .px(10.)
+                            .radius(5.)
+                            .fill(Color::srgb(if style.clip_to_below {
+                                0x49406c
+                            } else {
+                                0x262834
+                            }))
+                            .hover(Color::srgb(0x5a4f84))
+                            .center()
+                            .on_press(|s: &mut Editor, tx: &mut Tx| {
+                                tx.instant();
+                                s.toggle_layer_clip();
+                            })
+                            .child(label(
+                                if style.clip_to_below { "On" } else { "Off" },
+                                11.,
+                                500.,
+                                0xf0effa,
+                            )),
                     ),
             )
-            .child(param_slider(
-                "slider-mask-feather",
-                SliderParam::MaskFeather,
-                mf_norm,
-                slider_w,
-            ));
+            .child(el().w(slider_w).h(1.).my(4.).fill(Color::srgb(0x2a2c38)))
+            .child(
+                row()
+                    .items_center()
+                    .gap(5.)
+                    .child(label("Mask", 12., 600., 0xe4e5f0))
+                    .child(el().grow(1.))
+                    .child(mask_btn("mask-none", "None", MaskShape::None))
+                    .child(mask_btn("mask-rect", "Rect", MaskShape::Rectangle))
+                    .child(mask_btn("mask-ellipse", "Ellipse", MaskShape::Ellipse)),
+            );
+        if style.mask.is_active() {
+            let m = style.mask;
+            let mx_norm = (m.x + pw * 0.5) / pw;
+            let my_norm = (m.y + ph * 0.5) / ph;
+            let mw_norm = (m.width - 0.02) / 1.48;
+            let mh_norm = (m.height - 0.02) / 1.48;
+            let mf_norm = m.feather / 200.0;
+            body = body
+                .child(
+                    row()
+                        .gap(8.)
+                        .child(
+                            col()
+                                .gap(1.)
+                                .child(label("Mask X", 10., 500., 0x9ea0b2))
+                                .child(param_slider(
+                                    "slider-mask-x",
+                                    SliderParam::MaskX,
+                                    mx_norm,
+                                    half_slider_w,
+                                )),
+                        )
+                        .child(
+                            col()
+                                .gap(1.)
+                                .child(label("Mask Y", 10., 500., 0x9ea0b2))
+                                .child(param_slider(
+                                    "slider-mask-y",
+                                    SliderParam::MaskY,
+                                    my_norm,
+                                    half_slider_w,
+                                )),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(8.)
+                        .child(
+                            col()
+                                .gap(1.)
+                                .child(label("Mask W", 10., 500., 0x9ea0b2))
+                                .child(param_slider(
+                                    "slider-mask-w",
+                                    SliderParam::MaskWidth,
+                                    mw_norm,
+                                    half_slider_w,
+                                )),
+                        )
+                        .child(
+                            col()
+                                .gap(1.)
+                                .child(label("Mask H", 10., 500., 0x9ea0b2))
+                                .child(param_slider(
+                                    "slider-mask-h",
+                                    SliderParam::MaskHeight,
+                                    mh_norm,
+                                    half_slider_w,
+                                )),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .child(label(
+                            format!("Feather  {} px", m.feather.round() as i64),
+                            11.,
+                            500.,
+                            0xbfc1ce,
+                        ))
+                        .child(el().grow(1.))
+                        .child(
+                            el().key("mask-invert")
+                                .label("Invert mask")
+                                .role("button")
+                                .focusable(true)
+                                .h(22.)
+                                .px(8.)
+                                .radius(4.)
+                                .fill(Color::srgb(if m.invert { 0x49406c } else { 0x262834 }))
+                                .hover(Color::srgb(0x5a4f84))
+                                .center()
+                                .on_press(|s: &mut Editor, tx: &mut Tx| {
+                                    tx.instant();
+                                    s.toggle_layer_mask_invert();
+                                })
+                                .child(label("Invert", 10., 500., 0xf0effa)),
+                        ),
+                )
+                .child(param_slider(
+                    "slider-mask-feather",
+                    SliderParam::MaskFeather,
+                    mf_norm,
+                    slider_w,
+                ));
+        }
+
+        stack = stack.child(body);
     }
 
     fn psd_layers_inspector(info: &crate::PsdInspector<'_>, body_h: f32) -> El {
@@ -1688,32 +2022,9 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
         let (doc, rules, overrides) = (info.doc, info.rules, info.overrides);
         let can_edit = info.unlocked && (!info.animated || info.inside);
         let preview_h = (body_h * 0.36).clamp(72., 168.);
-        let ratio = doc.width as f32 / doc.height.max(1) as f32;
-        let hash = psd::config_hash(overrides, rules) ^ info.generation;
-        let preview = el()
-            .key("psd-preview")
-            .size(244., preview_h)
-            .radius(5.)
-            .fill(Color::srgb(0x101119))
-            .center()
-            .child(
-                el().key("psd-preview-canvas")
-                    .size((preview_h * ratio).min(244.), (244. / ratio).min(preview_h))
-                    .effect(crate::compositor::PSD_EFFECT_MARK)
-                    .effect_data([
-                        f32::from_bits(hash as u32),
-                        f32::from_bits((hash >> 32) as u32),
-                        0.,
-                        0.,
-                    ]),
-            );
+        let preview = psd_canvas(info, 244., preview_h);
         let local = doc.resolve_local_visibility(overrides, rules);
-        let mut list = col()
-            .key("psd-layers-list")
-            .w(252.)
-            .h((body_h - preview_h - 72.).max(72.))
-            .gap(2.)
-            .scroll(ScrollSpec::default());
+        let mut list = col().key("psd-layers-list").w(252.).gap(2.);
         if doc.nodes.is_empty() {
             list = list.child(label(
                 "This PSD contains only a flattened image (no individual layers).",
@@ -1806,9 +2117,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
         col()
             .key("psd-inspector")
             .w(252.)
-            .h(body_h)
             .gap(8.)
-            .scroll(ScrollSpec::default())
             .child(preview)
             .child(
                 row()
@@ -1871,7 +2180,39 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
             .child(list)
     }
 
-    panel.child(body)
+    if is_psd {
+        stack = stack.child(section_header(Section::Layers));
+        if expanded[Section::Layers as usize] {
+            stack = stack.child(if let Some(info) = &psd_info {
+                psd_layers_inspector(info, h - 100.)
+            } else {
+                label("PSD layers unavailable", 12., 500., 0xb6b6c8)
+            });
+        }
+    }
+    for section in added {
+        stack = stack.child(section_header(section));
+        if expanded[section as usize] {
+            match section {
+                Section::Easing => stack = stack.child(easing_panel(s, overlays)),
+                Section::Blink => {
+                    if let Some(info) = &psd_info {
+                        if let Some(b) = &info.blink {
+                            stack = stack.child(blink_panel(
+                                s,
+                                info,
+                                b,
+                                !expanded[Section::Layers as usize],
+                                overlays,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    panel.child(stack)
 }
 fn project(s: &Editor) -> El {
     let mut fields = row().gap(12.);
@@ -2293,8 +2634,14 @@ fn monitor(s: &Editor, w: f32, h: f32, overlays: &mut Vec<El>) -> El {
         .center()
         .fill(Color::srgb(0x090a0e));
     let show_anchors = s.inspector_open
-        && s.inspector_tab != InspectorTab::Easing
-        && !(s.inspector_tab == InspectorTab::PsdLayers && s.inspector_psd_info().is_some())
+        && s.active_inspector_id().is_some_and(|id| {
+            s.effect_target(&id).is_some_and(|(obj, _)| {
+                s.expanded(
+                    &id,
+                    matches!(obj.kind, crate::project::ObjectKind::Psd { .. }),
+                )[Section::Transform as usize]
+            })
+        })
         && s.monitor.is_none()
         && s.inspector_audio_info().is_none()
         && s.inspector_info().is_some();

@@ -131,6 +131,19 @@ then project effects on the final composition or mix. Each effect has an ID
 local to its owner, a namespaced type, an enabled flag and a JSON parameter
 map. Copying an object gives the copy independent parameter values.
 
+The visual inspector always includes Transform and includes Layers on PSD
+objects. These built-in sections require no placeholder records. Optional
+effects appear below them in array order. An object can have one
+`crocus.easing` effect and a PSD can also have one `crocus.blink` effect.
+Their targets are independent. Blink resolves source visibility before
+compositing and Easing controls transform interpolation. Collapse state
+belongs to the editor.
+
+`crocus.easing` uses an empty `params` map. Curve data stays on the
+transform keys. When disabled, interpolation is linear and the curves
+remain intact. Removing Easing resets the curves and their subdivisions.
+Existing curved keys without an explicit effect expose the Easing section.
+
 A static transform can use a uniform scale or independent axis scales.
 
 ```json
@@ -171,6 +184,38 @@ frame 105 and returns to the PSD default at frame 135. Trims and splits
 retain off-clip keys and rebase them with the clip origin. The inspector
 clamps out-of-range times to the nearest frame in the clip. Visibility
 changes use no interpolation and have no effect on transform curves.
+
+### Procedural blink
+
+Example `crocus.blink` entry for three eye poses:
+
+```json
+{
+  "id": "crocus.blink",
+  "type": "crocus.blink",
+  "enabled": true,
+  "params": {
+    "intervalSeconds": 4.0,
+    "speedFrames": 2,
+    "offsetFrames": 6,
+    "sourceFrame": 0,
+    "poses": ["Eyes/*Open", null, "Eyes/*Half", null, "Eyes/*Closed"]
+  }
+}
+```
+
+The five paths run from open to closed. Skip null entries. Both endpoints
+are required for playback. Missing paths, forced-on poses under PSDToolKit
+rules and ancestor/descendant pairs leave manual visibility unchanged.
+Apply the active pose after layer keys, respecting radio groups. Never save
+the resulting visibility as a layer key.
+
+The interval ranges from 0.1 to 60 seconds, speed from 1 to 60 frames per
+pose and offset from -600 to 600 frames. Round the interval to the nearest
+project frame and extend short cycles to fit the sequence plus one open
+frame. The first closing step occurs at one interval plus the signed offset.
+Trims and splits advance `sourceFrame` by the change in source origin to
+preserve the phase. Moving the object keeps its local timing.
 
 ## Transform animation
 

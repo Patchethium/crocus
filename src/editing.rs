@@ -98,12 +98,98 @@ pub struct Segment {
 }
 
 impl Editor {
-    pub fn open_easing(&mut self) {
-        if let Some((_, _, Some(id))) = self.context_menu.take() {
-            self.select([id].into());
-            self.open_inspector();
-            self.inspector_tab = crate::InspectorTab::Easing;
+    pub(super) fn effect_target(&self, id: &str) -> Option<(&Object, bool)> {
+        self.project.tracks.iter().find_map(|t| {
+            let o = t
+                .objects
+                .iter()
+                .find(|o| o.id == id && o.supports_animation())?;
+            Some((
+                o,
+                !t.locked
+                    && self.edit.pending.is_none()
+                    && self.edit.gesture.is_none()
+                    && self.monitor.is_none(),
+            ))
+        })
+    }
+
+    pub(super) fn context_animation(&mut self, kind: &'static str) {
+        let Some((_, _, Some(id))) = self.context_menu.take() else {
+            return;
+        };
+        if !self.effect_target(&id).is_some_and(|(_, ok)| ok) {
+            return;
         }
+        self.select([id].into());
+        self.open_inspector();
+        self.edit_animation(kind, crate::AnimationEdit::Add);
+    }
+
+    pub(super) fn edit_animation(&mut self, kind: &str, action: crate::AnimationEdit) {
+        use crate::{
+            project::{BLINK, EASING},
+            AnimationEdit::*,
+            Section,
+        };
+        let Some(id) = self.active_inspector_id() else {
+            return;
+        };
+        let Some((obj, true)) = self.effect_target(&id) else {
+            return;
+        };
+        let section = match kind {
+            BLINK if matches!(obj.kind, ObjectKind::Psd { .. }) => Section::Blink,
+            EASING => Section::Easing,
+            _ => return,
+        };
+        let exists =
+            obj.effects.iter().any(|e| e.kind == kind) || kind == EASING && obj.has_curves();
+        if matches!(action, Add) {
+            self.pause();
+            let mut expanded = [false; 4];
+            expanded[section as usize] = true;
+            self.sections = Some((id.clone(), expanded));
+            self.blink_pickers = Default::default();
+            self.easing_picker = Default::default();
+            if exists {
+                return;
+            }
+        } else if !exists {
+            return;
+        }
+        self.pause();
+        let before = self.snapshot();
+        let obj = self
+            .project
+            .tracks
+            .iter_mut()
+            .flat_map(|t| &mut t.objects)
+            .find(|o| o.id == id)
+            .unwrap();
+        match action {
+            Add => {
+                obj.add_animation(kind);
+            }
+            Remove => {
+                obj.effects.retain(|e| e.kind != kind);
+                if kind == EASING {
+                    for k in &mut obj.keyframes {
+                        k.easing = Easing::LINEAR;
+                        k.section = None;
+                    }
+                }
+            }
+            Toggle => {
+                let e = obj.add_animation(kind);
+                e.enabled = !e.enabled;
+            }
+            Configure(b) => b.write(obj.add_animation(BLINK)),
+        }
+        self.composite_key = None;
+        self.edited = true;
+        self.sync_inspector_fields();
+        self.remember(before);
     }
 
     pub fn easing_segment(&self) -> Option<Segment> {
@@ -132,7 +218,8 @@ impl Editor {
                 time: a.fraction(b, local).clamp(0., 1.),
                 easing: a.easing,
                 range: a.section.map(|s| s.range),
-                editable: !track.locked
+                editable: o.easing_enabled()
+                    && !track.locked
                     && self.edit.pending.is_none()
                     && self.edit.gesture.is_none()
                     && self.monitor.is_none(),
@@ -751,6 +838,7 @@ impl Editor {
             let kind = if media.kind == crate::media::MediaKind::Psd {
                 ObjectKind::Psd {
                     source: id,
+
                     layer_keys: vec![],
                     psd_toolkit_rules: true,
                     layer_overrides: std::collections::BTreeMap::new(),

@@ -244,7 +244,131 @@ pub struct LayerKey {
     pub overrides: BTreeMap<String, bool>,
 }
 
+/// Procedural eye poses in order from fully open to closed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Blink {
+    #[serde(skip)]
+    pub enabled: bool,
+    pub interval_seconds: f64,
+    pub speed_frames: u32,
+    pub offset_frames: i32,
+    #[serde(default)]
+    pub source_frame: i64,
+    pub poses: [Option<String>; 5],
+}
+
+impl Default for Blink {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_seconds: 4.,
+            speed_frames: 1,
+            offset_frames: 0,
+            source_frame: 0,
+            poses: Default::default(),
+        }
+    }
+}
+
+pub const BLINK: &str = "crocus.blink";
+pub const EASING: &str = "crocus.easing";
+
+impl Blink {
+    pub fn write(&self, e: &mut Effect) {
+        e.enabled = self.enabled;
+        let serde_json::Value::Object(params) = serde_json::json!(self) else {
+            unreachable!()
+        };
+        e.params = params.into_iter().collect();
+    }
+
+    pub fn valid(&self) -> bool {
+        (0.1..=60.).contains(&self.interval_seconds)
+            && (1..=60).contains(&self.speed_frames)
+            && (-600..=600).contains(&self.offset_frames)
+            && self.poses.iter().enumerate().all(|(i, p)| {
+                p.as_ref()
+                    .is_none_or(|key| !key.is_empty() && !self.poses[..i].contains(p))
+            })
+    }
+
+    pub fn pose(&self, local: i64, fps: f64) -> Option<&str> {
+        if !self.enabled {
+            return None;
+        }
+        let open = self.poses[0].as_deref()?;
+        self.poses[4].as_ref()?;
+        let steps = self.poses.iter().flatten().count() as i64 - 1;
+        let speed = i64::from(self.speed_frames);
+        // Keep at least one open frame even at very short intervals.
+        let period =
+            ((self.interval_seconds * fps).round() as i64).max((2 * steps - 1) * speed + 1);
+        let t = self
+            .source_frame
+            .saturating_add(local)
+            .saturating_sub(i64::from(self.offset_frames));
+        if t < period {
+            return Some(open);
+        }
+        let step = (t % period) / speed + 1;
+        if step >= 2 * steps {
+            return Some(open);
+        }
+        self.poses
+            .iter()
+            .flatten()
+            .nth(step.min(2 * steps - step) as usize)
+            .map(String::as_str)
+    }
+}
+
 impl Object {
+    pub fn blink(&self) -> Option<Blink> {
+        let e = self.effects.iter().find(|e| e.kind == BLINK)?;
+        let params = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(
+            e.params.iter().map(|(key, value)| (key.as_str(), value)),
+        );
+        let mut b = Blink::deserialize(params).ok()?;
+        b.enabled = e.enabled;
+        Some(b)
+    }
+
+    // A stored non-linear segment also exposes the easing controls.
+    pub fn has_curves(&self) -> bool {
+        self.keyframes
+            .iter()
+            .any(|k| !k.easing.is_linear() || k.section.is_some())
+    }
+
+    pub fn easing_enabled(&self) -> bool {
+        self.effects
+            .iter()
+            .find(|e| e.kind == EASING)
+            .is_none_or(|e| e.enabled)
+    }
+
+    pub fn add_animation(&mut self, kind: &str) -> &mut Effect {
+        if let Some(i) = self.effects.iter().position(|e| e.kind == kind) {
+            return &mut self.effects[i];
+        }
+        let mut id = kind.to_owned();
+        while self.effects.iter().any(|e| e.id == id) {
+            id.push('_')
+        }
+        let mut effect = Effect {
+            id,
+            kind: kind.to_owned(),
+            enabled: true,
+            params: BTreeMap::new(),
+        };
+        if kind == BLINK {
+            Blink::default().write(&mut effect)
+        }
+        self.effects.push(effect);
+        self.effects.last_mut().unwrap()
+    }
+
     // Visibility is held until the next layer key and never uses transform easing.
     pub fn psd_overrides(&self, at: i64) -> Option<&BTreeMap<String, bool>> {
         let ObjectKind::Psd {
@@ -287,7 +411,12 @@ impl Object {
             Err(i) if i == keys.len() => keys[i - 1].transform,
             Err(i) => {
                 let (a, b) = (keys[i - 1], keys[i]);
-                a.sample(b, a.fraction(b, at - self.start))
+                let time = a.fraction(b, at - self.start);
+                if self.easing_enabled() {
+                    a.sample(b, time)
+                } else {
+                    interpolate(a.transform, b.transform, time)
+                }
             }
         }
     }
@@ -374,6 +503,10 @@ impl Object {
     }
     pub fn advance(&mut self, frames: i64, rate: (i32, i32)) {
         // Keep off-clip keys so extending a trim can recover the original motion.
+        if let Some(mut b) = self.blink() {
+            b.source_frame = b.source_frame.saturating_add(frames);
+            b.write(self.add_animation(BLINK));
+        }
         if let ObjectKind::Psd { layer_keys, .. } = &mut self.kind {
             for key in layer_keys {
                 key.frame = key.frame.saturating_sub(frames);
@@ -511,6 +644,36 @@ impl Settings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn blink_uses_only_assigned_poses_and_reverses_on_opening() {
+        let mut b = Blink {
+            poses: ["A", "B", "C", "D", "E"].map(|s| Some(s.into())),
+            ..Default::default()
+        };
+        assert_eq!(
+            (119..128)
+                .map(|t| b.pose(t, 29.97).unwrap())
+                .collect::<String>(),
+            "ABCDEDCBA"
+        );
+        b.poses[1] = None;
+        b.poses[3] = None;
+        b.offset_frames = -3;
+        assert_eq!(
+            (116..121)
+                .map(|t| b.pose(t, 30.).unwrap())
+                .collect::<String>(),
+            "ACECA"
+        );
+        b.enabled = false;
+        assert_eq!(b.pose(118, 30.), None);
+        b.enabled = true;
+        b.poses[4] = None;
+        assert_eq!(b.pose(118, 30.), None);
+        b.speed_frames = 0;
+        assert!(!b.valid());
+    }
 
     fn examples() -> impl Iterator<Item = &'static str> {
         include_str!("../docs/PROJECT.md")

@@ -97,13 +97,14 @@ struct ViewerDrag {
     base_size: (f64, f64),
     start_angle: f64,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub enum InspectorTab {
-    #[default]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
     Transform,
-    PsdLayers,
+    Layers,
+    Blink,
     Easing,
 }
+
 struct PsdInspector<'a> {
     id: &'a str,
     doc: &'a psd::PsdDocument,
@@ -111,10 +112,19 @@ struct PsdInspector<'a> {
     generation: u64,
     rules: bool,
     overrides: &'a BTreeMap<String, bool>,
+    rendered: BTreeMap<String, bool>,
+    blink: Option<project::Blink>,
     keyed: bool,
     animated: bool,
     inside: bool,
     unlocked: bool,
+}
+
+enum AnimationEdit {
+    Add,
+    Toggle,
+    Remove,
+    Configure(project::Blink),
 }
 
 enum PsdEdit {
@@ -202,7 +212,9 @@ struct Editor {
     context_menu: Option<(f32, f32, Option<String>)>,
     track_menu: Option<(f32, f32)>,
     inspector_open: bool,
-    inspector_tab: InspectorTab,
+    sections: Option<(String, [bool; 4])>,
+    effect_picker: rune_kit_core::SelectState,
+    blink_pickers: [rune_kit_core::SelectState; 5],
     easing_picker: rune_kit_core::SelectState,
     inspector_target: Option<(String, Transform)>,
     inspector_fields: [TextEdit; 6],
@@ -270,7 +282,9 @@ impl Editor {
             context_menu: None,
             track_menu: None,
             inspector_open: false,
-            inspector_tab: InspectorTab::Transform,
+            sections: None,
+            effect_picker: Default::default(),
+            blink_pickers: Default::default(),
             easing_picker: Default::default(),
             inspector_target: None,
             inspector_fields: Transform::default().fields(1920.0, 1080.0),
@@ -1097,13 +1111,7 @@ impl Editor {
                     source,
                     psd_toolkit_rules,
                     ..
-                } => (
-                    *source,
-                    Some((
-                        *psd_toolkit_rules,
-                        obj.psd_overrides(playhead).unwrap().clone(),
-                    )),
-                ),
+                } => (*source, Some(*psd_toolkit_rules)),
                 _ => continue,
             };
             let transform = obj.transform_at(playhead);
@@ -1115,7 +1123,9 @@ impl Editor {
                 continue;
             };
             let (cfg_hash, psd_ref) = match (psd_cfg, preview.psd.clone()) {
-                (Some((rules, overrides)), Some(doc)) if doc.layer_count() > 0 => {
+                (Some(rules), Some(doc)) if doc.layer_count() > 0 => {
+                    let overrides =
+                        doc.rendered_overrides(obj, playhead, self.project.settings.fps());
                     let h = psd::config_hash(&overrides, rules);
                     let slot = psd::flattened_cache_slot(src_id.0, h);
                     (
@@ -1310,9 +1320,14 @@ impl Editor {
         }
         self.sync_inspector_fields();
     }
-    fn set_inspector_tab(&mut self, tab: InspectorTab) {
-        self.inspector_tab = tab;
+    fn expanded(&self, id: &str, psd: bool) -> [bool; 4] {
+        self.sections
+            .as_ref()
+            .filter(|(owner, _)| owner == id)
+            .map(|(_, sections)| *sections)
+            .unwrap_or([!psd, psd, false, false])
     }
+
     fn psd_info(&self, id: &str) -> Option<PsdInspector<'_>> {
         let at = self.timeline.playhead();
         self.project.tracks.iter().find_map(|track| {
@@ -1327,13 +1342,16 @@ impl Editor {
                 return None;
             };
             let preview = self.previews.get(source)?;
+            let doc = preview.psd.as_deref()?;
             Some(PsdInspector {
                 id: &obj.id,
-                doc: preview.psd.as_deref()?,
+                doc,
                 source: *source,
                 generation: preview.frame_gen,
                 rules: *psd_toolkit_rules,
                 overrides: obj.psd_overrides(at)?,
+                rendered: doc.rendered_overrides(obj, at, self.project.settings.fps()),
+                blink: obj.blink(),
                 keyed: (obj.start..obj.end()).contains(&at)
                     && layer_keys
                         .binary_search_by_key(&(at - obj.start), |k| k.frame)
@@ -1415,6 +1433,16 @@ impl Editor {
         self.composite_key = None;
         self.edited = true;
         self.remember(before);
+    }
+
+    fn update_blink(&mut self, edit: impl FnOnce(&mut project::Blink)) {
+        let Some(mut b) = self.inspector_psd_info().and_then(|i| i.blink) else {
+            return;
+        };
+        edit(&mut b);
+        if b.valid() {
+            self.edit_animation(project::BLINK, AnimationEdit::Configure(b));
+        }
     }
 
     fn context_psd_key(&mut self) {
@@ -2457,7 +2485,7 @@ impl Compositor<Editor> for CrocusCompositor {
             .effect_slot(compositor::PSD_EFFECT_MARK)
             .and_then(|_| f.rt.state.inspector_psd_info());
         let identity = inspector.as_ref().map(|i| {
-            let hash = psd::config_hash(i.overrides, i.rules);
+            let hash = psd::config_hash(&i.rendered, i.rules);
             (
                 psd::flattened_cache_slot(i.source.0, hash),
                 hash ^ i.generation,
@@ -2468,7 +2496,7 @@ impl Compositor<Editor> for CrocusCompositor {
             self.inspector = identity;
             if let (Some(info), Some((slot, generation))) = (inspector, identity) {
                 let gpu = self.gpu.get_or_insert_with(|| GpuCompositor::new(f.device));
-                let sub = info.doc.inputs(info.overrides, info.rules, info.generation);
+                let sub = info.doc.inputs(&info.rendered, info.rules, info.generation);
                 gpu.prepare_composite_source(
                     f.device,
                     f.queue,

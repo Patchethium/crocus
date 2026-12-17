@@ -129,6 +129,12 @@ commands in sync with the pinned Rune revision and its required dx version.
   [controls](README.md#timeline-controls) for
   commands, placement modes and grouping. Keep toolbar actions and shortcuts
   on the same command path. Confirm affected ranges before applying changes.
+- Keep Transform and PSD Layers as built-in sections of the visual inspector.
+  Append optional animation effects through `Editor::edit_animation` from
+  both the object menu and the effect picker. Folding is UI state only.
+- Use `PsdDocument::rendered_overrides` for the inspector canvas, timeline
+  and export. Layer edits read the underlying manual overrides. Keep the
+  blink phase local to the clip and preserve it across trims and splits.
 - Timeline callbacks call `Editor::edited` to pause and request a poll.
   Rune can repaint a live canvas without rebuilding the rest of the view.
   Keep the preview and transport synchronized on that path.

@@ -346,6 +346,7 @@ fn psd_export_switches_on_the_exact_frame_and_seeks_backwards() {
             source: id,
             psd_toolkit_rules: true,
             layer_overrides: BTreeMap::new(),
+
             layer_keys: vec![
                 project::LayerKey {
                     frame: 5,
@@ -371,5 +372,60 @@ fn psd_export_switches_on_the_exact_frame_and_seeks_backwards() {
             .frame_into(&p, &BTreeMap::new(), frame, &mut out)
             .unwrap();
         assert_eq!(out, [0, 0, red, 255].repeat(16), "frame {frame}");
+    }
+}
+
+#[test]
+fn blink_export_holds_poses_across_split_reload_and_random_seeks() {
+    let mut p = Project::default();
+    p.settings.width = 4;
+    p.settings.height = 4;
+    p.settings.rate = (30, 1);
+    let id = SourceId(1);
+    let mut clip = object(
+        "a",
+        10,
+        100,
+        ObjectKind::Psd {
+            source: id,
+            psd_toolkit_rules: true,
+            layer_overrides: BTreeMap::new(),
+            layer_keys: vec![project::LayerKey {
+                frame: 20,
+                overrides: BTreeMap::from([("Other".into(), false)]),
+            }],
+        },
+    );
+    project::Blink {
+        interval_seconds: 1.,
+        speed_frames: 2,
+        offset_frames: 1,
+        poses: [Some("Red".into()), None, None, None, Some("Green".into())],
+        ..Default::default()
+    }
+    .write(clip.add_animation(project::BLINK));
+    let right = clip.split(42, "b".into(), p.settings.rate);
+    p.tracks[0].objects = vec![clip, right];
+    let p: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    let doc = psd::tests::two_poses();
+    assert!(!doc.rendered_overrides(&p.tracks[0].objects[1], 42, 30.)["Other"]);
+    let mut sources = Sources {
+        images: BTreeMap::new(),
+        psds: BTreeMap::from([(id, (doc, 1))]),
+        videos: BTreeMap::new(),
+        gpu: None,
+        next_gen: 2,
+    };
+    let mut out = vec![];
+    for frame in [40, 41, 42, 43, 71, 72, 73, 42, 10] {
+        sources
+            .frame_into(&p, &BTreeMap::new(), frame, &mut out)
+            .unwrap();
+        let pixel = if matches!(frame, 41 | 42 | 71 | 72) {
+            [0, 255, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        assert_eq!(out, pixel.repeat(16), "frame {frame}");
     }
 }

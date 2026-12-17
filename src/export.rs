@@ -376,7 +376,6 @@ impl Sources {
                     psd_toolkit_rules,
                     ..
                 } => {
-                    let layer_overrides = obj.psd_overrides(frame).unwrap();
                     let source = *source;
                     if self.gpu.is_none() {
                         self.gpu = Some(compositor::HeadlessCompositor::new()?);
@@ -386,11 +385,12 @@ impl Sources {
                     let (slot, use_merged) = if doc.layer_count() == 0 {
                         (source.0, true)
                     } else {
-                        let cfg = psd::config_hash(layer_overrides, *psd_toolkit_rules);
+                        let layer_overrides = doc.rendered_overrides(obj, frame, p.settings.fps());
+                        let cfg = psd::config_hash(&layer_overrides, *psd_toolkit_rules);
                         // Reuse the stack slot across keys so animation cannot accumulate
                         // a full-resolution texture for every visibility snapshot.
                         let slot = psd::flattened_cache_slot(source.0, frames.len() as u64);
-                        let sub = doc.inputs(layer_overrides, *psd_toolkit_rules, *doc_gen);
+                        let sub = doc.inputs(&layer_overrides, *psd_toolkit_rules, *doc_gen);
                         self.gpu.as_mut().unwrap().prepare_composite_source(
                             slot,
                             cfg ^ *doc_gen,

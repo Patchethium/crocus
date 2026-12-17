@@ -1,5 +1,5 @@
 //! Project persistence, validation, relative path resolution, atomic saves and crash recovery.
-use crate::project::{ObjectKind, Project, Rational};
+use crate::project::{ObjectKind, Project, Rational, BLINK, EASING};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -54,11 +54,47 @@ pub fn parse_project_value(value: serde_json::Value) -> Result<Project, String> 
     Ok(project)
 }
 
-fn migrate(value: serde_json::Value, version: u32) -> Result<serde_json::Value, String> {
+fn migrate(mut value: serde_json::Value, version: u32) -> Result<serde_json::Value, String> {
     if version < CURRENT_VERSION {
         return Err(format!(
             "No migration path from project version {version} to {CURRENT_VERSION}."
         ));
+    }
+    // Early PSD prototypes stored the blink settings directly on the clip.
+    for track in value
+        .get_mut("tracks")
+        .and_then(|v| v.as_array_mut())
+        .into_iter()
+        .flatten()
+    {
+        for clip in track
+            .get_mut("objects")
+            .and_then(|v| v.as_array_mut())
+            .into_iter()
+            .flatten()
+        {
+            if clip.get("type").and_then(|v| v.as_str()) != Some("psd") {
+                continue;
+            }
+            let Some(clip) = clip.as_object_mut() else {
+                continue;
+            };
+            let Some(mut blink) = clip.remove("blink").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let enabled = blink
+                .as_object_mut()
+                .and_then(|params| params.remove("enabled"))
+                .ok_or_else(|| "Invalid PSD blink settings.".to_owned())?;
+            let effects = clip
+                .entry("effects")
+                .or_insert_with(|| serde_json::json!([]));
+            if let Some(list) = effects.as_array_mut() {
+                list.push(
+                    serde_json::json!({"id":BLINK,"type":BLINK,"enabled":enabled,"params":blink}),
+                );
+            }
+        }
     }
     Ok(value)
 }
@@ -137,6 +173,22 @@ pub fn validate_project(project: &Project) -> Result<(), String> {
                     "Object \"{}\" has invalid timing (start {}, duration {}).",
                     obj.id, obj.start, obj.duration
                 ));
+            }
+            for kind in [BLINK, EASING] {
+                let mut matching = obj.effects.iter().filter(|e| e.kind == kind);
+                if matching.next().is_none() {
+                    continue;
+                }
+                let valid = match kind {
+                    BLINK => {
+                        matches!(obj.kind, ObjectKind::Psd { .. })
+                            && obj.blink().is_some_and(|b| b.valid())
+                    }
+                    _ => obj.supports_animation(),
+                };
+                if !valid || matching.next().is_some() {
+                    return Err(format!("Invalid {kind} effect on object {:?}.", obj.id));
+                }
             }
             if let ObjectKind::Psd { layer_keys, .. } = &obj.kind {
                 if layer_keys.windows(2).any(|p| p[0].frame >= p[1].frame) {

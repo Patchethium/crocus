@@ -144,10 +144,24 @@ do not download the movie. Release builds exclude the sample loader.
   drives playback using source presentation timestamps. The audio rate is
   stored for future audio support. See the [project schema](docs/PROJECT.md).
 
+### Object effects
+
+Double-click a visual clip or press **T** to open **Effects**. Each section
+has its own disclosure arrow. Expand several sections together and scroll to
+compare their settings. **Transform** is built in. PSD clips also include
+**Layers**, initially expanded so you can see the isolated preview.
+
+Choose **+** (Add effect) to append **Easing** or, on layered PSD clips, **Blink**.
+The new section opens with the other sections collapsed. The stack lists
+optional effects in insertion order, once each. Right-clicking the clip also
+offers shortcuts to add or reopen them. Use **On** or **Off** to bypass an
+effect while retaining its settings. Click **×** on an effect to remove it.
+These edits support undo and redo. Folding a section only changes the view.
+
 ### PSD layer visibility
 
-Select a PSD object, press **T** and open **PSD Layers**. The inspector shows
-the selected document before timeline transforms and effects, even when the
+Select a PSD object, press **T** and expand **Layers**. The inspector shows
+the selected document with its active eye pose before timeline transforms, even when the
 playhead is outside the clip. The checkerboard marks transparency and appears
 only in the inspector and thumbnails. Hidden layers keep their thumbnails.
 
@@ -160,13 +174,34 @@ bottom edge mark these keys. Select a keyed frame and click **Delete layer
 key** to remove its snapshot. Transform keys and easing remain independent.
 The PSDToolKit rules switch applies to the entire clip.
 
+### Automatic blinking
+
+Right-click a layered PSD clip and choose **Add blink…**. In **Blink**, assign
+different layers or groups to **Open** and **Closed**. Optionally assign
+**Mostly open**, **Half open** and **Mostly closed**. The eyes close through
+the assigned poses and reopen in reverse order. Keep their parent groups
+visible. The highlighted pose follows the playhead.
+
+The controls follow [PSDToolKit's eye blink effect](https://oov.github.io/aviutl_psdtoolkit/psd.html).
+
+- **Interval** sets the time between blink starts in seconds (default 4.0).
+- **Speed** sets frames per pose (default 1). Increase it for slower blinks.
+- **Offset** shifts the first blink in frames (default 0). Positive values
+  delay it. Use different offsets to stagger characters.
+
+The first blink starts after one interval plus the offset. Scrub or play
+through that point to check it. **Edit blink…** reopens the same effect.
+Switching Blink off keeps the assignments. Removing it clears them. Eye
+poses override the assigned layers during rendering without writing any
+timeline keys. Disabling the effect restores manual visibility.
+
 ### Transform keyframes
 
 1. Place the playhead inside a video, still image or PSD object. Right-click
    that object and choose **Add keyframe**. An amber diamond on the top edge marks
    the frame and turns white under the playhead.
 2. Move the playhead to another frame in the object. Drag the viewer handles
-   or change the transform in **Object Parameters**. Once animation starts,
+   or change the values in **Transform**. Once animation starts,
    edits automatically create or update a keyframe at the playhead.
 3. Scrub or play to see the result. Position, horizontal and vertical scale,
    rotation and opacity change linearly by default. The end poses hold outside
@@ -181,7 +216,9 @@ and frames outside the object disable both commands.
 ### Easing and Bézier curves
 
 Place the playhead between two transform keyframes. Right-click the object
-and choose **Edit easing…**, or open **Object Parameters → Easing**. The panel
+and choose **Add easing…** or **Edit easing…**. You can also use **+** (Add effect)
+and choose **Easing**. Bypassing Easing uses linear interpolation. Removing
+it clears every curve on the object and keeps the transform keyframes. The panel
 shows the clip-relative frame range. At an interior keyframe you edit the
 following segment. At the final keyframe you edit the preceding segment.
 

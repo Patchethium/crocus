@@ -87,6 +87,57 @@ pub struct PsdDocument {
 }
 
 impl PsdDocument {
+    /// Apply the procedural pose to a copy, never to a layer key.
+    pub fn rendered_overrides(
+        &self,
+        obj: &crate::project::Object,
+        at: i64,
+        fps: f64,
+    ) -> BTreeMap<String, bool> {
+        let mut map = obj.psd_overrides(at).unwrap().clone();
+        let crate::project::ObjectKind::Psd {
+            psd_toolkit_rules: rules,
+            ..
+        } = &obj.kind
+        else {
+            return map;
+        };
+        let Some(b) = obj.blink() else { return map };
+        let Some(key) = b.pose((at - obj.start).clamp(0, obj.duration - 1), fps) else {
+            return map;
+        };
+        if !self.blink_compatible(&b, *rules) {
+            return map;
+        }
+        for path in b.poses.iter().flatten() {
+            map.insert(path.clone(), path == key);
+        }
+        if *rules {
+            let node = self.nodes.iter().find(|n| n.key == key).unwrap();
+            if is_radio(&node.name) {
+                for sibling in &self.nodes {
+                    if sibling.parent == node.parent && is_radio(&sibling.name) {
+                        map.insert(sibling.key.clone(), sibling.key == key);
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    pub fn blink_compatible(&self, b: &crate::project::Blink, rules: bool) -> bool {
+        b.poses.iter().flatten().all(|key| {
+            self.nodes
+                .iter()
+                .any(|n| n.key == *key && !(rules && is_forced_on(&n.name)))
+                && !b.poses.iter().flatten().any(|other| {
+                    other
+                        .strip_prefix(key)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                })
+        })
+    }
+
     /// Flatten the same stack for the inspector, timeline and export.
     pub fn inputs(
         &self,
@@ -478,6 +529,21 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn two_poses() -> PsdDocument {
+        let mut doc = red_layer();
+        let mut closed = mock_node("Green", "Green", false, false);
+        closed.layer = Some(PsdLayerData {
+            frame: Arc::new(ImageFrame::new(4, 4, [0, 255, 0, 255].repeat(16))),
+            layer_id: next_layer_id(),
+            thumbnail: rune::NativeSurface::new(),
+            blend: BlendMode::Normal,
+            clip_to_below: false,
+        });
+        doc.nodes.push(closed);
+        doc.roots.push(1);
+        doc
+    }
+
     fn mock_node(name: &str, key: &str, default_visible: bool, is_group: bool) -> PsdNode {
         PsdNode {
             key: key.into(),
@@ -623,6 +689,7 @@ pub(crate) mod tests {
             duration: 60,
             kind: ObjectKind::Psd {
                 source: SourceId(1),
+
                 layer_keys: vec![],
                 psd_toolkit_rules: false,
                 layer_overrides: overrides.clone(),
@@ -635,6 +702,7 @@ pub(crate) mod tests {
             parsed.tracks[0].objects[0].kind,
             ObjectKind::Psd {
                 source: SourceId(1),
+
                 layer_keys: vec![],
                 psd_toolkit_rules: false,
                 layer_overrides: overrides,
