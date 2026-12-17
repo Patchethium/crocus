@@ -13,6 +13,7 @@ mod gesture;
 mod media;
 mod preview;
 mod project;
+mod psd;
 #[cfg(debug_assertions)]
 mod sample;
 mod storage;
@@ -95,15 +96,29 @@ struct ViewerDrag {
     base_size: (f64, f64),
     start_angle: f64,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    Transform,
+    PsdLayers,
+}
+struct PsdCompositeRef {
+    doc: Arc<psd::PsdDocument>,
+    rules: bool,
+    overrides: BTreeMap<String, bool>,
+    cfg_hash: u64,
+    cache_slot: u64,
+}
 #[derive(PartialEq)]
 struct CompositeKey {
     project: (u32, u32),
-    layers: Vec<(SourceId, u64, Transform, LayerStyle)>,
+    layers: Vec<(SourceId, u64, u64, Transform, LayerStyle)>,
 }
 struct CompositeLayer {
     source: SourceId,
     frame_gen: u64,
     frame: Arc<ImageFrame>,
+    psd: Option<PsdCompositeRef>,
     transform: Transform,
     style: LayerStyle,
 }
@@ -165,6 +180,7 @@ struct Editor {
     context_menu: Option<(f32, f32)>,
     track_menu: Option<(f32, f32)>,
     inspector_open: bool,
+    inspector_tab: InspectorTab,
     inspector_target: Option<String>,
     inspector_fields: [TextEdit; 6],
     param_drag: Option<ParamDrag>,
@@ -231,6 +247,7 @@ impl Editor {
             context_menu: None,
             track_menu: None,
             inspector_open: false,
+            inspector_tab: InspectorTab::Transform,
             inspector_target: None,
             inspector_fields: Transform::default().fields(1920.0, 1080.0),
             param_drag: None,
@@ -359,7 +376,9 @@ impl Editor {
                     .enumerate()
                     .filter(move |(_, o)| match &o.kind {
                         ObjectKind::Video(p) | ObjectKind::Audio(p) => p.source == id,
-                        ObjectKind::Image { source } => *source == id,
+                        ObjectKind::Image { source } | ObjectKind::Psd { source, .. } => {
+                            *source == id
+                        }
                         _ => false,
                     })
                     .map(move |(i, _)| (t.id.clone(), i))
@@ -951,6 +970,14 @@ impl Editor {
                     (label, 0x79b5fa)
                 }
             }
+            ObjectKind::Psd { source, .. } => {
+                let label = self.source_name(*source);
+                if self.offline.contains_key(source) {
+                    (format!("[Offline] {label}"), 0xb44c5c)
+                } else {
+                    (label, 0x9b8afb)
+                }
+            }
             ObjectKind::Text { content } => (content.clone(), 0xf8a5d0),
             ObjectKind::Shape { geometry, .. } => (geometry.clone(), 0x94d7af),
             ObjectKind::Adjustment => ("Adjustment".into(), 0x9eacbe),
@@ -985,7 +1012,7 @@ impl Editor {
     fn current_id(&self) -> Option<SourceId> {
         self.monitor.or_else(|| match &self.active()?.1.kind {
             ObjectKind::Video(p) => Some(p.source),
-            ObjectKind::Image { source } => Some(*source),
+            ObjectKind::Image { source } | ObjectKind::Psd { source, .. } => Some(*source),
             _ => None,
         })
     }
@@ -1002,7 +1029,9 @@ impl Editor {
                 );
                 Some(self.library.get(&p.source)?.timing.frame(time))
             }
-            ObjectKind::Image { source } => self.library.contains_key(source).then_some(0),
+            ObjectKind::Image { source } | ObjectKind::Psd { source, .. } => {
+                self.library.contains_key(source).then_some(0)
+            }
             _ => None,
         }
     }
@@ -1022,7 +1051,7 @@ impl Editor {
         }
         let needs_composite = visible.len() > 1
             || visible.iter().any(|(_, o)| {
-                matches!(o.kind, ObjectKind::Image { .. })
+                matches!(o.kind, ObjectKind::Image { .. } | ObjectKind::Psd { .. })
                     || !Transform::from_effects(&o.effects).is_default()
                     || !LayerStyle::from_effects(&o.effects).is_default()
             });
@@ -1037,9 +1066,14 @@ impl Editor {
 
         // Iterate back-to-front so upper tracks composite over lower tracks.
         for &(_, obj) in visible.iter().rev() {
-            let src_id = match &obj.kind {
-                ObjectKind::Video(p) => p.source,
-                ObjectKind::Image { source } => *source,
+            let (src_id, psd_cfg) = match &obj.kind {
+                ObjectKind::Video(p) => (p.source, None),
+                ObjectKind::Image { source } => (*source, None),
+                ObjectKind::Psd {
+                    source,
+                    psd_toolkit_rules,
+                    layer_overrides,
+                } => (*source, Some((*psd_toolkit_rules, layer_overrides.clone()))),
                 _ => continue,
             };
             let transform = Transform::from_effects(&obj.effects);
@@ -1050,11 +1084,29 @@ impl Editor {
             let Some(frame) = preview.last_frame.clone() else {
                 continue;
             };
-            key_layers.push((src_id, preview.frame_gen, transform, style));
+            let (cfg_hash, psd_ref) = match (psd_cfg, preview.psd.clone()) {
+                (Some((rules, overrides)), Some(doc)) if doc.layer_count() > 0 => {
+                    let h = psd::config_hash(&overrides, rules);
+                    let slot = psd::flattened_cache_slot(src_id.0, h);
+                    (
+                        h,
+                        Some(PsdCompositeRef {
+                            doc,
+                            rules,
+                            overrides,
+                            cfg_hash: h,
+                            cache_slot: slot,
+                        }),
+                    )
+                }
+                _ => (0, None),
+            };
+            key_layers.push((src_id, preview.frame_gen, cfg_hash, transform, style));
             layers.push(CompositeLayer {
                 source: src_id,
                 frame_gen: preview.frame_gen,
                 frame,
+                psd: psd_ref,
                 transform,
                 style,
             });
@@ -1080,7 +1132,7 @@ impl Editor {
     fn object_source_size(&self, obj: &Object) -> (u32, u32) {
         let src_id = match &obj.kind {
             ObjectKind::Video(p) => Some(p.source),
-            ObjectKind::Image { source } => Some(*source),
+            ObjectKind::Image { source } | ObjectKind::Psd { source, .. } => Some(*source),
             _ => None,
         };
         if let Some(id) = src_id {
@@ -1122,7 +1174,9 @@ impl Editor {
         let pixel = t.pixel_size(sw, sh, cw, ch);
         let name = match &obj.kind {
             ObjectKind::Video(p) | ObjectKind::Audio(p) => self.source_name(p.source),
-            ObjectKind::Image { source } => self.source_name(*source),
+            ObjectKind::Image { source } | ObjectKind::Psd { source, .. } => {
+                self.source_name(*source)
+            }
             _ => obj.id.clone(),
         };
         Some((id, name, t, base, pixel))
@@ -1213,6 +1267,82 @@ impl Editor {
             self.remember(before);
         }
         self.sync_inspector_fields();
+    }
+    fn set_inspector_tab(&mut self, tab: InspectorTab) {
+        self.inspector_tab = tab;
+    }
+    fn inspector_psd_info(
+        &self,
+    ) -> Option<(String, Arc<psd::PsdDocument>, bool, BTreeMap<String, bool>)> {
+        let id = self.active_inspector_id()?;
+        let obj = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| &t.objects)
+            .find(|o| o.id == id)?;
+        let ObjectKind::Psd {
+            source,
+            psd_toolkit_rules,
+            layer_overrides,
+        } = &obj.kind
+        else {
+            return None;
+        };
+        let doc = self.previews.get(source)?.psd.clone()?;
+        Some((id, doc, *psd_toolkit_rules, layer_overrides.clone()))
+    }
+    fn mutate_psd_object(
+        &mut self,
+        f: impl FnOnce(&mut bool, &mut BTreeMap<String, bool>, &psd::PsdDocument) -> bool,
+    ) {
+        let Some((target_id, doc, ..)) = self.inspector_psd_info() else {
+            return;
+        };
+        let before = self.snapshot();
+        let mut changed = false;
+        if let Some(obj) = self
+            .project
+            .tracks
+            .iter_mut()
+            .flat_map(|t| &mut t.objects)
+            .find(|o| o.id == target_id)
+        {
+            if let ObjectKind::Psd {
+                psd_toolkit_rules,
+                layer_overrides,
+                ..
+            } = &mut obj.kind
+            {
+                changed = f(psd_toolkit_rules, layer_overrides, &doc);
+            }
+        }
+        if changed {
+            self.composite_key = None;
+            self.edited = true;
+            self.remember(before);
+        }
+    }
+    fn toggle_psd_layer(&mut self, node_idx: usize) {
+        self.mutate_psd_object(|rules, overrides, doc| {
+            doc.toggle_node(node_idx, overrides, *rules)
+        });
+    }
+    fn toggle_psd_toolkit_rules(&mut self) {
+        self.mutate_psd_object(|rules, _, _| {
+            *rules = !*rules;
+            true
+        });
+    }
+    fn reset_psd_layers(&mut self) {
+        self.mutate_psd_object(|_, overrides, _| {
+            if overrides.is_empty() {
+                false
+            } else {
+                overrides.clear();
+                true
+            }
+        });
     }
     fn inspector_layer_style(&self) -> LayerStyle {
         let Some((target_id, ..)) = self.inspector_info() else {
@@ -2224,20 +2354,81 @@ impl Compositor<Editor> for CrocusCompositor {
             let gpu = self.gpu.get_or_insert_with(|| GpuCompositor::new(f.device));
             if self.last_revision != rev || self.last_size != (cw, ch) {
                 let ratio = cw as f64 / f.rt.state.project.settings.width.max(1) as f64;
+                for layer in &f.rt.state.composite_layers {
+                    if let Some(pr) = &layer.psd {
+                        let sub: Vec<LayerInput<'_>> = pr
+                            .doc
+                            .visible_layers(&pr.overrides, pr.rules)
+                            .into_iter()
+                            .map(|(ld, opacity)| {
+                                LayerInput::from_frame(
+                                    Some((psd::layer_cache_slot(ld.layer_id), layer.frame_gen)),
+                                    ld.frame.as_ref(),
+                                    Transform {
+                                        opacity,
+                                        ..Default::default()
+                                    },
+                                    LayerStyle {
+                                        blend: ld.blend,
+                                        clip_to_below: ld.clip_to_below,
+                                        ..Default::default()
+                                    },
+                                )
+                            })
+                            .collect();
+                        gpu.prepare_composite_source(
+                            f.device,
+                            f.queue,
+                            pr.cache_slot,
+                            pr.cfg_hash ^ layer.frame_gen,
+                            pr.doc.width,
+                            pr.doc.height,
+                            &sub,
+                        );
+                    }
+                }
                 let inputs: Vec<LayerInput<'_>> =
                     f.rt.state
                         .composite_layers
                         .iter()
-                        .map(|layer| LayerInput {
-                            key: Some((layer.source.0, layer.frame_gen)),
-                            frame: layer.frame.as_ref(),
-                            transform: layer.transform.scaled_for_canvas(ratio),
-                            style: layer.style.scaled_for_canvas(ratio),
+                        .map(|layer| {
+                            let t = layer.transform.scaled_for_canvas(ratio);
+                            let st = layer.style.scaled_for_canvas(ratio);
+                            if let Some(pr) = &layer.psd {
+                                LayerInput::from_cached(
+                                    pr.cache_slot,
+                                    pr.doc.width,
+                                    pr.doc.height,
+                                    t,
+                                    st,
+                                )
+                            } else {
+                                LayerInput::from_frame(
+                                    Some((layer.source.0, layer.frame_gen)),
+                                    layer.frame.as_ref(),
+                                    t,
+                                    st,
+                                )
+                            }
                         })
                         .collect();
                 gpu.render(f.device, f.queue, f.encoder, cw, ch, &inputs);
-                let live: std::collections::HashSet<u64> =
+                let mut live: std::collections::HashSet<u64> =
                     f.rt.state.previews.keys().map(|id| id.0).collect();
+                for preview in f.rt.state.previews.values() {
+                    if let Some(doc) = &preview.psd {
+                        for node in &doc.nodes {
+                            if let Some(ld) = &node.layer {
+                                live.insert(psd::layer_cache_slot(ld.layer_id));
+                            }
+                        }
+                    }
+                }
+                for layer in &f.rt.state.composite_layers {
+                    if let Some(pr) = &layer.psd {
+                        live.insert(pr.cache_slot);
+                    }
+                }
                 gpu.retain_sources(&live);
                 self.last_revision = rev;
                 self.last_size = (cw, ch);

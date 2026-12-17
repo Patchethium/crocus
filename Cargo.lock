@@ -714,6 +714,7 @@ dependencies = [
  "ffmpeg-next",
  "mp4parse",
  "num-rational",
+ "psd",
  "rune",
  "rune-kit-core",
  "serde",
@@ -2630,6 +2631,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "psd"
+version = "0.3.5"
+source = "git+https://github.com/Patchethium/psd?branch=fix-clipping-mask#1c6e5c6de4c1d44905d440aca15747189d160e3c"
+dependencies = [
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "psm"
 version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3605,7 +3614,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

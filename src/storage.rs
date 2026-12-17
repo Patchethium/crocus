@@ -164,7 +164,7 @@ pub fn validate_project(project: &Project) -> Result<(), String> {
                         ));
                     }
                 }
-                ObjectKind::Image { source } => {
+                ObjectKind::Image { source } | ObjectKind::Psd { source, .. } => {
                     if !project.sources.contains_key(source) {
                         return Err(format!(
                             "Image object \"{}\" references unknown source \"{}\".",

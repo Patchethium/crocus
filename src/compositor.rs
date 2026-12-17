@@ -329,14 +329,57 @@ pub struct ImageFrame {
     pub bgra: Vec<u8>,
 }
 
+/// Pixel source for a [`LayerInput`].
+#[derive(Clone, Copy)]
+pub enum LayerSource<'a> {
+    Frame {
+        /// Optional `(source_id, frame_generation)` key for reusing uploaded GPU textures and mipmaps.
+        key: Option<(u64, u64)>,
+        frame: &'a ImageFrame,
+    },
+    /// Pre-flattened texture previously populated via [`GpuCompositor::prepare_composite_source`].
+    Cached { slot: u64, width: u32, height: u32 },
+}
+
 /// Input layer submitted to [`GpuCompositor::render`] in back-to-front order.
 #[derive(Clone, Copy)]
 pub struct LayerInput<'a> {
-    /// Optional `(source_id, frame_generation)` key for reusing uploaded GPU textures and mipmaps.
-    pub key: Option<(u64, u64)>,
-    pub frame: &'a ImageFrame,
+    pub source: LayerSource<'a>,
     pub transform: Transform,
     pub style: LayerStyle,
+}
+
+impl<'a> LayerInput<'a> {
+    pub fn from_frame(
+        key: Option<(u64, u64)>,
+        frame: &'a ImageFrame,
+        transform: Transform,
+        style: LayerStyle,
+    ) -> Self {
+        Self {
+            source: LayerSource::Frame { key, frame },
+            transform,
+            style,
+        }
+    }
+
+    pub fn from_cached(
+        slot: u64,
+        width: u32,
+        height: u32,
+        transform: Transform,
+        style: LayerStyle,
+    ) -> Self {
+        Self {
+            source: LayerSource::Cached {
+                slot,
+                width,
+                height,
+            },
+            transform,
+            style,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -620,36 +663,93 @@ pub fn decode_image(path: &Path) -> Result<(ImageFrame, String), String> {
     Ok((ImageFrame::new(w, h, bgra), format_name))
 }
 
-/// Generates a 96x54 BGRA thumbnail, blending alpha over a subtle dark checkerboard.
+/// Computes the centered, aspect-ratio-preserving rectangle `(ox, oy, fw, fh)` for fitting
+/// `sw x sh` inside `tw x th`.
+pub fn fit_thumbnail_rect(
+    sw: usize,
+    sh: usize,
+    tw: usize,
+    th: usize,
+) -> (usize, usize, usize, usize) {
+    if sw == 0 || sh == 0 || tw == 0 || th == 0 {
+        return (0, 0, 0, 0);
+    }
+    let (fw, fh) = if sw * th >= sh * tw {
+        let fh = (sh * tw + sw / 2) / sw;
+        (tw, fh.clamp(1, th))
+    } else {
+        let fw = (sw * th + sh / 2) / sh;
+        (fw.clamp(1, tw), th)
+    };
+    ((tw - fw) / 2, (th - fh) / 2, fw, fh)
+}
+
+/// Generates a 96x54 BGRA thumbnail preserving aspect ratio with dark letterboxing and
+/// blending alpha over a subtle dark checkerboard inside the fitted image bounds.
 pub fn thumbnail_bgra(frame: &ImageFrame) -> Vec<u8> {
     let tw = 96usize;
     let th = 54usize;
+    let pad = [0x19u8, 0x11u8, 0x10u8, 0xffu8]; // Matches `Color::srgb(0x101119)` in the bin UI.
     let mut out = Vec::with_capacity(tw * th * 4);
     let sw = frame.width as usize;
     let sh = frame.height as usize;
+    let (ox, oy, fw, fh) = fit_thumbnail_rect(sw, sh, tw, th);
+    if fw == 0 || fh == 0 {
+        for _ in 0..tw * th {
+            out.extend_from_slice(&pad);
+        }
+        return out;
+    }
     for y in 0..th {
-        let sy = (y * sh / th).min(sh.saturating_sub(1));
         for x in 0..tw {
-            let sx = (x * sw / tw).min(sw.saturating_sub(1));
-            let i = (sy * sw + sx) * 4;
-            let [sb, sg, sr, sa] = [
-                frame.bgra[i],
-                frame.bgra[i + 1],
-                frame.bgra[i + 2],
-                frame.bgra[i + 3],
-            ];
-            let checker = ((x / 6) + (y / 6)) % 2 == 0;
+            if x < ox || x >= ox + fw || y < oy || y >= oy + fh {
+                out.extend_from_slice(&pad);
+                continue;
+            }
+            let lx = x - ox;
+            let ly = y - oy;
+            // Average up to 4x4 stratified samples across the source footprint to avoid aliasing.
+            let x0 = lx * sw / fw;
+            let x1 = ((lx + 1) * sw / fw).max(x0 + 1).min(sw);
+            let y0 = ly * sh / fh;
+            let y1 = ((ly + 1) * sh / fh).max(y0 + 1).min(sh);
+            let nx = (x1 - x0).min(4);
+            let ny = (y1 - y0).min(4);
+            let mut sum_b = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_r = 0.0f32;
+            let mut sum_a = 0.0f32;
+            for sy_i in 0..ny {
+                let sy = y0 + (sy_i * 2 + 1) * (y1 - y0) / (2 * ny);
+                for sx_i in 0..nx {
+                    let sx = x0 + (sx_i * 2 + 1) * (x1 - x0) / (2 * nx);
+                    let i = (sy * sw + sx) * 4;
+                    let a = frame.bgra[i + 3] as f32 / 255.0;
+                    sum_b += frame.bgra[i] as f32 * a;
+                    sum_g += frame.bgra[i + 1] as f32 * a;
+                    sum_r += frame.bgra[i + 2] as f32 * a;
+                    sum_a += a;
+                }
+            }
+            let count = (nx * ny) as f32;
+            let a = sum_a / count;
+            let inv = 1.0 - a;
+            let checker = ((lx / 6) + (ly / 6)) % 2 == 0;
             let (bg_b, bg_g, bg_r) = if checker {
                 (0x30u8, 0x25u8, 0x23u8)
             } else {
                 (0x40u8, 0x31u8, 0x2eu8)
             };
-            let a = sa as f32 / 255.0;
-            let inv = 1.0 - a;
             out.extend_from_slice(&[
-                (sb as f32 * a + bg_b as f32 * inv).round() as u8,
-                (sg as f32 * a + bg_g as f32 * inv).round() as u8,
-                (sr as f32 * a + bg_r as f32 * inv).round() as u8,
+                (sum_b / count + bg_b as f32 * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+                (sum_g / count + bg_g as f32 * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+                (sum_r / count + bg_r as f32 * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
                 255,
             ]);
         }
@@ -888,8 +988,16 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     if a <= 0.0 {
         return dst;
     }
+    let out_a = a + dst.a * (1.0 - a);
+    if out_a <= 0.0 {
+        return vec4<f32>(0.0);
+    }
     let blended = apply_blend(dst.rgb, sampled.rgb, layer_u.blend_mode);
-    return vec4<f32>(mix(dst.rgb, blended, a), 1.0);
+    let out_rgb = (a * (1.0 - dst.a) * sampled.rgb
+        + a * dst.a * blended
+        + (1.0 - a) * dst.a * dst.rgb)
+        / out_a;
+    return vec4<f32>(out_rgb, out_a);
 }
 
 struct BlitParams {
@@ -1447,7 +1555,7 @@ impl GpuCompositor {
         self.sources.retain(|id, _| keep.contains(id));
     }
 
-    /// Encodes all mipmap updates and ping-pong compositing passes into `encoder`.
+    /// Encodes all mipmap updates and ping-pong compositing passes onto an opaque black canvas.
     pub fn render(
         &mut self,
         device: &wgpu::Device,
@@ -1456,6 +1564,148 @@ impl GpuCompositor {
         canvas_w: u32,
         canvas_h: u32,
         layers: &[LayerInput<'_>],
+    ) {
+        self.render_with_clear(
+            device,
+            queue,
+            encoder,
+            canvas_w,
+            canvas_h,
+            layers,
+            wgpu::Color::BLACK,
+        );
+    }
+
+    /// Flattens `sub_layers` onto a transparent `(width, height)` canvas and caches the
+    /// mipmapped result under `slot` / `generation`. No-op if already cached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_composite_source(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: u64,
+        generation: u64,
+        width: u32,
+        height: u32,
+        sub_layers: &[LayerInput<'_>],
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self
+            .sources
+            .get(&slot)
+            .is_some_and(|e| e.generation == generation && e.width == w && e.height == h)
+        {
+            return;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("crocus-subcomposite"),
+        });
+        self.render_with_clear(
+            device,
+            queue,
+            &mut encoder,
+            w,
+            h,
+            sub_layers,
+            wgpu::Color::TRANSPARENT,
+        );
+        let realloc = self
+            .sources
+            .get(&slot)
+            .is_none_or(|e| e.width != w || e.height != h);
+        if realloc {
+            self.sources.insert(slot, CachedSource::new(device, w, h));
+        }
+        let pp_tex = &self.ping_pong.as_ref().unwrap().read().texture;
+        let mip_count = {
+            let entry = self.sources.get_mut(&slot).unwrap();
+            entry.generation = generation;
+            encoder.copy_texture_to_texture(
+                pp_tex.as_image_copy(),
+                entry.texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            entry.mip_count
+        };
+        if mip_count > 1 {
+            // Submit the flatten + copy first so we can safely reuse `mip_pool` for the new mips.
+            queue.submit([encoder.finish()]);
+            let mut mip_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("crocus-subcomposite-mips"),
+            });
+            self.mip_pool.clear();
+            let mut mw = w;
+            let mut mh = h;
+            let mut offsets = Vec::with_capacity((mip_count - 1) as usize);
+            for level in 1..mip_count {
+                let nw = (mw / 2).max(1);
+                let nh = (mh / 2).max(1);
+                let mut bytes = [0u8; MIP_UNIFORM_SIZE];
+                bytes[0..4].copy_from_slice(&mw.to_le_bytes());
+                bytes[4..8].copy_from_slice(&mh.to_le_bytes());
+                bytes[8..12].copy_from_slice(&nw.to_le_bytes());
+                bytes[12..16].copy_from_slice(&nh.to_le_bytes());
+                offsets.push((level as usize, self.mip_pool.push(&bytes)));
+                mw = nw;
+                mh = nh;
+            }
+            self.mip_pool.flush(device, queue);
+            let entry = &self.sources[&slot];
+            for (dst_level, offset) in offsets {
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("crocus-sub-mip-bg"),
+                    layout: &self.mip_tex_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &entry.mip_views[dst_level - 1],
+                        ),
+                    }],
+                });
+                let mut pass = mip_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("crocus-sub-mip-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &entry.mip_views[dst_level],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::DontCare(unsafe {
+                                wgpu::LoadOpDontCare::enabled()
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.mip_pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.set_bind_group(1, &self.mip_pool.bind_group, &[offset]);
+                pass.draw(0..3, 0..1);
+            }
+            queue.submit([mip_encoder.finish()]);
+        } else {
+            queue.submit([encoder.finish()]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_with_clear(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        canvas_w: u32,
+        canvas_h: u32,
+        layers: &[LayerInput<'_>],
+        clear_color: wgpu::Color,
     ) {
         let cw = canvas_w.max(1);
         let ch = canvas_h.max(1);
@@ -1480,16 +1730,15 @@ impl GpuCompositor {
         self.layer_pool.clear();
 
         for (idx, layer) in layers.iter().enumerate() {
-            let src = layer.frame;
+            let (src_w, src_h) = match layer.source {
+                LayerSource::Frame { frame, .. } => (frame.width, frame.height),
+                LayerSource::Cached { width, height, .. } => (width, height),
+            };
             let t = layer.transform;
             let st = layer.style;
             let is_clip_base =
                 !st.clip_to_below && layers.get(idx + 1).is_some_and(|n| n.style.clip_to_below);
-            if src.width == 0
-                || src.height == 0
-                || t.scale_x <= 0.0
-                || t.scale_y <= 0.0
-                || t.opacity <= 0.0
+            if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 || t.opacity <= 0.0
             {
                 if is_clip_base {
                     pending_ops.push(PendingOp::ClearClip);
@@ -1500,8 +1749,8 @@ impl GpuCompositor {
                 }
                 continue;
             }
-            let sw_f = src.width as f64;
-            let sh_f = src.height as f64;
+            let sw_f = src_w as f64;
+            let sh_f = src_h as f64;
             let base = match t.fit {
                 FitMode::Fit => (cw_f / sw_f).min(ch_f / sh_f),
                 FitMode::Fill => (cw_f / sw_f).max(ch_f / sh_f),
@@ -1519,71 +1768,83 @@ impl GpuCompositor {
                 continue;
             }
 
-            let (slot, generation) = match layer.key {
-                Some((id, gen)) if seen_this_frame.get(&id).is_none_or(|&prev| prev == gen) => {
-                    seen_this_frame.insert(id, gen);
-                    (id, gen)
+            let (slot, mip_count) = match layer.source {
+                LayerSource::Cached { slot, .. } => {
+                    let Some(entry) = self.sources.get(&slot) else {
+                        continue;
+                    };
+                    (slot, entry.mip_count)
                 }
-                _ => {
-                    let id = u64::MAX - transient_idx;
-                    transient_idx += 1;
-                    (id, self.transient_gen)
-                }
-            };
-
-            let needs_upload = self.sources.get(&slot).is_none_or(|entry| {
-                entry.generation != generation
-                    || entry.width != src.width
-                    || entry.height != src.height
-            });
-            let mip_count = if needs_upload {
-                let realloc = self
-                    .sources
-                    .get(&slot)
-                    .is_none_or(|e| e.width != src.width || e.height != src.height);
-                if realloc {
-                    self.sources
-                        .insert(slot, CachedSource::new(device, src.width, src.height));
-                }
-                let entry = self.sources.get_mut(&slot).unwrap();
-                entry.generation = generation;
-                queue.write_texture(
-                    entry.texture.as_image_copy(),
-                    &src.bgra[..(src.width as usize * src.height as usize * 4)],
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(src.width * 4),
-                        rows_per_image: None,
-                    },
-                    wgpu::Extent3d {
-                        width: src.width,
-                        height: src.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                let mut mw = src.width;
-                let mut mh = src.height;
-                for level in 1..entry.mip_count {
-                    let nw = (mw / 2).max(1);
-                    let nh = (mh / 2).max(1);
-                    let mut bytes = [0u8; MIP_UNIFORM_SIZE];
-                    bytes[0..4].copy_from_slice(&mw.to_le_bytes());
-                    bytes[4..8].copy_from_slice(&mh.to_le_bytes());
-                    bytes[8..12].copy_from_slice(&nw.to_le_bytes());
-                    bytes[12..16].copy_from_slice(&nh.to_le_bytes());
-                    let offset = self.mip_pool.push(&bytes);
-                    pending_mips.push(PendingMip {
-                        slot,
-                        src_level: (level - 1) as usize,
-                        dst_level: level as usize,
-                        offset,
+                LayerSource::Frame { key, frame: src } => {
+                    let (slot, generation) = match key {
+                        Some((id, gen))
+                            if seen_this_frame.get(&id).is_none_or(|&prev| prev == gen) =>
+                        {
+                            seen_this_frame.insert(id, gen);
+                            (id, gen)
+                        }
+                        _ => {
+                            let id = u64::MAX - transient_idx;
+                            transient_idx += 1;
+                            (id, self.transient_gen)
+                        }
+                    };
+                    let needs_upload = self.sources.get(&slot).is_none_or(|entry| {
+                        entry.generation != generation
+                            || entry.width != src.width
+                            || entry.height != src.height
                     });
-                    mw = nw;
-                    mh = nh;
+                    let mip_count = if needs_upload {
+                        let realloc = self
+                            .sources
+                            .get(&slot)
+                            .is_none_or(|e| e.width != src.width || e.height != src.height);
+                        if realloc {
+                            self.sources
+                                .insert(slot, CachedSource::new(device, src.width, src.height));
+                        }
+                        let entry = self.sources.get_mut(&slot).unwrap();
+                        entry.generation = generation;
+                        queue.write_texture(
+                            entry.texture.as_image_copy(),
+                            &src.bgra[..(src.width as usize * src.height as usize * 4)],
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(src.width * 4),
+                                rows_per_image: None,
+                            },
+                            wgpu::Extent3d {
+                                width: src.width,
+                                height: src.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        let mut mw = src.width;
+                        let mut mh = src.height;
+                        for level in 1..entry.mip_count {
+                            let nw = (mw / 2).max(1);
+                            let nh = (mh / 2).max(1);
+                            let mut bytes = [0u8; MIP_UNIFORM_SIZE];
+                            bytes[0..4].copy_from_slice(&mw.to_le_bytes());
+                            bytes[4..8].copy_from_slice(&mh.to_le_bytes());
+                            bytes[8..12].copy_from_slice(&nw.to_le_bytes());
+                            bytes[12..16].copy_from_slice(&nh.to_le_bytes());
+                            let offset = self.mip_pool.push(&bytes);
+                            pending_mips.push(PendingMip {
+                                slot,
+                                src_level: (level - 1) as usize,
+                                dst_level: level as usize,
+                                offset,
+                            });
+                            mw = nw;
+                            mh = nh;
+                        }
+                        entry.mip_count
+                    } else {
+                        self.sources[&slot].mip_count
+                    };
+                    (slot, mip_count)
                 }
-                entry.mip_count
-            } else {
-                self.sources[&slot].mip_count
             };
 
             let use_clip = st.clip_to_below && has_clip_base;
@@ -1696,7 +1957,7 @@ impl GpuCompositor {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1978,6 +2239,25 @@ impl HeadlessCompositor {
         })
     }
 
+    pub fn prepare_composite_source(
+        &mut self,
+        slot: u64,
+        generation: u64,
+        width: u32,
+        height: u32,
+        sub_layers: &[LayerInput<'_>],
+    ) {
+        self.compositor.prepare_composite_source(
+            &self.gpu.device,
+            &self.gpu.queue,
+            slot,
+            generation,
+            width,
+            height,
+            sub_layers,
+        );
+    }
+
     /// Renders `layers` on the GPU and reads tightly packed BGRA8 pixels into `dst`.
     pub fn render_bgra(
         &mut self,
@@ -2094,11 +2374,8 @@ pub fn composite_into(
 ) {
     let inputs: Vec<LayerInput<'_>> = layers
         .iter()
-        .map(|&(frame, transform)| LayerInput {
-            key: None,
-            frame,
-            transform,
-            style: LayerStyle::default(),
+        .map(|&(frame, transform)| {
+            LayerInput::from_frame(None, frame, transform, LayerStyle::default())
         })
         .collect();
     shared_headless()
@@ -2117,12 +2394,7 @@ pub fn composite_styled(
 ) -> Vec<u8> {
     let inputs: Vec<LayerInput<'_>> = layers
         .iter()
-        .map(|&(frame, transform, style)| LayerInput {
-            key: None,
-            frame,
-            transform,
-            style,
-        })
+        .map(|&(frame, transform, style)| LayerInput::from_frame(None, frame, transform, style))
         .collect();
     let mut dst = Vec::new();
     shared_headless()

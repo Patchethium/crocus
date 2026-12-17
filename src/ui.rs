@@ -3,7 +3,7 @@ use crate::{
     compositor::{FitMode, MaskShape},
     editing::Action,
     media::MediaKind,
-    Editor, Panel, PendingIntent, SliderParam,
+    psd, Editor, InspectorTab, Panel, PendingIntent, SliderParam,
 };
 use rune::{
     canvas, col, el, icon, row, text, Color, Cursor, Cx, El, LineCap, PointerPress, Shape,
@@ -40,7 +40,9 @@ fn placement_review(s: &Editor, next: &crate::editing::Snapshot, w: f32, h: f32)
                     crate::ObjectKind::Video(p) | crate::ObjectKind::Audio(p) => {
                         s.source_name(p.source)
                     }
-                    crate::ObjectKind::Image { source } => s.source_name(*source),
+                    crate::ObjectKind::Image { source } | crate::ObjectKind::Psd { source, .. } => {
+                        s.source_name(*source)
+                    }
                     _ => o.id.clone(),
                 };
                 list = list.child(
@@ -912,6 +914,67 @@ fn inspector_sidebar(s: &Editor, h: f32) -> El {
             ));
     };
 
+    let psd_info = s.inspector_psd_info();
+    let is_psd = psd_info.is_some();
+    let active_tab = if is_psd {
+        s.inspector_tab
+    } else {
+        InspectorTab::Transform
+    };
+    let tab_bar = if is_psd {
+        let tab_btn = |key: &'static str, title: &'static str, tab: InspectorTab| {
+            let active = active_tab == tab;
+            el().key(key)
+                .label(title)
+                .role("button")
+                .focusable(true)
+                .grow(1.)
+                .h(24.)
+                .radius(5.)
+                .fill(Color::srgb(if active { 0x49406c } else { 0x20222d }))
+                .hover(Color::srgb(0x5a4f84))
+                .center()
+                .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                    tx.instant();
+                    s.set_inspector_tab(tab);
+                })
+                .child(label(title, 11., 500., 0xf0effa))
+        };
+        Some(
+            row()
+                .w(252.)
+                .h(30.)
+                .gap(4.)
+                .items_center()
+                .child(tab_btn(
+                    "tab-transform",
+                    "Transform",
+                    InspectorTab::Transform,
+                ))
+                .child(tab_btn(
+                    "tab-psd-layers",
+                    "PSD Layers",
+                    InspectorTab::PsdLayers,
+                )),
+        )
+    } else {
+        None
+    };
+    let body_h = (h - 42. - if is_psd { 32. } else { 0. }).max(80.);
+    if let (InspectorTab::PsdLayers, Some((_, doc, rules, overrides))) = (active_tab, &psd_info) {
+        let mut panel = col()
+            .key("inspector-panel")
+            .w(276.)
+            .h(h)
+            .px(12.)
+            .fill(Color::srgb(0x15161e))
+            .child(header);
+        if let Some(tabs) = tab_bar {
+            panel = panel.child(tabs);
+        }
+        return panel.child(psd_layers_inspector(doc, *rules, overrides, body_h));
+    }
+
     let pw = s.project.settings.width.max(1) as f64;
     let ph = s.project.settings.height.max(1) as f64;
     let w_norm = (pixel_w - 16.0) / (pw * 2.0 - 16.0);
@@ -1010,7 +1073,7 @@ fn inspector_sidebar(s: &Editor, h: f32) -> El {
     let body =
         col()
             .w(252.)
-            .h(h - 42.)
+            .h(body_h)
             .gap(6.)
             .scroll(ScrollSpec::default())
             .child(
@@ -1343,14 +1406,156 @@ fn inspector_sidebar(s: &Editor, h: f32) -> El {
             ));
     }
 
-    col()
+    fn psd_layers_inspector(
+        doc: &psd::PsdDocument,
+        rules: bool,
+        overrides: &std::collections::BTreeMap<String, bool>,
+        body_h: f32,
+    ) -> El {
+        let local = doc.resolve_local_visibility(overrides, rules);
+        let mut list = col()
+            .key("psd-layers-list")
+            .w(252.)
+            .h((body_h - 68.).max(60.))
+            .gap(2.)
+            .scroll(ScrollSpec::default());
+        if doc.nodes.is_empty() {
+            list = list.child(label(
+                "This PSD contains only a flattened image (no individual layers).",
+                11.,
+                500.,
+                0x9c9eb0,
+            ));
+        } else {
+            for idx in doc.display_order() {
+                let node = &doc.nodes[idx];
+                let on = local[idx];
+                let forced = rules && psd::is_forced_on(&node.name);
+                let radio = rules && psd::is_radio(&node.name);
+                let indent = (node.depth as f32 * 14.).min(98.);
+                let glyph = if forced {
+                    "!"
+                } else if radio {
+                    if on {
+                        "●"
+                    } else {
+                        "○"
+                    }
+                } else if on {
+                    "✓"
+                } else {
+                    ""
+                };
+                let badge_bg = if forced {
+                    0x3a3454
+                } else if on {
+                    0x49406c
+                } else {
+                    0x22232c
+                };
+                let title = if node.is_group {
+                    format!("▾ {}", psd::display_name(&node.name, rules))
+                } else {
+                    psd::display_name(&node.name, rules).to_owned()
+                };
+                let mut item = row()
+                    .key(format!("psd-node-{idx}"))
+                    .w(244.)
+                    .h(26.)
+                    .px(6.)
+                    .gap(6.)
+                    .radius(4.)
+                    .items_center()
+                    .fill(Color::srgb(if on { 0x1e202b } else { 0x171821 }))
+                    .child(el().w(indent))
+                    .child(
+                        el().size(16., 16.)
+                            .radius(if radio { 8. } else { 3. })
+                            .fill(Color::srgb(badge_bg))
+                            .center()
+                            .child(label(
+                                glyph,
+                                10.,
+                                600.,
+                                if forced { 0xd9cfff } else { 0xf2eeff },
+                            )),
+                    )
+                    .child(
+                        text(title)
+                            .font(TextStyle::new(11., if node.is_group { 600. } else { 400. }))
+                            .color(Color::srgb(if on { 0xeaeaf4 } else { 0x7e8094 }))
+                            .grow(1.)
+                            .min_w(0.)
+                            .truncate(),
+                    );
+                if !forced {
+                    item = item
+                        .role("button")
+                        .focusable(true)
+                        .hover(Color::srgb(0x2b2d3d))
+                        .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                            tx.instant();
+                            s.toggle_psd_layer(idx);
+                        });
+                }
+                list = list.child(item);
+            }
+        }
+        col()
+            .key("psd-inspector")
+            .w(252.)
+            .h(body_h)
+            .gap(8.)
+            .child(
+                row()
+                    .items_center()
+                    .gap(6.)
+                    .child(label("PSDToolKit (! / *)", 11., 500., 0xbfc1ce))
+                    .child(el().grow(1.))
+                    .child(
+                        el().key("psd-toolkit-toggle")
+                            .label("Toggle PSDToolKit naming rules")
+                            .role("button")
+                            .focusable(true)
+                            .h(22.)
+                            .px(9.)
+                            .radius(4.)
+                            .fill(Color::srgb(if rules { 0x49406c } else { 0x262834 }))
+                            .hover(Color::srgb(0x5a4f84))
+                            .center()
+                            .on_press(|s: &mut Editor, tx: &mut Tx| {
+                                tx.instant();
+                                s.toggle_psd_toolkit_rules();
+                            })
+                            .child(label(if rules { "On" } else { "Off" }, 10., 600., 0xf0effa)),
+                    ),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .child(label(
+                        format!("{} layers", doc.layer_count()),
+                        11.,
+                        500.,
+                        0x9ea0b2,
+                    ))
+                    .child(el().grow(1.))
+                    .child(button("psd-reset-layers", "Reset", Editor::reset_psd_layers).h(22.)),
+            )
+            .child(list)
+    }
+
+    let mut panel = col()
         .key("inspector-panel")
         .w(276.)
         .h(h)
         .px(12.)
         .fill(Color::srgb(0x15161e))
-        .child(header)
-        .child(body)
+        .child(header);
+    if let Some(tabs) = tab_bar {
+        panel = panel.child(tabs);
+    }
+    panel.child(body)
 }
 fn project(s: &Editor) -> El {
     let mut fields = row().gap(12.);
@@ -1558,6 +1763,10 @@ fn bin(s: &Editor, h: f32) -> El {
             let (meta, desc) = match m.kind {
                 MediaKind::Image => (
                     format!("{} × {}   Still", m.settings.width, m.settings.height),
+                    format!("{}   •   {:.1} s", m.format, s.still_duration),
+                ),
+                MediaKind::Psd => (
+                    format!("{} × {}   PSD", m.settings.width, m.settings.height),
                     format!("{}   •   {:.1} s", m.format, s.still_duration),
                 ),
                 MediaKind::Audio => (
@@ -1912,7 +2121,12 @@ fn source_controls(s: &Editor, id: crate::SourceId, w: f32) -> El {
                 }
             }));
     }
-    if m.kind == MediaKind::Image {
+    if matches!(m.kind, MediaKind::Image | MediaKind::Psd) {
+        let kind_label = if m.kind == MediaKind::Psd {
+            "PSD"
+        } else {
+            "Still image"
+        };
         return row()
             .w_full()
             .h(54.)
@@ -1921,7 +2135,7 @@ fn source_controls(s: &Editor, id: crate::SourceId, w: f32) -> El {
             .items_center()
             .child(label(
                 format!(
-                    "Still image   •   {} × {}   •   {:.1} s",
+                    "{kind_label}   •   {} × {}   •   {:.1} s",
                     m.settings.width, m.settings.height, s.still_duration
                 ),
                 12.,
@@ -2169,28 +2383,28 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         );
     }
     let tc = |n| format_timecode(n, s.timeline.fps());
-    let transport = row()
-        .w_full()
-        .h(54.)
-        .px(18.)
-        .items_center()
-        .gap(8.)
-        .fill(dark)
-        .child(label(tc(s.timeline.playhead()), 15., 600., 0xc6b6ff))
-        .child(label(
-            format!("/  {}", tc(s.timeline.content_end_frame())),
-            13.,
-            500.,
-            muted,
-        ))
-        .child(el().grow(1.))
-        .child(button("back", "−1 f", |s| s.step(-1)))
-        .child(play(s.playing))
-        .child(button("next", "+1 f", |s| s.step(1)))
-        .child(el().grow(1.))
-        .child(meters)
-        .child(
-            el().w(182.).center().child(label(
+    let transport =
+        row()
+            .w_full()
+            .h(54.)
+            .px(18.)
+            .items_center()
+            .gap(8.)
+            .fill(dark)
+            .child(label(tc(s.timeline.playhead()), 15., 600., 0xc6b6ff))
+            .child(label(
+                format!("/  {}", tc(s.timeline.content_end_frame())),
+                13.,
+                500.,
+                muted,
+            ))
+            .child(el().grow(1.))
+            .child(button("back", "−1 f", |s| s.step(-1)))
+            .child(play(s.playing))
+            .child(button("next", "+1 f", |s| s.step(1)))
+            .child(el().grow(1.))
+            .child(meters)
+            .child(el().w(182.).center().child(label(
                 match (
                     s.current_id(),
                     s.source(),
@@ -2200,9 +2414,9 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                     (Some(id), None, _) if s.is_source_loading(id) => "Loading…".into(),
                     (_, None, _) => "Gap".into(),
                     (Some(id), _, _)
-                        if s.library
-                            .get(&id)
-                            .is_some_and(|m| m.kind == MediaKind::Image) =>
+                        if s.library.get(&id).is_some_and(|m| {
+                            matches!(m.kind, MediaKind::Image | MediaKind::Psd)
+                        }) =>
                     {
                         let n = s.project.visible_layers(s.timeline.playhead()).len();
                         if n > 1 {
@@ -2219,8 +2433,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                 13.,
                 500.,
                 0xdedee8,
-            )),
-        );
+            )));
     let transport = if s.unsaved_prompt.is_some() || s.recovery_offer.is_some() {
         el().key("panel-spacer").h(54.)
     } else if s.edit.pending.is_some() {

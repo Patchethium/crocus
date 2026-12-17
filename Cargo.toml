@@ -18,6 +18,7 @@ ffmpeg-next = "9.1.0"
 mp4parse = "0.17"
 rune = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136", default-features = false, features = ["dbus", "embedded-fonts", "native-file-dialog", "media", "png", "x11", "wayland-csd-frame", "wayland-csd-title"] }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136", default-features = false, features = ["timeline"] }
+psd = { git = "https://github.com/Patchethium/psd", branch = "fix-clipping-mask" }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "89d88abc837098700409a1cd22e58a345934b136" }

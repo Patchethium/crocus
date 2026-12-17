@@ -120,7 +120,7 @@ do not download the movie. Release builds exclude the sample loader.
   relinked individually or via **Relink folder…** without losing edits. Unsaved
   changes prompt before closing or replacing a project, and periodic autosaves
   offer recovery after an interrupted session.
-- Click **Import** or drop videos and PNG/JPEG images into the editor.
+- Click **Import** or drop videos, PNG/JPEG images and layered PSD files into the editor.
   **Cancel** skips the current import and lets the queue continue. Still images
   preserve PNG transparency, use an editable default duration in seconds, and
   can be stretched from either edge. Double-click an object on the timeline (or

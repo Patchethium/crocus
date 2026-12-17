@@ -530,16 +530,28 @@ impl Editor {
     }
     pub fn excerpt(&mut self, id: SourceId, start: i64) -> Object {
         let media = &self.library[&id];
-        if media.kind == crate::media::MediaKind::Image {
+        if matches!(
+            media.kind,
+            crate::media::MediaKind::Image | crate::media::MediaKind::Psd
+        ) {
             let duration = (self.still_duration * self.project.settings.fps())
                 .round()
                 .max(1.0) as i64;
+            let kind = if media.kind == crate::media::MediaKind::Psd {
+                ObjectKind::Psd {
+                    source: id,
+                    psd_toolkit_rules: true,
+                    layer_overrides: std::collections::BTreeMap::new(),
+                }
+            } else {
+                ObjectKind::Image { source: id }
+            };
             return Object {
                 id: format!("clip-{}", self.id()),
                 group: None,
                 start,
                 duration,
-                kind: ObjectKind::Image { source: id },
+                kind,
                 effects: vec![],
             };
         }

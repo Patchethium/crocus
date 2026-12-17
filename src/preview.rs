@@ -3,6 +3,7 @@ use crate::{
     compositor::{self, ImageFrame},
     media::{Media, MediaKind, Timing},
     project::Settings,
+    psd::{self, PsdDocument},
     video::{Progress, Video},
 };
 use ffmpeg_next as ff;
@@ -59,6 +60,7 @@ enum Event {
         Media,
         ByteFrame,
         Option<Arc<ImageFrame>>,
+        Option<Arc<PsdDocument>>,
         Option<AudioBuffer>,
     ),
     Frame(i64, ByteFrame),
@@ -72,6 +74,7 @@ pub struct Preview {
     pub shown: Option<i64>,
     pub size: (u32, u32),
     pub last_frame: Option<Arc<ImageFrame>>,
+    pub psd: Option<Arc<PsdDocument>>,
     pub frame_gen: u64,
     pub error: Option<String>,
     pub opening: &'static str,
@@ -148,7 +151,39 @@ fn decode(
             cursor: 0,
             first: 0,
         };
-        send(Event::Opened(media, thumb, None, Some(buf)));
+        send(Event::Opened(media, thumb, None, None, Some(buf)));
+        for _ in requests {}
+        return Ok(());
+    }
+    if psd::is_psd_file(&path) {
+        let doc = Arc::new(psd::decode_psd(&path)?);
+        let thumb_bytes = compositor::thumbnail_bgra(&doc.merged);
+        let thumb = ByteFrame {
+            width: 96,
+            height: 54,
+            format: Format::Bgra,
+            color: Default::default(),
+            planes: [thumb_bytes, Vec::new()],
+        };
+        let timing = Timing::new(vec![0], (1, 30), 1, (30, 1));
+        let media = Media {
+            path,
+            kind: MediaKind::Psd,
+            stream: 0,
+            format: format!("psd · {} layers", doc.layer_count()),
+            settings: Settings {
+                width: doc.width,
+                height: doc.height,
+                rate: (30, 1),
+                audio: 48000,
+            },
+            end: 1,
+            timing,
+            cursor: 0,
+            first: 0,
+        };
+        let merged = doc.merged.clone();
+        send(Event::Opened(media, thumb, Some(merged), Some(doc), None));
         for _ in requests {}
         return Ok(());
     }
@@ -179,7 +214,13 @@ fn decode(
             cursor: 0,
             first: 0,
         };
-        send(Event::Opened(media, thumb, Some(Arc::new(frame)), None));
+        send(Event::Opened(
+            media,
+            thumb,
+            Some(Arc::new(frame)),
+            None,
+            None,
+        ));
         // Keep the request channel open so the worker stays alive cleanly.
         for _ in requests {}
         return Ok(());
@@ -197,10 +238,18 @@ fn decode(
     } else {
         frame
     };
+    let (ox, oy, fw, fh) = compositor::fit_thumbnail_rect(frame.width, frame.height, 96, 54);
+    let pad = [0x19u8, 0x11u8, 0x10u8, 0xffu8];
     let mut pixels = Vec::with_capacity(96 * 54 * 4);
     for y in 0..54 {
         for x in 0..96 {
-            let i = ((y * frame.height / 54) * frame.width + x * frame.width / 96) * 3;
+            if x < ox || x >= ox + fw || y < oy || y >= oy + fh {
+                pixels.extend_from_slice(&pad);
+                continue;
+            }
+            let sy = (y - oy) * frame.height / fh;
+            let sx = (x - ox) * frame.width / fw;
+            let i = (sy * frame.width + sx) * 3;
             pixels.extend_from_slice(&[frame.rgb[i + 2], frame.rgb[i + 1], frame.rgb[i], 255]);
         }
     }
@@ -267,6 +316,7 @@ fn decode(
         },
         thumb,
         None,
+        None,
         embedded_audio,
     ));
     for n in requests {
@@ -296,6 +346,7 @@ impl Preview {
     pub fn start(input: Input, wake: Waker, sample_rate: u32) -> Self {
         let opening = match &input {
             Input::File(path) if audio::is_audio_file(path) => "Opening audio…",
+            Input::File(path) if psd::is_psd_file(path) => "Opening PSD…",
             Input::File(path) if compositor::is_image_file(path) => "Opening image…",
             Input::File(_) => "Opening video…",
             #[cfg(debug_assertions)]
@@ -326,6 +377,7 @@ impl Preview {
             shown: None,
             size: (0, 0),
             last_frame: None,
+            psd: None,
             frame_gen: 0,
             error: None,
             opening,
@@ -367,11 +419,12 @@ impl Preview {
         }
         self.pending = false;
         match event {
-            Ok(Event::Opened(media, thumb, still, audio_buf)) => {
+            Ok(Event::Opened(media, thumb, still, psd_doc, audio_buf)) => {
                 if let Err(e) = self.thumbnail.push_bytes(thumb, 1) {
                     self.error = Some(e);
                     return None;
                 }
+                self.psd = psd_doc;
                 if let Some(frame) = still {
                     self.size = (frame.width, frame.height);
                     let byte_frame = ByteFrame {
@@ -432,6 +485,7 @@ mod tests {
             shown: None,
             size: (0, 0),
             last_frame: None,
+            psd: None,
             frame_gen: 0,
             error: None,
             opening: "",

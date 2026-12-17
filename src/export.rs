@@ -193,6 +193,7 @@ fn disk(e: std::io::Error) -> String {
 }
 struct Sources {
     images: BTreeMap<SourceId, (ImageFrame, u64)>,
+    psds: BTreeMap<SourceId, (psd::PsdDocument, u64)>,
     videos: BTreeMap<SourceId, video::Video>,
     gpu: Option<compositor::HeadlessCompositor>,
     next_gen: u64,
@@ -202,6 +203,7 @@ impl Sources {
         let p = &snapshot.project;
         let o = &snapshot.options;
         let mut images = BTreeMap::new();
+        let mut psds = BTreeMap::new();
         let mut videos = BTreeMap::new();
         let mut next_gen = 1u64;
         for track in &p.tracks {
@@ -212,7 +214,11 @@ impl Sources {
                 }
                 let id = match &obj.kind {
                     ObjectKind::Audio(a) if o.audio => a.source,
-                    ObjectKind::Image { source } if !track.hidden => *source,
+                    ObjectKind::Image { source } | ObjectKind::Psd { source, .. }
+                        if !track.hidden =>
+                    {
+                        *source
+                    }
                     ObjectKind::Video(v) if !track.hidden => v.source,
                     _ => continue,
                 };
@@ -241,12 +247,18 @@ impl Sources {
                         images.insert(id, (frame, next_gen));
                         next_gen += 1;
                     }
+                    ObjectKind::Psd { .. } if !psds.contains_key(&id) => {
+                        let doc = psd::decode_psd(source).map_err(|_| missing())?;
+                        psds.insert(id, (doc, next_gen));
+                        next_gen += 1;
+                    }
                     _ => {}
                 }
             }
         }
         Ok(Self {
             images,
+            psds,
             videos,
             gpu: None,
             next_gen,
@@ -302,12 +314,8 @@ impl Sources {
                     }
                     let image = ImageFrame::from_rgb(rgb);
                     let gen = self.alloc_gen();
-                    let layer = LayerInput {
-                        key: Some((v.source.0, gen)),
-                        frame: &image,
-                        transform,
-                        style,
-                    };
+                    let layer =
+                        LayerInput::from_frame(Some((v.source.0, gen)), &image, transform, style);
                     return self.gpu()?.render_bgra(
                         p.settings.width,
                         p.settings.height,
@@ -318,12 +326,8 @@ impl Sources {
                 ObjectKind::Image { source } => {
                     let source = *source;
                     let (image, gen) = &self.images[&source];
-                    let layer = LayerInput {
-                        key: Some((source.0, *gen)),
-                        frame: image,
-                        transform,
-                        style,
-                    };
+                    let layer =
+                        LayerInput::from_frame(Some((source.0, *gen)), image, transform, style);
                     if self.gpu.is_none() {
                         self.gpu = Some(compositor::HeadlessCompositor::new()?);
                     }
@@ -334,12 +338,20 @@ impl Sources {
                         out,
                     );
                 }
+                ObjectKind::Psd { .. } => {}
                 _ => {}
             }
         }
         enum OwnedOrCached {
             Owned(ImageFrame, u64),
             Cached(SourceId),
+            Psd {
+                source: SourceId,
+                slot: u64,
+                width: u32,
+                height: u32,
+                use_merged: bool,
+            },
         }
         let mut frames = Vec::new();
         for (_, obj) in visible.into_iter().rev() {
@@ -359,6 +371,61 @@ impl Sources {
                     (v.source, OwnedOrCached::Owned(image, gen))
                 }
                 ObjectKind::Image { source } => (*source, OwnedOrCached::Cached(*source)),
+                ObjectKind::Psd {
+                    source,
+                    psd_toolkit_rules,
+                    layer_overrides,
+                } => {
+                    let source = *source;
+                    if self.gpu.is_none() {
+                        self.gpu = Some(compositor::HeadlessCompositor::new()?);
+                    }
+                    let (doc, doc_gen) = &self.psds[&source];
+                    let (w, h) = (doc.width, doc.height);
+                    let (slot, use_merged) = if doc.layer_count() == 0 {
+                        (source.0, true)
+                    } else {
+                        let cfg = psd::config_hash(layer_overrides, *psd_toolkit_rules);
+                        let slot = psd::flattened_cache_slot(source.0, cfg);
+                        let sub: Vec<LayerInput<'_>> = doc
+                            .visible_layers(layer_overrides, *psd_toolkit_rules)
+                            .into_iter()
+                            .map(|(ld, opacity)| {
+                                LayerInput::from_frame(
+                                    Some((psd::layer_cache_slot(ld.layer_id), *doc_gen)),
+                                    ld.frame.as_ref(),
+                                    Transform {
+                                        opacity,
+                                        ..Default::default()
+                                    },
+                                    LayerStyle {
+                                        blend: ld.blend,
+                                        clip_to_below: ld.clip_to_below,
+                                        ..Default::default()
+                                    },
+                                )
+                            })
+                            .collect();
+                        self.gpu.as_mut().unwrap().prepare_composite_source(
+                            slot,
+                            cfg ^ *doc_gen,
+                            w,
+                            h,
+                            &sub,
+                        );
+                        (slot, false)
+                    };
+                    (
+                        source,
+                        OwnedOrCached::Psd {
+                            source,
+                            slot,
+                            width: w,
+                            height: h,
+                            use_merged,
+                        },
+                    )
+                }
                 _ => continue,
             };
             frames.push((
@@ -373,19 +440,30 @@ impl Sources {
         let layers: Vec<_> = frames
             .iter()
             .map(|((src_id, item), transform, style)| match item {
-                OwnedOrCached::Owned(image, gen) => LayerInput {
-                    key: Some((src_id.0, *gen)),
-                    frame: image,
-                    transform: *transform,
-                    style: *style,
-                },
+                OwnedOrCached::Owned(image, gen) => {
+                    LayerInput::from_frame(Some((src_id.0, *gen)), image, *transform, *style)
+                }
                 OwnedOrCached::Cached(id) => {
                     let (image, gen) = &self.images[id];
-                    LayerInput {
-                        key: Some((id.0, *gen)),
-                        frame: image,
-                        transform: *transform,
-                        style: *style,
+                    LayerInput::from_frame(Some((id.0, *gen)), image, *transform, *style)
+                }
+                OwnedOrCached::Psd {
+                    source,
+                    slot,
+                    width,
+                    height,
+                    use_merged,
+                } => {
+                    if *use_merged {
+                        let (doc, gen) = &self.psds[source];
+                        LayerInput::from_frame(
+                            Some((source.0, *gen)),
+                            doc.merged.as_ref(),
+                            *transform,
+                            *style,
+                        )
+                    } else {
+                        LayerInput::from_cached(*slot, *width, *height, *transform, *style)
                     }
                 }
             })

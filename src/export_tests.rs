@@ -34,7 +34,7 @@ fn preview_rgb(editor: &mut Editor, frame: i64) -> Vec<u8> {
     let mut images = Vec::new();
     for (_, obj) in p.visible_layers(frame).into_iter().rev() {
         let id = match &obj.kind {
-            ObjectKind::Image { source } => *source,
+            ObjectKind::Image { source } | ObjectKind::Psd { source, .. } => *source,
             ObjectKind::Video(v) => v.source,
             _ => continue,
         };

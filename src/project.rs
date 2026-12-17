@@ -179,6 +179,10 @@ impl Object {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ObjectKind {
@@ -186,6 +190,17 @@ pub enum ObjectKind {
     Audio(Playback),
     Image {
         source: SourceId,
+    },
+    Psd {
+        source: SourceId,
+        #[serde(default = "default_true", rename = "psdToolkitRules")]
+        psd_toolkit_rules: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "BTreeMap::is_empty",
+            rename = "layerOverrides"
+        )]
+        layer_overrides: BTreeMap<String, bool>,
     },
     Text {
         content: String,

@@ -39,6 +39,7 @@ impl Settings {
 pub enum MediaKind {
     Video,
     Image,
+    Psd,
     Audio,
 }
 
