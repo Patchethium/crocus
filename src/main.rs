@@ -1111,13 +1111,21 @@ impl Editor {
             self.inspector_target = None;
         }
     }
-    fn toggle_inspector(&mut self) {
+    pub fn open_inspector(&mut self) {
         self.pause();
         self.monitor = None;
         self.panel = Panel::Monitor;
-        self.inspector_open = !self.inspector_open;
+        self.inspector_open = true;
+        self.sync_inspector_fields();
+    }
+    fn toggle_inspector(&mut self) {
         if self.inspector_open {
-            self.sync_inspector_fields();
+            self.pause();
+            self.monitor = None;
+            self.panel = Panel::Monitor;
+            self.inspector_open = false;
+        } else {
+            self.open_inspector();
         }
     }
     fn mutate_layer_transform(
@@ -2481,8 +2489,15 @@ mod tests {
         });
         rt.frame(0.02);
         assert_eq!(rt.state.source(), Some(at + 1));
+        assert!(rt.find("layer").is_none());
+        assert!(rt.find("split").is_none());
+        assert!(rt.find("mode").is_none());
+        let (lx, ly) = rt.find("edit-lanes").unwrap();
+        rt.secondary_down(lx, ly);
+        rt.secondary_up(lx, ly);
+        rt.frame(0.04);
         rt.click("split");
-        rt.frame(0.02);
+        rt.frame(0.06);
         assert_eq!(rt.state.timeline.clips().len(), 2);
         assert_eq!(rt.state.source(), Some(at + 1));
         let (x, y) = rt.find("sequence:lanes").unwrap();

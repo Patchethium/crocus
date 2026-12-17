@@ -208,11 +208,16 @@ fn timeline_context_menu_is_available_from_right_click_and_closes_on_escape() {
     let mut rt = runtime(s);
     rt.frame(0.0);
     assert!(rt.find("edit").is_none());
+    assert!(rt.find("layer").is_none());
+    assert!(rt.find("split").is_none());
+    assert!(rt.find("mode").is_none());
     let (rx, ry) = rt.find("sequence:ruler").unwrap();
     rt.secondary_down(rx, ry);
     rt.secondary_up(rx, ry);
     rt.frame(0.02);
     assert!(rt.find("edit-menu").is_some());
+    assert!(rt.find("split").is_some());
+    assert!(rt.find("mode").is_some());
     // With an empty selection Copy is disabled and leaves the menu open.
     rt.click("copy");
     rt.frame(0.04);
@@ -239,6 +244,15 @@ fn timeline_context_menu_is_available_from_right_click_and_closes_on_escape() {
     rt.frame(0.10);
     assert!(rt.find("edit-menu").is_none());
     assert_eq!(rt.state.selected().len(), 2);
+    // Toggle placement mode from the context menu.
+    assert_eq!(rt.state.edit.mode, Mode::Protect);
+    rt.secondary_down(lx, ly);
+    rt.secondary_up(lx, ly);
+    rt.frame(0.11);
+    rt.click("mode");
+    rt.frame(0.115);
+    assert!(rt.find("edit-menu").is_none());
+    assert_eq!(rt.state.edit.mode, Mode::Insert);
     // A primary press outside dismisses the menu.
     rt.secondary_down(lx, ly);
     rt.secondary_up(lx, ly);

@@ -123,8 +123,8 @@ do not download the movie. Release builds exclude the sample loader.
 - Click **Import** or drop videos and PNG/JPEG images into the editor.
   **Cancel** skips the current import and lets the queue continue. Still images
   preserve PNG transparency, use an editable default duration in seconds, and
-  can be stretched from either edge. Open **Layer** (`T`) to toggle the right-hand
-  **Object Parameters** panel with Width/Height controls, an aspect-ratio chain
+  can be stretched from either edge. Double-click an object on the timeline (or
+  press `T`) to open the right-hand **Object Parameters** panel with Width/Height controls, an aspect-ratio chain
   lock, live sliders for size, position, rotation and opacity, Fit/Fill framing,
   and draggable on-screen resize/move/rotate anchor handles on the viewer.
   BestSource reports progress during slow video indexing. The first command-line
@@ -160,14 +160,15 @@ cannot run on the current selection.
 | Move or trim selected objects together | Drag a body or edge. Esc cancels |
 | Snap to cuts, markers and playhead | Snap button. Hold Alt to bypass |
 | Toggle a marker at the playhead | M |
-| Split at playhead | X on selected objects, or the top visible object with no selection |
+| Open Object Parameters | Double-click an object on the timeline, or press T |
+| Split at playhead | X or Split in the Edit menu (on selected objects, or the top visible object with no selection) |
 | Trim selected starts or ends to playhead | [ or ] |
 | Copy, cut, paste or duplicate | Ctrl+C, Ctrl+X, Ctrl+V or Ctrl+D |
 | Delete or ripple delete | Delete or Shift+Delete |
 | Group or ungroup | Ctrl+G or Ctrl+Shift+G |
 | Toggle independent editing of group members | L |
 | Undo or redo | Ctrl+Z or Ctrl+Shift+Z |
-| Cycle Protect, Insert and Overwrite | P or the mode button |
+| Cycle Protect, Insert and Overwrite | P or the Mode item in the Edit menu |
 | Scroll tracks | Wheel over the track headers or lanes, or Shift-drag empty space |
 | Pan through time | Shift+wheel, horizontal trackpad scroll or Shift-drag empty space |
 | Zoom or fit | +/− or Ctrl+wheel, 0 |

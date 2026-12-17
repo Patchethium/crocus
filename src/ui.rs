@@ -9,35 +9,6 @@ use rune::{
 use rune::{text_input, FileDialogOptions, ScrollSpec, TextEdit, Tx};
 use rune_kit_core::{format_timecode, glyphs, Kit, Timeline};
 
-fn command(s: &Editor, key: &'static str, name: &'static str, a: Action) -> El {
-    let enabled = s.available(a) && s.edit.pending.is_none();
-    let item = el()
-        .key(key)
-        .label(name)
-        .role("button")
-        .disabled(!enabled)
-        .focusable(enabled)
-        .h(29.)
-        .px(10.)
-        .radius(5.)
-        .center()
-        .fill(Color::srgb(if enabled { 0x30313e } else { 0x22232c }))
-        .child(label(
-            name,
-            12.,
-            500.,
-            if enabled { 0xf0effa } else { 0x818294 },
-        ));
-    if enabled {
-        item.hover(Color::srgb(0x47485c))
-            .on_press(move |s: &mut Editor, tx: &mut Tx| {
-                tx.instant();
-                s.command(a)
-            })
-    } else {
-        item
-    }
-}
 fn placement_review(s: &Editor, next: &crate::editing::Snapshot, w: f32, h: f32) -> El {
     let column = |after: bool| {
         let color = if after { 0x83ebc7 } else { 0xb0b2c2 };
@@ -176,7 +147,7 @@ fn menu_position(px: f32, py: f32, menu_w: f32, menu_h: f32, w: f32, h: f32) -> 
 fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
     use Action::*;
     const MENU_W: f32 = 240.;
-    const MENU_H: f32 = 504.;
+    const MENU_H: f32 = 586.;
     let (px, py) = s.context_menu.unwrap_or((8., 8.));
     let (x, y) = menu_position(px, py, MENU_W, MENU_H, w, h);
     let menu = col()
@@ -208,8 +179,15 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
             Duplicate,
         ))
         .child(menu_separator(228.))
+        .child(edit_menu_row(s, "split", "Split", "X", Split))
         .child(edit_menu_row(s, "delete", "Delete", "Del", Delete))
-        .child(edit_menu_row(s, "ripple", "Ripple", "Shift Del", Ripple))
+        .child(edit_menu_row(
+            s,
+            "ripple",
+            "Ripple delete",
+            "Shift Del",
+            Ripple,
+        ))
         .child(edit_menu_row(s, "group", "Group", "Ctrl G", Group))
         .child(edit_menu_row(
             s,
@@ -222,6 +200,17 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
         .child(edit_menu_row(s, "trim-start", "Trim start", "[", TrimStart))
         .child(edit_menu_row(s, "trim-end", "Trim end", "]", TrimEnd))
         .child(edit_menu_row(s, "marker", "Toggle marker", "M", Marker))
+        .child(edit_menu_row(
+            s,
+            "mode",
+            match s.edit.mode {
+                crate::editing::Mode::Protect => "Mode: Protect",
+                crate::editing::Mode::Insert => "Mode: Insert",
+                crate::editing::Mode::Overwrite => "Mode: Overwrite",
+            },
+            "P",
+            Mode,
+        ))
         .child(edit_menu_row(
             s,
             "link",
@@ -2030,13 +2019,6 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
             500.,
             0xbaa8ff,
         ))
-        .child(
-            button("layer", "Layer   T", Editor::toggle_inspector).fill(Color::srgb(
-                if s.inspector_open { 0x49406c } else { 0x2a2b34 },
-            )),
-        )
-        .child(command(s, "split", "Split   X", Action::Split))
-        .child(command(s, "mode", s.edit.mode.title(), Action::Mode))
         .child(button(
             "snap",
             if s.timeline.snap_config().enabled {
@@ -2109,6 +2091,7 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                     tx.instant();
                     s.pause();
                     s.project_menu = false;
+                    s.track_menu = None;
                     s.context_menu = Some((press.x, press.y));
                 })
                 .child(timeline)

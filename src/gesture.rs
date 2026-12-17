@@ -34,6 +34,7 @@ pub struct Gesture {
     handle: Option<(Handle, usize)>,
     additive: bool,
     on_click: Option<Selection>,
+    double_click: bool,
     pan: Option<(f64, f32)>,
 }
 impl Editor {
@@ -205,6 +206,7 @@ impl Editor {
                 anchor_y: d.start_y + self.timeline.scroll_y(),
                 initial: initial.clone(),
                 on_click: None,
+                double_click: d.clicks == 2 && hit.is_some() && !additive,
                 handle: None,
                 additive,
                 pan: None,
@@ -259,8 +261,12 @@ impl Editor {
         } else {
             self.edit.preview = None;
             if done {
+                let open = g.double_click;
                 if let Some(ids) = g.on_click.clone() {
                     self.select(ids);
+                }
+                if open {
+                    self.open_inspector();
                 }
             }
         }

@@ -356,8 +356,26 @@ fn roadmap_verify_transparent_logo_over_video_cut_and_photo_in_gap_survives_save
         },
     );
     rt.frame(0.);
-    rt.click("layer");
-    rt.frame(0.05);
+    assert!(rt.find("layer").is_none());
+    let [lane_left, lane_top, _, _] = rt.presented("edit-lanes").unwrap().0;
+    // Double-clicking empty lane space does not open the inspector.
+    let empty_x = lane_left + rt.state.timeline.frame_to_x(35.);
+    let upper_y = lane_top + 29.;
+    rt.pointer_down(empty_x, upper_y);
+    rt.pointer_up(empty_x, upper_y);
+    rt.frame(0.02);
+    rt.pointer_down(empty_x, upper_y);
+    rt.pointer_up(empty_x, upper_y);
+    rt.frame(0.04);
+    assert!(rt.find("inspector-panel").is_none());
+    // Double-clicking the logo clip on Track 2 opens the Object Parameters inspector.
+    let logo_x = lane_left + rt.state.timeline.frame_to_x(15.);
+    rt.pointer_down(logo_x, upper_y);
+    rt.pointer_up(logo_x, upper_y);
+    rt.frame(0.06);
+    rt.pointer_down(logo_x, upper_y);
+    rt.pointer_up(logo_x, upper_y);
+    rt.frame(0.08);
     assert!(rt.find("inspector-panel").is_some());
     assert!(rt.find("lock-aspect").is_some());
     assert!(rt.find("slider-width").is_some());
