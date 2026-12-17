@@ -77,6 +77,7 @@ fn save_and_reopen_preserves_document_uses_relative_paths_and_excludes_runtime_s
     );
     project.tracks[0].name = "Overlay".into();
     project.tracks[0].objects.push(Object {
+        keyframes: vec![],
         id: "clip-1".into(),
         group: Some("group-1".into()),
         start: 15,
@@ -187,6 +188,7 @@ fn validation_rejects_damaged_and_unsupported_project_files_with_actionable_erro
         },
     );
     sparse.tracks[1].objects.push(Object {
+        keyframes: vec![],
         id: "o1".into(),
         group: None,
         start: 0,
@@ -217,6 +219,7 @@ fn validation_rejects_damaged_and_unsupported_project_files_with_actionable_erro
 
     let mut bad = Project::default();
     bad.tracks[0].objects.push(Object {
+        keyframes: vec![],
         id: "o1".into(),
         group: None,
         start: 0,
@@ -242,6 +245,7 @@ fn validation_rejects_damaged_and_unsupported_project_files_with_actionable_erro
     );
     for id in ["o1", "o2"] {
         bad.tracks[0].objects.push(Object {
+            keyframes: vec![],
             id: id.into(),
             group: None,
             start: 5,

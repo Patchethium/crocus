@@ -462,18 +462,41 @@ impl Editor {
     }
     pub fn overlay(&self) -> Shape {
         let mut shape = Shape::new();
-        // Draw waveforms inside visible audio objects.
-        let mut wave_top = -self.timeline.scroll_y();
+        // Draw keyframes across the top edges of clips and waveforms inside audio clips.
+        let mut lane_top = -self.timeline.scroll_y();
         let fps = self.project.settings.fps();
         let wave_color = Color::srgb(0x2a1c08).alpha(0.65);
         for (track, lane) in self.project.tracks.iter().zip(self.timeline.tracks()) {
-            let y_mid = wave_top + lane.height * 0.5;
+            // Center each 5 by 8 diamond on the clip edge, four pixels below the lane top.
+            let top = lane_top;
+            let y_mid = top + lane.height * 0.5;
             let max_half_h = (lane.height - 16.0).max(4.0) * 0.44;
-            wave_top += lane.height;
-            if y_mid < -lane.height || y_mid > 260.0 {
+            lane_top += lane.height;
+            if y_mid < -lane.height
+                || y_mid > self.timeline.viewport().viewport_size[1] + lane.height
+            {
                 continue;
             }
             for o in &track.objects {
+                for k in &o.keyframes {
+                    if !(0..o.duration).contains(&k.frame) {
+                        continue;
+                    }
+                    let frame = o.start + k.frame;
+                    let x = self.timeline.frame_to_x(frame as f64);
+                    let color = Color::srgb(if frame == self.timeline.playhead() {
+                        0xffffff
+                    } else {
+                        0xe68a14
+                    });
+                    // Keep the outline inside the marker so its footprint stays 5 by 8.
+                    let y = top + 4.;
+                    let diamond =
+                        |w: f32, h: f32| vec![[x, y - h], [x + w, y], [x, y + h], [x - w, y]];
+                    shape = shape
+                        .fill(diamond(2.5, 4.), Color::srgb(0x432a14))
+                        .fill(diamond(1.9, 3.1), color);
+                }
                 let crate::project::ObjectKind::Audio(p) = &o.kind else {
                     continue;
                 };

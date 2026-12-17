@@ -144,6 +144,24 @@ do not download the movie. Release builds exclude the sample loader.
   drives playback using source presentation timestamps. The audio rate is
   stored for future audio support. See the [project schema](docs/PROJECT.md).
 
+### Transform keyframes
+
+1. Place the playhead inside a video, still image or PSD object. Right-click
+   that object and choose **Add keyframe**. An amber diamond on the top edge marks
+   the frame and turns white under the playhead.
+2. Move the playhead to another frame in the object. Drag the viewer handles
+   or change the transform in **Object Parameters**. Once animation starts,
+   edits automatically create or update a keyframe at the playhead.
+3. Scrub or play to see the result. Position, horizontal and vertical scale,
+   rotation and opacity change linearly. The first and last poses hold outside
+   the keyed interval. Fit/Fill and aspect lock change at the keyed frame.
+
+To remove a keyframe, place the playhead on its diamond, right-click the
+object and choose **Delete keyframe**. Removing the last keyframe keeps
+its pose as a static transform. Both commands support undo and redo and
+affect only the clicked object, even when clips are linked. Locked tracks
+and frames outside the object disable both commands.
+
 ### Timeline controls
 
 Right-click the timeline to open the **Edit** menu for commands and their

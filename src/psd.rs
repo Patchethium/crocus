@@ -560,6 +560,7 @@ mod tests {
             },
         );
         project.tracks[0].objects.push(Object {
+            keyframes: vec![],
             id: "psd-1".into(),
             group: None,
             start: 0,

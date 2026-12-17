@@ -12,6 +12,7 @@ fn probe(path: &Path) -> serde_json::Value {
 }
 fn object(id: &str, start: i64, duration: i64, kind: ObjectKind) -> Object {
     Object {
+        keyframes: vec![],
         id: id.into(),
         start,
         duration,
@@ -47,10 +48,7 @@ fn preview_rgb(editor: &mut Editor, frame: i64) -> Vec<u8> {
                 thread::sleep(Duration::from_millis(1));
             }
         }
-        images.push((
-            preview.last_frame.clone().unwrap(),
-            Transform::from_effects(&obj.effects),
-        ));
+        images.push((preview.last_frame.clone().unwrap(), obj.transform_at(frame)));
     }
     let layers: Vec<_> = images
         .iter()
@@ -161,6 +159,24 @@ fn acceptance_movie() {
             source: SourceId(3),
         },
     ));
+    let logo = &mut p.tracks[0].objects[0];
+    logo.set_keyframe(300, Transform::default());
+    logo.set_keyframe(
+        328,
+        Transform {
+            opacity: 0.,
+            ..Default::default()
+        },
+    );
+    let photo = &mut p.tracks[1].objects[3];
+    photo.set_keyframe(630, Transform::default());
+    photo.set_keyframe(
+        650,
+        Transform {
+            opacity: 0.,
+            ..Default::default()
+        },
+    );
     let mut music = object("music", 180, 720, ObjectKind::Audio(play(5)));
     AudioMix {
         fade_out: 1.,
@@ -209,12 +225,16 @@ fn acceptance_movie() {
         (270, [255, 127, 127]),
         (299, [255, 127, 127]),
         (300, [127, 127, 255]),
+        (314, [64, 64, 255]),
+        (328, [0, 0, 255]),
         (330, [0, 0, 255]),
         (449, [0, 0, 255]),
         (599, [0, 0, 255]),
         (600, [0, 0, 0]),
         (629, [0, 0, 0]),
         (630, [255, 255, 0]),
+        (640, [128, 128, 0]),
+        (650, [0, 0, 0]),
         (899, [255, 0, 0]),
     ] {
         let preview = preview_rgb(&mut editor, f);

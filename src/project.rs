@@ -149,6 +149,8 @@ impl Track {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Object {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframes: Vec<Keyframe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     pub id: String,
@@ -159,11 +161,81 @@ pub struct Object {
     #[serde(default)]
     pub effects: Vec<Effect>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Keyframe {
+    pub frame: i64,
+    pub transform: crate::Transform,
+}
+
 impl Object {
+    pub fn supports_animation(&self) -> bool {
+        matches!(
+            self.kind,
+            ObjectKind::Video(_) | ObjectKind::Image { .. } | ObjectKind::Psd { .. }
+        )
+    }
+
+    pub fn key_index(&self, at: i64) -> Result<usize, usize> {
+        self.keyframes
+            .binary_search_by_key(&(at - self.start), |k| k.frame)
+    }
+
+    pub fn transform_at(&self, at: i64) -> crate::Transform {
+        let keys = &self.keyframes;
+        if keys.is_empty() {
+            return crate::Transform::from_effects(&self.effects);
+        }
+        match self.key_index(at) {
+            Ok(i) => keys[i].transform,
+            Err(0) => keys[0].transform,
+            Err(i) if i == keys.len() => keys[i - 1].transform,
+            Err(i) => {
+                let (a, b) = (keys[i - 1], keys[i]);
+                let fraction = ((at - self.start) as i128 - a.frame as i128) as f64
+                    / (b.frame as i128 - a.frame as i128) as f64;
+                let mix = |x: f64, y: f64| x * (1.0 - fraction) + y * fraction;
+                let (x, y) = (a.transform, b.transform);
+                crate::Transform {
+                    x: mix(x.x, y.x),
+                    y: mix(x.y, y.y),
+                    scale_x: mix(x.scale_x, y.scale_x),
+                    scale_y: mix(x.scale_y, y.scale_y),
+                    rotation: mix(x.rotation, y.rotation),
+                    opacity: mix(x.opacity, y.opacity),
+                    ..x
+                }
+            }
+        }
+    }
+
+    pub fn set_keyframe(&mut self, at: i64, transform: crate::Transform) {
+        let key = Keyframe {
+            frame: at - self.start,
+            transform,
+        };
+        match self.key_index(at) {
+            Ok(i) => self.keyframes[i] = key,
+            Err(i) => self.keyframes.insert(i, key),
+        }
+    }
+
+    pub fn edit_transform(&mut self, at: i64, transform: crate::Transform) {
+        if self.keyframes.is_empty() {
+            transform.write_to_effects(&mut self.effects);
+        } else {
+            self.set_keyframe(at, transform);
+        }
+    }
+
     pub fn end(&self) -> i64 {
         self.start + self.duration
     }
     pub fn advance(&mut self, frames: i64, rate: (i32, i32)) {
+        // Keep off-clip keys so extending a trim can recover the original motion.
+        for key in &mut self.keyframes {
+            key.frame = key.frame.saturating_sub(frames);
+        }
         if let ObjectKind::Video(playback) | ObjectKind::Audio(playback) = &mut self.kind {
             playback.source_start = playback.time(frames, rate);
         }
@@ -377,6 +449,7 @@ mod tests {
             ObjectKind::Adjustment,
         ] {
             let object = Object {
+                keyframes: vec![],
                 group: None,
                 id: "o1".into(),
                 start: 0,

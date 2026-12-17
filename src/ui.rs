@@ -97,7 +97,22 @@ fn edit_menu_row(
     shortcut: &'static str,
     action: Action,
 ) -> El {
-    let enabled = s.available(action) && s.edit.pending.is_none();
+    command_row(
+        key,
+        title,
+        shortcut,
+        s.available(action) && s.edit.pending.is_none(),
+        move |s| s.command(action),
+    )
+}
+
+fn command_row(
+    key: &'static str,
+    title: &'static str,
+    shortcut: &'static str,
+    enabled: bool,
+    run: impl Fn(&mut Editor) + 'static,
+) -> El {
     let item = row()
         .key(key)
         .label(title)
@@ -127,7 +142,7 @@ fn edit_menu_row(
         item.hover(Color::srgb(0x3a3654))
             .on_press(move |s: &mut Editor, tx: &mut Tx| {
                 tx.instant();
-                s.command(action);
+                run(s);
             })
     } else {
         item
@@ -152,10 +167,11 @@ fn menu_position(px: f32, py: f32, menu_w: f32, menu_h: f32, w: f32, h: f32) -> 
 fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
     use Action::*;
     const MENU_W: f32 = 240.;
-    const MENU_H: f32 = 586.;
-    let (px, py) = s.context_menu.unwrap_or((8., 8.));
-    let (x, y) = menu_position(px, py, MENU_W, MENU_H, w, h);
-    let menu = col()
+    let (px, py, target) = s.context_menu.as_ref().unwrap();
+    let keys = target.as_ref().and_then(|id| s.keyframe_status(id));
+    let height = if keys.is_some() { 652. } else { 586. };
+    let (x, y) = menu_position(*px, *py, MENU_W, height, w, h);
+    let mut menu = col()
         .key("edit-menu")
         .label("Edit")
         .role("menu")
@@ -167,7 +183,26 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
         .radius(8.)
         .fill(Color::srgb(0x232430))
         .border(1., Color::srgb(0x44465a))
-        .on_press(|_: &mut Editor| {})
+        .on_press(|_: &mut Editor| {});
+    if let Some((editable, exists)) = keys {
+        menu = menu
+            .child(command_row(
+                "add-keyframe",
+                "Add keyframe",
+                "",
+                editable && !exists,
+                |s| s.change_keyframe(true),
+            ))
+            .child(command_row(
+                "delete-keyframe",
+                "Delete keyframe",
+                "",
+                editable && exists,
+                |s| s.change_keyframe(false),
+            ))
+            .child(menu_separator(228.));
+    }
+    let menu = menu
         .child(edit_menu_row(s, "undo", "Undo", "Ctrl Z", Undo))
         .child(edit_menu_row(s, "redo", "Redo", "Ctrl Shift Z", Redo))
         .child(edit_menu_row(s, "all", "Select all", "Ctrl A", All))
@@ -2525,12 +2560,25 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         })
         .child(
             el().size(w, timeline_h)
-                .on_secondary_press(|s: &mut Editor, press: PointerPress, tx: &mut Tx| {
+                .on_secondary_press(move |s: &mut Editor, press: PointerPress, tx: &mut Tx| {
                     tx.instant();
                     s.pause();
                     s.project_menu = false;
                     s.track_menu = None;
-                    s.context_menu = Some((press.x, press.y));
+                    let x = press.x - 190.;
+                    let y = press.y - (h - 30. - lanes_h);
+                    let target = if x >= 0. && y >= 0. {
+                        use rune_kit_core::TimelineHit::*;
+                        match s.timeline.hit_test(x, y) {
+                            ClipBody { clip_id, .. }
+                            | ClipTrimStart { clip_id, .. }
+                            | ClipTrimEnd { clip_id, .. } => Some(clip_id.as_str().to_owned()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    s.context_menu = Some((press.x, press.y, target));
                 })
                 .child(timeline)
                 .child(track_rows(s, w, lanes_h))

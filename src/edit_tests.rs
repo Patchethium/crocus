@@ -204,6 +204,125 @@ fn marquee_bin_drop_and_menu() {
     assert_eq!(rt.state.project.tracks[0].objects[1].start, 40);
 }
 #[test]
+fn object_menu_animates_only_the_clicked_layer_at_the_playhead() {
+    let mut s = pair();
+    s.timeline.set_playhead(6);
+    s.timeline.set_px_per_frame(12.);
+    s.timeline.set_scroll_frame(0.);
+    let mut rt = runtime(s);
+    let [x, y, ..] = rt.presented("edit-lanes").unwrap().0;
+    let click = |rt: &mut Runtime<Editor>, time| {
+        let x = x + 160.;
+        let y = y + crate::LANE_HEIGHT * 1.5;
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(time);
+    };
+    click(&mut rt, 0.02);
+    assert!(rt.find("add-keyframe").is_some());
+    rt.click("delete-keyframe");
+    rt.frame(0.03);
+    assert!(rt.find("edit-menu").is_some());
+    rt.click("add-keyframe");
+    rt.frame(0.04);
+    assert!(rt.state.project.tracks[0].objects[0].keyframes.is_empty());
+    assert_eq!(rt.state.project.tracks[1].objects[0].keyframes[0].frame, 2);
+    rt.update(|s, _| {
+        s.timeline.set_playhead(16);
+        s.mutate_layer_transform(true, |t, _| {
+            t.x = 100.;
+            t.opacity = 0.;
+        });
+        s.timeline.set_playhead(11);
+        let t = s.inspector_info().unwrap().2;
+        assert_eq!((t.x, t.opacity), (50., 0.5));
+    });
+    rt.frame(0.05);
+    click(&mut rt, 0.06);
+    rt.click("add-keyframe");
+    rt.frame(0.07);
+    assert_eq!(rt.state.project.tracks[1].objects[0].keyframes.len(), 3);
+    click(&mut rt, 0.08);
+    rt.click("delete-keyframe");
+    rt.frame(0.09);
+    assert_eq!(rt.state.project.tracks[1].objects[0].keyframes.len(), 2);
+    rt.update(|s, _| {
+        s.command(Undo);
+        assert_eq!(s.project.tracks[1].objects[0].keyframes.len(), 3);
+        s.command(Redo);
+        let o = &s.project.tracks[1].objects[0];
+        assert_eq!(o.keyframes.len(), 2);
+        let id = o.id.clone();
+        s.timeline.set_playhead(o.end());
+        assert_eq!(s.keyframe_status(&id), Some((false, false)));
+        s.timeline.set_playhead(6);
+        s.project.tracks[1].locked = true;
+        assert_eq!(s.keyframe_status(&id), Some((false, true)));
+        s.project.tracks[1].locked = false;
+        for at in [6, 16] {
+            s.timeline.set_playhead(at);
+            s.context_menu = Some((0., 0., Some(id.clone())));
+            s.change_keyframe(false);
+        }
+        let o = &s.project.tracks[1].objects[0];
+        assert!(o.keyframes.is_empty());
+        assert_eq!(o.transform_at(6).x, 100.);
+        assert_eq!(o.transform_at(16).opacity, 0.);
+    });
+}
+
+#[test]
+fn keyframe_timing_survives_trim_split_and_copy() {
+    let s = pair();
+    let mut o = s.project.tracks[1].objects[0].clone();
+    o.set_keyframe(
+        18,
+        crate::Transform {
+            x: 80.,
+            y: -20.,
+            scale_x: 3.,
+            scale_y: 2.,
+            rotation: 360.,
+            opacity: 0.,
+            ..Default::default()
+        },
+    );
+    o.set_keyframe(8, crate::Transform::default());
+    assert_eq!(o.transform_at(5), crate::Transform::default());
+    assert_eq!(o.transform_at(25).rotation, 360.);
+    let mid = o.transform_at(13);
+    assert_eq!(
+        (
+            mid.x,
+            mid.y,
+            mid.scale_x,
+            mid.scale_y,
+            mid.rotation,
+            mid.opacity
+        ),
+        (40., -10., 2., 1.5, 180., 0.5)
+    );
+    let rate = s.project.settings.rate;
+    let mut right = o.split(13, "right".into(), rate);
+    assert_eq!(right.transform_at(13), mid);
+    assert_eq!(o.transform_at(12).x, 32.);
+    right.advance(2, rate);
+    right.start += 2;
+    right.duration -= 2;
+    assert_eq!(right.transform_at(15).x, 56.);
+    let mut copy = right.clone();
+    copy.start += 30;
+    assert_eq!(copy.transform_at(45), right.transform_at(15));
+    copy.set_keyframe(45, crate::Transform::default());
+    assert_eq!(right.keyframes.len(), 2);
+    let mut p = s.project.clone();
+    p.tracks[1].objects[0].keyframes = vec![right.keyframes[0]; 2];
+    assert!(crate::storage::validate_project(&p)
+        .unwrap_err()
+        .contains("keyframes"));
+}
+
+#[test]
 fn timeline_context_menu_is_available_from_right_click_and_closes_on_escape() {
     let mut s = pair();
     s.command(Clear);

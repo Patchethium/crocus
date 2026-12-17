@@ -177,11 +177,11 @@ struct Editor {
     still_duration: f64,
     still_field: TextEdit,
     project_menu: bool,
-    context_menu: Option<(f32, f32)>,
+    context_menu: Option<(f32, f32, Option<String>)>,
     track_menu: Option<(f32, f32)>,
     inspector_open: bool,
     inspector_tab: InspectorTab,
-    inspector_target: Option<String>,
+    inspector_target: Option<(String, Transform)>,
     inspector_fields: [TextEdit; 6],
     param_drag: Option<ParamDrag>,
     viewer_drag: Option<ViewerDrag>,
@@ -1052,7 +1052,7 @@ impl Editor {
         let needs_composite = visible.len() > 1
             || visible.iter().any(|(_, o)| {
                 matches!(o.kind, ObjectKind::Image { .. } | ObjectKind::Psd { .. })
-                    || !Transform::from_effects(&o.effects).is_default()
+                    || !o.transform_at(playhead).is_default()
                     || !LayerStyle::from_effects(&o.effects).is_default()
             });
         if !needs_composite {
@@ -1076,7 +1076,7 @@ impl Editor {
                 } => (*source, Some((*psd_toolkit_rules, layer_overrides.clone()))),
                 _ => continue,
             };
-            let transform = Transform::from_effects(&obj.effects);
+            let transform = obj.transform_at(playhead);
             let style = LayerStyle::from_effects(&obj.effects);
             let Some(preview) = self.previews.get(&src_id) else {
                 continue;
@@ -1169,7 +1169,7 @@ impl Editor {
             .find(|o| o.id == id)?;
         let (sw, sh) = self.object_source_size(obj);
         let (cw, ch) = (self.project.settings.width, self.project.settings.height);
-        let t = Transform::from_effects(&obj.effects);
+        let t = obj.transform_at(self.timeline.playhead());
         let base = compositor::base_size(sw, sh, cw, ch, t.fit);
         let pixel = t.pixel_size(sw, sh, cw, ch);
         let name = match &obj.kind {
@@ -1183,7 +1183,7 @@ impl Editor {
     }
     fn sync_inspector_fields(&mut self) {
         if let Some((id, _, t, _, (pw, ph))) = self.inspector_info() {
-            self.inspector_target = Some(id);
+            self.inspector_target = Some((id, t));
             self.inspector_fields = t.fields(pw, ph);
         } else {
             self.inspector_target = None;
@@ -1242,6 +1242,15 @@ impl Editor {
             self.open_inspector();
         }
     }
+    fn can_edit_transform(&self, id: &str) -> bool {
+        let at = self.timeline.playhead();
+        self.project.tracks.iter().any(|track| {
+            !track.locked
+                && track.objects.iter().any(|o| {
+                    o.id == id && (o.keyframes.is_empty() || (o.start..o.end()).contains(&at))
+                })
+        })
+    }
     fn mutate_layer_transform(
         &mut self,
         record_undo: bool,
@@ -1250,6 +1259,9 @@ impl Editor {
         let Some((target_id, _, mut t, base, _)) = self.inspector_info() else {
             return;
         };
+        if !self.can_edit_transform(&target_id) {
+            return;
+        }
         let before = record_undo.then(|| self.snapshot());
         f(&mut t, base);
         if let Some(obj) = self
@@ -1259,7 +1271,7 @@ impl Editor {
             .flat_map(|tr| &mut tr.objects)
             .find(|o| o.id == target_id)
         {
-            t.write_to_effects(&mut obj.effects);
+            obj.edit_transform(self.timeline.playhead(), t);
         }
         self.composite_key = None;
         self.edited = true;
@@ -1441,11 +1453,23 @@ impl Editor {
         }
         let w_changed = (w - cur_w.round()).abs() > 0.5;
         let h_changed = (h - cur_h.round()).abs() > 0.5;
+        // Preserve interpolated precision in fields the user did not edit.
+        let displayed = cur_t.fields(cur_w, cur_h);
+        let changed =
+            std::array::from_fn::<_, 6, _>(|i| displayed[i].text != self.inspector_fields[i].text);
         self.mutate_layer_transform(true, |t, _| {
-            t.x = x;
-            t.y = y;
-            t.rotation = rot;
-            t.opacity = op_pct / 100.0;
+            if changed[2] {
+                t.x = x;
+            }
+            if changed[3] {
+                t.y = y;
+            }
+            if changed[4] {
+                t.rotation = rot;
+            }
+            if changed[5] {
+                t.opacity = op_pct / 100.0;
+            }
             if t.lock_aspect {
                 if w_changed {
                     t.set_pixel_width(w, bw);
@@ -1456,8 +1480,12 @@ impl Editor {
                     t.scale_y = cur_t.scale_y;
                 }
             } else {
-                t.set_pixel_width(w, bw);
-                t.set_pixel_height(h, bh);
+                if w_changed {
+                    t.set_pixel_width(w, bw);
+                }
+                if h_changed {
+                    t.set_pixel_height(h, bh);
+                }
             }
         });
         self.notice.clear();
@@ -1466,6 +1494,9 @@ impl Editor {
         let Some((target_id, ..)) = self.inspector_info() else {
             return;
         };
+        if !self.can_edit_transform(&target_id) {
+            return;
+        }
         let before = self.snapshot();
         if let Some(obj) = self
             .project
@@ -1474,7 +1505,7 @@ impl Editor {
             .flat_map(|tr| &mut tr.objects)
             .find(|o| o.id == target_id)
         {
-            Transform::default().write_to_effects(&mut obj.effects);
+            obj.edit_transform(self.timeline.playhead(), Transform::default());
             LayerStyle::default().write_to_effects(&mut obj.effects);
         }
         self.composite_key = None;
@@ -2073,7 +2104,7 @@ fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
             s.last_autosave = now;
         }
     }
-    if s.inspector_open && s.active_inspector_id() != s.inspector_target {
+    if s.inspector_open && s.inspector_info().map(|(id, _, t, ..)| (id, t)) != s.inspector_target {
         s.sync_inspector_fields();
         changed = true;
     }

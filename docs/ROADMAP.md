@@ -156,7 +156,9 @@ an intentional gap and an audio fade. Save, quit, reopen and export.
 
 ## Later work
 
-- [ ] Keyframes, effects, transitions, speed changes and additional blend modes.
+- [x] Transform keyframes for video, image and PSD objects with linear interpolation, timeline indicators and matching preview and export.
+- [x] Additional blend modes, shape masks and clipping masks.
+- [ ] Additional effects, transitions and speed controls.
 - [ ] Text objects, fonts, subtitles and automatic subtitle generation.
 - [x] Layered PSD import (`ObjectKind::Psd`), independent layer-tree inspector and toggleable PSDToolKit naming rules (`!` forced on, `*` mutually exclusive groups).
 - [ ] Unpack `ObjectKind::Psd` into a nested sequence (once nested sequences land) and add scripted layer manipulation.

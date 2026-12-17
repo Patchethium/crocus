@@ -123,6 +123,7 @@ fn mixing_volume_pan_mute_solo_fades_silence_in_gaps_and_clipping() {
 
     // Track 0 (upper): [0, 30) (0.0s .. 1.0s)
     project.tracks[0].objects.push(Object {
+        keyframes: vec![],
         id: "a1".into(),
         group: None,
         start: 0,
@@ -137,6 +138,7 @@ fn mixing_volume_pan_mute_solo_fades_silence_in_gaps_and_clipping() {
     });
     // Track 1 (base): overlapping [0, 30) -> sum = 1.4 -> clips!
     project.tracks[1].objects.push(Object {
+        keyframes: vec![],
         id: "a2".into(),
         group: None,
         start: 0,

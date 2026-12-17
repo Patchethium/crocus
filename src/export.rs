@@ -288,7 +288,7 @@ impl Sources {
         let visible = p.visible_layers(frame);
         if visible.len() == 1 {
             let obj = visible[0].1;
-            let transform = Transform::from_effects(&obj.effects);
+            let transform = obj.transform_at(frame);
             let style = LayerStyle::from_effects(&obj.effects);
             match &obj.kind {
                 ObjectKind::Video(v) => {
@@ -430,7 +430,7 @@ impl Sources {
             };
             frames.push((
                 item,
-                Transform::from_effects(&obj.effects),
+                obj.transform_at(frame),
                 LayerStyle::from_effects(&obj.effects),
             ));
         }

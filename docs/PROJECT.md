@@ -131,22 +131,44 @@ then project effects on the final composition or mix. Each effect has an ID
 local to its owner, a namespaced type, an enabled flag and a JSON parameter
 map. Copying an object gives the copy independent parameter values.
 
-Parameters can preserve literal values or future animation data. For example,
-an object-local fade could use the following representation. The evaluator and
-keyframe editing rules are still to be designed.
+A static transform can use a uniform scale or independent axis scales.
 
 ```json
 {
-  "id": "fade",
-  "type": "crocus.opacity",
+  "id": "transform",
+  "type": "crocus.transform",
   "enabled": true,
-  "params": {
-    "opacity": {
-      "keyframes": [
-        { "frame": 0, "value": 0 },
-        { "frame": 30, "value": 1, "easing": "linear" }
-      ]
-    }
-  }
+  "params": { "x": 100, "y": 80, "scale": 0.5, "rotation": 0, "opacity": 1 }
 }
 ```
+
+## Transform animation
+
+Video, image and PSD objects may include a `keyframes` array. An absent or
+empty array uses the static effects above. Each entry captures the full
+transform at a signed frame offset from the object start. For example,
+the following array moves an object 120 pixels and fades it out in 30 frames.
+
+```json
+[
+  { "frame": 0, "transform": {
+    "x": 0, "y": 0, "scaleX": 1, "scaleY": 1, "lockAspect": true,
+    "rotation": 0, "opacity": 1, "fit": "fit"
+  }},
+  { "frame": 30, "transform": {
+    "x": 120, "y": 0, "scaleX": 1, "scaleY": 1, "lockAspect": true,
+    "rotation": 0, "opacity": 0, "fit": "fit"
+  }}
+]
+```
+
+Frames must increase strictly. Scale values are nonnegative and opacity
+ranges from 0 to 1. The inspector, preview and export interpolate numeric
+values linearly, including rotation in degrees without wrapping. Fit mode
+and aspect lock hold until the next key. Outside the keyed interval the
+closest pose holds. Layer blend and mask settings remain static.
+
+Moves and copies preserve local offsets. A left trim subtracts the trim
+length from each offset. A split applies the same adjustment to the right
+copy. Both halves keep out-of-range keys to preserve interpolation across
+the cut and restore motion when a trim is extended.

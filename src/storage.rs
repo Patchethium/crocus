@@ -138,6 +138,19 @@ pub fn validate_project(project: &Project) -> Result<(), String> {
                     obj.id, obj.start, obj.duration
                 ));
             }
+            if !obj.keyframes.is_empty()
+                && (!obj.supports_animation()
+                    || obj.keyframes.windows(2).any(|w| w[0].frame >= w[1].frame)
+                    || obj.keyframes.iter().any(|k| {
+                        let t = k.transform;
+                        t.scale_x < 0. || t.scale_y < 0. || !(0.0..=1.0).contains(&t.opacity)
+                    }))
+            {
+                return Err(format!(
+                    "Invalid transform keyframes on object \"{}\".",
+                    obj.id
+                ));
+            }
             if obj.start < prev_end {
                 return Err(format!(
                     "Track \"{}\" has overlapping objects around frame {}.",

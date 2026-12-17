@@ -239,6 +239,55 @@ impl Editor {
         self.edit.gesture = None;
         self.notice.clear();
     }
+    // Keyframes target only the clicked object, even in a linked selection.
+    pub fn keyframe_status(&self, id: &str) -> Option<(bool, bool)> {
+        let at = self.timeline.playhead();
+        self.project.tracks.iter().find_map(|track| {
+            let o = track
+                .objects
+                .iter()
+                .find(|o| o.id == id && o.supports_animation())?;
+            let editable = !track.locked
+                && self.edit.pending.is_none()
+                && self.edit.gesture.is_none()
+                && self.monitor.is_none()
+                && (o.start..o.end()).contains(&at);
+            Some((editable, o.key_index(at).is_ok()))
+        })
+    }
+
+    pub fn change_keyframe(&mut self, add: bool) {
+        let Some((_, _, Some(id))) = self.context_menu.take() else {
+            return;
+        };
+        if self.keyframe_status(&id) != Some((true, !add)) {
+            return;
+        }
+        let before = self.snapshot();
+        let at = before.at;
+        let o = self
+            .project
+            .tracks
+            .iter_mut()
+            .flat_map(|t| &mut t.objects)
+            .find(|o| o.id == id)
+            .unwrap();
+        let pose = o.transform_at(at);
+        if add {
+            o.set_keyframe(at, pose);
+        } else if let Ok(i) = o.key_index(at) {
+            o.keyframes.remove(i);
+            if o.keyframes.is_empty() {
+                pose.write_to_effects(&mut o.effects);
+            }
+        }
+        self.select([id].into());
+        self.remember(before);
+        self.edited = true;
+        self.notice.clear();
+        self.sync_inspector_fields();
+    }
+
     pub fn available(&self, action: Action) -> bool {
         use Action::*;
         let n = self.timeline.selected_clips().len();
@@ -547,6 +596,7 @@ impl Editor {
                 ObjectKind::Image { source: id }
             };
             return Object {
+                keyframes: vec![],
                 id: format!("clip-{}", self.id()),
                 group: None,
                 start,
@@ -570,6 +620,7 @@ impl Editor {
             ObjectKind::Video(playback)
         };
         Object {
+            keyframes: vec![],
             id: format!("clip-{}", self.id()),
             group: None,
             start,

@@ -2,6 +2,6 @@
   {"t":0.02,"type":"tap","key":"sequence:ruler"},
   {"t":0.10,"type":"key","name":"x"},
   {"t":0.18,"type":"drag","x":780,"y":630,"dx":32,"dy":-36,"dur":0.1},
-  {"t":0.34,"type":"tap","x":545,"y":597},
+  {"t":0.34,"type":"tap","x":545,"y":555},
   {"t":0.42,"type":"key","name":"Right"}
 ]

@@ -119,7 +119,9 @@ commands in sync with the pinned Rune revision and its required dx version.
   Poll drives edge scrolling and follows playback. Anchor drags in project
   frames and track coordinates. Double-click a track name to rename it inline.
   Enter or blur commits one edit and Escape cancels. Right-click the timeline
-  for the Edit menu and a track header for the Tracks menu. See the
+  for the Edit menu and a track header for the Tracks menu. Object keyframe
+  commands use the clicked clip ID and the timeline playhead. Use
+  `Object::transform_at` for the inspector, preview and export. See the
   [controls](README.md#timeline-controls) for
   commands, placement modes and grouping. Keep toolbar actions and shortcuts
   on the same command path. Confirm affected ranges before applying changes.
