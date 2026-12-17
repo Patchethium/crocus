@@ -730,12 +730,12 @@ fn blend_modes_masks_and_clipping_masks() {
         },
         ..Default::default()
     };
-    let masked = compositor::composite_styled(16, 16, &[(&white, t, rect_style)]);
+    let masked = compositor::composite_styled(16, 16, &[(&white, t, rect_style.clone())]);
     assert_eq!(px(&masked, 16, 8, 8), [255, 255, 255, 255]);
     assert_eq!(px(&masked, 16, 1, 1), [0, 0, 0, 255]);
 
     // Inverted ellipse mask: center is hidden, corners remain white.
-    let mut inv_style = rect_style;
+    let mut inv_style = rect_style.clone();
     inv_style.mask.shape = MaskShape::Ellipse;
     inv_style.mask.invert = true;
     let inv = compositor::composite_styled(16, 16, &[(&white, t, inv_style)]);
@@ -783,6 +783,7 @@ fn blend_modes_masks_and_clipping_masks() {
     // LayerStyle round-trips cleanly through object effects.
     let mut effects = Vec::new();
     let sample = LayerStyle {
+        visual: Default::default(),
         blend: BlendMode::Overlay,
         clip_to_below: true,
         mask: Mask {
@@ -814,5 +815,106 @@ fn psd_thumbnail_shows_transparency_even_for_empty_layers() {
         assert!(pixels
             .chunks_exact(4)
             .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255));
+    }
+}
+
+#[test]
+fn ffmpeg_cube_survives_project_round_trip_and_gpu_sampling() {
+    use crate::{
+        compositor::LayerStyle,
+        project::Effect,
+        visual::{Cube, LUT},
+    };
+    let dir = TempDir::new("lut");
+    let path = dir.path().join("artist's look.cube");
+    // Swap red and blue. Red changes fastest in the source lattice.
+    fs::write(
+        &path,
+        "LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n",
+    )
+    .unwrap();
+    let cube = Cube::load(&path).unwrap();
+    assert!(cube.valid());
+    fs::write(&path, "invalid").unwrap();
+    assert!(Cube::load(&path).is_err());
+    let effect = Effect {
+        id: "test".into(),
+        kind: LUT.into(),
+        enabled: true,
+        cube: Some(cube),
+        params: std::collections::BTreeMap::from([("look".into(), "Custom".into())]),
+    };
+    let mut saved: Effect = serde_json::from_str(&serde_json::to_string(&effect).unwrap()).unwrap();
+    assert_eq!(effect, saved);
+    let frame = ImageFrame::new(4, 4, [32, 93, 210, 255].repeat(16));
+    let render = |e: &Effect| {
+        let style = LayerStyle::from_effects(std::slice::from_ref(e));
+        let pixels = compositor::composite_styled(4, 4, &[(&frame, Transform::default(), style)]);
+        px(&pixels, 4, 1, 1)
+    };
+    for (amount, expected) in [
+        (100, [210, 93, 32, 255]),
+        (50, [121, 93, 121, 255]),
+        (0, [32, 93, 210, 255]),
+    ] {
+        saved.params.insert("strength".into(), amount.into());
+        let actual = render(&saved);
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "{actual:?}"
+        );
+    }
+}
+
+#[test]
+fn grade_warp_and_lut_use_the_same_layer_pass() {
+    use crate::{
+        compositor::LayerStyle,
+        project::Effect,
+        visual::{COLOR, LUT, WARP},
+    };
+    let effect = |kind: &str, key: &str, v: serde_json::Value| Effect {
+        id: kind.into(),
+        kind: kind.into(),
+        enabled: true,
+        cube: None,
+        params: std::collections::BTreeMap::from([(key.to_owned(), v)]),
+    };
+    let hue = effect(COLOR, "hue", 120.into());
+    let mono = effect(LUT, "look", "Mono".into());
+    let gradient = ImageFrame::new(
+        32,
+        32,
+        (0..32 * 32)
+            .flat_map(|i| [0, 0, (i % 32 * 8) as u8, 255])
+            .collect(),
+    );
+    let render = |effects: &[Effect]| {
+        compositor::composite_styled(
+            32,
+            32,
+            &[(
+                &gradient,
+                Transform::default(),
+                LayerStyle::from_effects(effects),
+            )],
+        )
+    };
+    let green = px(&render(std::slice::from_ref(&hue)), 32, 24, 12);
+    assert!(green[1] > 190 && green[0] < 2 && green[2] < 2, "{green:?}");
+    let first = px(&render(&[hue.clone(), mono.clone()]), 32, 24, 12);
+    let second = px(&render(&[mono, hue]), 32, 24, 12);
+    assert!(first[0] > second[0] + 60);
+    let base = render(&[]);
+    for key in ["twist", "bulge"] {
+        let mut warp = effect(WARP, key, 90.into());
+        let output = render(std::slice::from_ref(&warp));
+        assert_ne!(px(&base, 32, 19, 12), px(&output, 32, 19, 12), "{key}");
+        assert_eq!(px(&base, 32, 0, 0), px(&output, 32, 0, 0));
+        warp.enabled = false;
+        assert_eq!(base, render(&[warp]));
     }
 }

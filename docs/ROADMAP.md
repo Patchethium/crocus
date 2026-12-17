@@ -159,6 +159,7 @@ an intentional gap and an audio fade. Save, quit, reopen and export.
 - [x] Transform keyframes for video, image and PSD objects with timeline indicators and matching preview and export.
 - [x] Per-segment easing with editable cubic Bézier curves, overshoot, spring and bounce.
 - [x] Additional blend modes, shape masks and clipping masks.
+- [x] Per-object color adjustment, 3D LUT presets and FFmpeg .cube import, twist and radial deformation.
 - [ ] Additional effects, transitions and speed controls.
 - [ ] Text objects, fonts, subtitles and automatic subtitle generation.
 - [x] Layered PSD import (`ObjectKind::Psd`), independent layer-tree inspector and toggleable PSDToolKit naming rules (`!` forced on, `*` mutually exclusive groups).

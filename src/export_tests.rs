@@ -222,6 +222,38 @@ fn acceptance_movie() {
     shot.render(&full, Default::default()).unwrap();
     editor.project.tracks[1].hidden = false;
     let original = fs::read(&full).unwrap();
+    // A single untransformed video normally bypasses compositing. Check that
+    // color and LUT processing still reach both the editor and the encoder.
+    let mut graded = editor.export_snapshot(editor.export_form.parse(&p).unwrap());
+    let clip = &mut graded.project.tracks[1].objects[1];
+    clip.add_effect(visual::COLOR)
+        .params
+        .insert("hue".into(), 120.into());
+    clip.add_effect(visual::LUT)
+        .params
+        .insert("look".into(), "Mono".into());
+    graded.options.first = 150;
+    graded.options.last = 155;
+    graded.options.audio = false;
+    let graded_file = dir.0.join("graded.mp4");
+    graded.render(&graded_file, Default::default()).unwrap();
+    let mut decoded = video::Video::open(&graded_file).unwrap();
+    editor.project.tracks[1].objects[1].effects =
+        graded.project.tracks[1].objects[1].effects.clone();
+    editor.timeline.set_playhead(150);
+    preview_rgb(&mut editor, 150);
+    editor.update_composite();
+    assert!(editor.composite_active);
+    let layer = &editor.composite_layers[0];
+    let pixel = compositor::composite_styled(
+        64,
+        48,
+        &[(&layer.frame, layer.transform, layer.style.clone())],
+    );
+    let encoded = decoded.seek(0).unwrap();
+    assert!((175..=190).contains(&pixel[0]));
+    assert!(encoded.rgb[..3].iter().all(|&v| v.abs_diff(pixel[0]) < 8));
+    editor.project.tracks[1].objects[1].effects.clear();
     let range = dir.0.join("range.mp4");
     shot.options.first = 150;
     shot.options.last = 450;
@@ -403,7 +435,7 @@ fn blink_export_holds_poses_across_split_reload_and_random_seeks() {
         poses: [Some("Red".into()), None, None, None, Some("Green".into())],
         ..Default::default()
     }
-    .write(clip.add_animation(project::BLINK));
+    .write(clip.add_effect(project::BLINK));
     let right = clip.split(42, "b".into(), p.settings.rate);
     p.tracks[0].objects = vec![clip, right];
     let p: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();

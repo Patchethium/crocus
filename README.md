@@ -151,12 +151,35 @@ has its own disclosure arrow. Expand several sections together and scroll to
 compare their settings. **Transform** is built in. PSD clips also include
 **Layers**, initially expanded so you can see the isolated preview.
 
-Choose **+** (Add effect) to append **Easing** or, on layered PSD clips, **Blink**.
+Choose **+** (Add effect) to append **Color adjustment**, **LUT**, **Warp**
+or **Easing**. Layered PSD clips also support **Blink**.
 The new section opens with the other sections collapsed. The stack lists
 optional effects in insertion order, once each. Right-clicking the clip also
-offers shortcuts to add or reopen them. Use **On** or **Off** to bypass an
+offers shortcuts for Easing and Blink. Use **On** or **Off** to bypass an
 effect while retaining its settings. Click **×** on an effect to remove it.
 These edits support undo and redo. Folding a section only changes the view.
+
+### Color and warp effects
+
+- **Color adjustment** rotates hue and adjusts saturation, brightness and
+  contrast. Drag a slider to see the result. Each drag is one undo step.
+- **LUT** starts with the Warm look. Choose Cool or Mono, or use **Import
+  .cube** to load a 3D LUT. **Strength** blends between the original and
+  mapped colors. Switching presets keeps the custom table in the selector.
+  Resetting LUT restores Warm at full strength and clears the imported table.
+- **Warp** twists the image around a movable center. Positive **Bulge / pinch**
+  expands the center and negative values contract it. At 100%, the radius
+  covers half the shorter source dimension.
+
+Color adjustment and LUT run in the order you add them. Warp changes the
+sample position before color processing. The effects apply to the entire
+clip and leave the source file unchanged.
+
+Import uses [FFmpeg lut3d](https://ffmpeg.org/ffmpeg-filters.html#lut3d)
+on a worker to sample a 33 × 33 × 33 RGB grid. The project embeds the
+8-bit table, so reopening and exporting do not require the original file.
+Preview and export use the same trilinear GPU lookup. Fine gradients and
+sharp transitions may differ from applying the full LUT directly in FFmpeg.
 
 ### PSD layer visibility
 

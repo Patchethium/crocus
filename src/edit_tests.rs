@@ -1342,7 +1342,7 @@ fn rebound_presets_and_vertical_handle_limits() {
 
 #[test]
 fn easing_effect_bypass_and_removal_keep_transform_poses() {
-    use crate::{easing::Easing, project::EASING, AnimationEdit};
+    use crate::{easing::Easing, project::EASING, EffectEdit};
     let mut s = pair();
     let obj = &mut s.project.tracks[0].objects[0];
     let id = obj.id.clone();
@@ -1357,19 +1357,79 @@ fn easing_effect_bypass_and_removal_keep_transform_poses() {
     s.select([id].into());
     s.timeline.set_playhead(10);
     s.open_inspector();
-    s.edit_animation(EASING, AnimationEdit::Add);
+    s.edit_effect(EASING, EffectEdit::Add);
     s.set_easing(Easing::IN);
     let eased = s.project.tracks[0].objects[0].transform_at(10);
     assert!(eased.x < 50.);
-    s.edit_animation(EASING, AnimationEdit::Toggle);
+    s.edit_effect(EASING, EffectEdit::Toggle);
     assert_eq!(s.project.tracks[0].objects[0].transform_at(10).x, 50.);
-    s.edit_animation(EASING, AnimationEdit::Toggle);
+    s.edit_effect(EASING, EffectEdit::Toggle);
     assert_eq!(s.project.tracks[0].objects[0].transform_at(10), eased);
-    s.edit_animation(EASING, AnimationEdit::Remove);
+    s.edit_effect(EASING, EffectEdit::Remove);
     let obj = &s.project.tracks[0].objects[0];
     assert_eq!(obj.keyframes.len(), 2);
     assert_eq!(obj.transform_at(10).x, 50.);
     assert!(!obj.has_curves());
     s.command(crate::editing::Action::Undo);
     assert_eq!(s.project.tracks[0].objects[0].transform_at(10), eased);
+}
+
+#[test]
+fn ordinary_effects_add_drag_undo_and_bypass() {
+    use crate::visual::{COLOR, LUT, WARP};
+    let mut s = pair();
+    let id = s.project.tracks[0].objects[0].id.clone();
+    s.select([id].into());
+    s.open_inspector();
+    let mut rt = runtime(s);
+    rt.click("add-effect-trigger");
+    rt.frame(0.01);
+    assert!(rt.find("add-effect-option-blink").is_none());
+    for key in ["color", "lut", "warp"] {
+        assert!(rt.find(&format!("add-effect-option-{key}")).is_some());
+    }
+    rt.click("add-effect-option-color");
+    rt.frame(0.02);
+    let before = rt.state.project.clone();
+    let [x, y, w, ..] = rt.presented("hue").unwrap().0;
+    rt.pointer_down(x + 10., y + 8.);
+    rt.pointer_move(x + w * 0.75, y + 8.);
+    rt.pointer_up(x + w * 0.75, y + 8.);
+    rt.frame(0.03);
+    assert_eq!(
+        rt.state.inspector_layer_style().visual.color.unwrap()[0],
+        std::f32::consts::FRAC_PI_2
+    );
+    rt.state.command(Undo);
+    assert_eq!(rt.state.project, before);
+    rt.state.command(Redo);
+    rt.frame(0.04);
+    rt.click("color-toggle");
+    rt.frame(0.05);
+    assert!(rt.state.inspector_layer_style().visual.color.is_none());
+    rt.click("add-effect-trigger");
+    rt.frame(0.06);
+    rt.click("add-effect-option-lut");
+    rt.frame(0.07);
+    rt.click("lut-look-trigger");
+    rt.frame(0.08);
+    rt.click("lut-look-option-Mono");
+    rt.frame(0.09);
+    assert_eq!(
+        rt.state.inspector_layer_style().visual.lut.unwrap().name,
+        "Mono"
+    );
+    rt.click("add-effect-trigger");
+    rt.frame(0.10);
+    rt.click("add-effect-option-warp");
+    rt.frame(0.11);
+    assert!(rt.find("twist").is_some());
+    let obj = &rt.state.project.tracks[0].objects[0];
+    assert_eq!(
+        obj.effects
+            .iter()
+            .map(|e| e.kind.as_str())
+            .collect::<Vec<_>>(),
+        [COLOR, LUT, WARP]
+    );
 }

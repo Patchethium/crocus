@@ -174,7 +174,13 @@ pub fn validate_project(project: &Project) -> Result<(), String> {
                     obj.id, obj.start, obj.duration
                 ));
             }
-            for kind in [BLINK, EASING] {
+            for kind in [
+                BLINK,
+                EASING,
+                crate::visual::COLOR,
+                crate::visual::LUT,
+                crate::visual::WARP,
+            ] {
                 let mut matching = obj.effects.iter().filter(|e| e.kind == kind);
                 if matching.next().is_none() {
                     continue;
@@ -261,6 +267,35 @@ pub fn validate_project(project: &Project) -> Result<(), String> {
 fn validate_effects(owner: &str, effects: &[crate::project::Effect]) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     for effect in effects {
+        if effect.kind == crate::visual::LUT {
+            if let Some(look) = effect.params.get("look") {
+                let valid = match look.as_str() {
+                    Some("Custom") => effect.cube.is_some(),
+                    Some(name) => crate::visual::LOOKS.contains(&name),
+                    None => false,
+                };
+                if !valid {
+                    return Err(format!("Unknown or missing LUT on {owner}."));
+                }
+            }
+        }
+        for p in crate::visual::controls(&effect.kind) {
+            if let Some(value) = effect.params.get(p.key) {
+                if !value
+                    .as_i64()
+                    .is_some_and(|v| (i64::from(p.min)..=i64::from(p.max)).contains(&v))
+                {
+                    return Err(format!("Invalid {} on {owner}.", p.title));
+                }
+            }
+        }
+        if effect
+            .cube
+            .as_ref()
+            .is_some_and(|cube| effect.kind != crate::visual::LUT || !cube.valid())
+        {
+            return Err(format!("Invalid 3D LUT on {owner}."));
+        }
         if effect.id.trim().is_empty() {
             return Err(format!("Effect on {owner} has an empty ID."));
         }

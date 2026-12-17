@@ -272,6 +272,7 @@ impl AudioMix {
             existing.params = params;
         } else {
             effects.push(Effect {
+                cube: None,
                 id: "audio".into(),
                 kind: AUDIO_EFFECT.into(),
                 enabled: true,

@@ -83,6 +83,7 @@ commands in sync with the pinned Rune revision and its required dx version.
 | [src/storage.rs](src/storage.rs) | `.crocus` file validation, migration hook, relative paths, atomic saves and crash recovery |
 | [src/storage_tests.rs](src/storage_tests.rs) | Persistence, validation, atomic failure, autosave recovery, unsaved prompt and relink tests |
 | [src/compositor.rs](src/compositor.rs) | PNG/JPEG decoding with alpha, transform/opacity effects and shared multi-layer compositing |
+| [src/visual.rs](src/visual.rs) | Object effect parameters, FFmpeg LUT import, shared GPU uniform values and look presets |
 | [src/compositor_tests.rs](src/compositor_tests.rs) | Image decoding, compositing, transform/fit/fill, still stretching and save/reopen tests |
 | [src/audio.rs](src/audio.rs) | WAV/MP3/AAC & embedded audio decode/resample, waveform peaks, shared multi-track mixer and `AudioOutput` playback |
 | [src/audio_tests.rs](src/audio_tests.rs) | Audio decode/resample, mixing, fades, mute/solo, clipping, A/V sync and save/reopen tests |
@@ -130,8 +131,11 @@ commands in sync with the pinned Rune revision and its required dx version.
   commands, placement modes and grouping. Keep toolbar actions and shortcuts
   on the same command path. Confirm affected ranges before applying changes.
 - Keep Transform and PSD Layers as built-in sections of the visual inspector.
-  Append optional animation effects through `Editor::edit_animation` from
+  Append optional effects through `Editor::edit_effect` from
   both the object menu and the effect picker. Folding is UI state only.
+- Keep active visual effects in `LayerStyle` so the preview and export
+  fast paths only bypass compositing for identity settings. Import LUTs
+  off the UI thread and store the sampled lattice with its owning effect.
 - Use `PsdDocument::rendered_overrides` for the inspector canvas, timeline
   and export. Layer edits read the underlying manual overrides. Keep the
   blink phase local to the clip and preserve it across trims and splits.

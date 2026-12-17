@@ -114,7 +114,7 @@ impl Editor {
         })
     }
 
-    pub(super) fn context_animation(&mut self, kind: &'static str) {
+    pub(super) fn context_effect(&mut self, kind: &'static str) {
         let Some((_, _, Some(id))) = self.context_menu.take() else {
             return;
         };
@@ -123,13 +123,13 @@ impl Editor {
         }
         self.select([id].into());
         self.open_inspector();
-        self.edit_animation(kind, crate::AnimationEdit::Add);
+        self.edit_effect(kind, crate::EffectEdit::Add);
     }
 
-    pub(super) fn edit_animation(&mut self, kind: &str, action: crate::AnimationEdit) {
+    pub(super) fn edit_effect(&mut self, kind: &str, action: crate::EffectEdit) {
         use crate::{
             project::{BLINK, EASING},
-            AnimationEdit::*,
+            EffectEdit::*,
             Section,
         };
         let Some(id) = self.active_inspector_id() else {
@@ -141,17 +141,21 @@ impl Editor {
         let section = match kind {
             BLINK if matches!(obj.kind, ObjectKind::Psd { .. }) => Section::Blink,
             EASING => Section::Easing,
+            crate::visual::COLOR => Section::Color,
+            crate::visual::LUT => Section::Lut,
+            crate::visual::WARP => Section::Warp,
             _ => return,
         };
         let exists =
             obj.effects.iter().any(|e| e.kind == kind) || kind == EASING && obj.has_curves();
         if matches!(action, Add) {
             self.pause();
-            let mut expanded = [false; 4];
+            let mut expanded = [false; 7];
             expanded[section as usize] = true;
             self.sections = Some((id.clone(), expanded));
             self.blink_pickers = Default::default();
             self.easing_picker = Default::default();
+            self.look_picker = Default::default();
             if exists {
                 return;
             }
@@ -159,7 +163,7 @@ impl Editor {
             return;
         }
         self.pause();
-        let before = self.snapshot();
+        let before = (!matches!(action, Parameter(..))).then(|| self.snapshot());
         let obj = self
             .project
             .tracks
@@ -169,9 +173,12 @@ impl Editor {
             .unwrap();
         match action {
             Add => {
-                obj.add_animation(kind);
+                obj.add_effect(kind);
             }
             Remove => {
+                if kind == crate::visual::LUT {
+                    self.lut_job = None;
+                }
                 obj.effects.retain(|e| e.kind != kind);
                 if kind == EASING {
                     for k in &mut obj.keyframes {
@@ -181,15 +188,30 @@ impl Editor {
                 }
             }
             Toggle => {
-                let e = obj.add_animation(kind);
+                let e = obj.add_effect(kind);
                 e.enabled = !e.enabled;
             }
-            Configure(b) => b.write(obj.add_animation(BLINK)),
+            Parameter(p, v) => {
+                obj.add_effect(kind).params.insert(p.key.into(), v.into());
+            }
+            Look(name, cube) => {
+                let effect = obj.add_effect(kind);
+                effect.cube = cube;
+                effect.params.insert("look".into(), name.into());
+            }
+            Reset => {
+                let effect = obj.add_effect(kind);
+                effect.params.clear();
+                effect.cube = None;
+            }
+            Configure(b) => b.write(obj.add_effect(BLINK)),
         }
         self.composite_key = None;
         self.edited = true;
-        self.sync_inspector_fields();
-        self.remember(before);
+        if let Some(before) = before {
+            self.sync_inspector_fields();
+            self.remember(before);
+        }
     }
 
     pub fn easing_segment(&self) -> Option<Segment> {

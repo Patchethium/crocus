@@ -22,6 +22,7 @@ mod storage;
 mod storage_tests;
 mod ui;
 mod video;
+mod visual;
 
 use audio::{AudioBuffer, AudioEngine, AudioMix};
 use compositor::{
@@ -72,6 +73,7 @@ pub enum SliderParam {
     MaskWidth,
     MaskHeight,
     MaskFeather,
+    Visual(&'static str, visual::Control),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AnchorKind {
@@ -103,6 +105,9 @@ enum Section {
     Layers,
     Blink,
     Easing,
+    Color,
+    Lut,
+    Warp,
 }
 
 struct PsdInspector<'a> {
@@ -120,11 +125,14 @@ struct PsdInspector<'a> {
     unlocked: bool,
 }
 
-enum AnimationEdit {
+enum EffectEdit {
     Add,
     Toggle,
     Remove,
     Configure(project::Blink),
+    Parameter(visual::Control, i32),
+    Look(&'static str, Option<visual::Cube>),
+    Reset,
 }
 
 enum PsdEdit {
@@ -212,8 +220,10 @@ struct Editor {
     context_menu: Option<(f32, f32, Option<String>)>,
     track_menu: Option<(f32, f32)>,
     inspector_open: bool,
-    sections: Option<(String, [bool; 4])>,
+    sections: Option<(String, [bool; 7])>,
     effect_picker: rune_kit_core::SelectState,
+    look_picker: rune_kit_core::SelectState,
+    lut_job: Option<visual::Import>,
     blink_pickers: [rune_kit_core::SelectState; 5],
     easing_picker: rune_kit_core::SelectState,
     inspector_target: Option<(String, Transform)>,
@@ -284,6 +294,8 @@ impl Editor {
             inspector_open: false,
             sections: None,
             effect_picker: Default::default(),
+            look_picker: Default::default(),
+            lut_job: None,
             blink_pickers: Default::default(),
             easing_picker: Default::default(),
             inspector_target: None,
@@ -605,6 +617,7 @@ impl Editor {
     fn load_from_project(&mut self, project: Project, path: Option<PathBuf>, recovered: bool) {
         self.pause();
         self.rename_target = None;
+        self.lut_job = None;
         self.edit = Editing::default();
         self.timeline = Self::new().timeline;
         self.library.clear();
@@ -825,6 +838,7 @@ impl Editor {
         }
         self.pause();
         self.rename_target = None;
+        self.lut_job = None;
         self.edit = Editing::default();
         self.timeline = Self::new().timeline;
         self.project = Project {
@@ -1141,7 +1155,13 @@ impl Editor {
                 }
                 _ => (0, None),
             };
-            key_layers.push((src_id, preview.frame_gen, cfg_hash, transform, style));
+            key_layers.push((
+                src_id,
+                preview.frame_gen,
+                cfg_hash,
+                transform,
+                style.clone(),
+            ));
             layers.push(CompositeLayer {
                 source: src_id,
                 frame_gen: preview.frame_gen,
@@ -1320,12 +1340,12 @@ impl Editor {
         }
         self.sync_inspector_fields();
     }
-    fn expanded(&self, id: &str, psd: bool) -> [bool; 4] {
+    fn expanded(&self, id: &str, psd: bool) -> [bool; 7] {
         self.sections
             .as_ref()
             .filter(|(owner, _)| owner == id)
             .map(|(_, sections)| *sections)
-            .unwrap_or([!psd, psd, false, false])
+            .unwrap_or([!psd, psd, false, false, false, false, false])
     }
 
     fn psd_info(&self, id: &str) -> Option<PsdInspector<'_>> {
@@ -1441,7 +1461,7 @@ impl Editor {
         };
         edit(&mut b);
         if b.valid() {
-            self.edit_animation(project::BLINK, AnimationEdit::Configure(b));
+            self.edit_effect(project::BLINK, EffectEdit::Configure(b));
         }
     }
 
@@ -1619,6 +1639,17 @@ impl Editor {
             });
         }
         let u = (d.x / width.max(1.0)).clamp(0.0, 1.0) as f64;
+        if let SliderParam::Visual(kind, control) = param {
+            let value = control.min + (u * f64::from(control.max - control.min)).round() as i32;
+            self.edit_effect(kind, EffectEdit::Parameter(control, value));
+            if matches!(d.phase, Phase::Up) {
+                if let Some(drag) = self.param_drag.take() {
+                    self.remember(drag.before);
+                }
+            }
+            tx.request_poll();
+            return;
+        }
         if matches!(
             param,
             SliderParam::Volume | SliderParam::Pan | SliderParam::FadeIn | SliderParam::FadeOut
@@ -2097,6 +2128,7 @@ fn setup(s: &mut Editor, wake: Waker) {
 fn poll(s: &mut Editor, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.update_import(tx);
     changed |= s.poll_export(tx);
+    changed |= s.poll_lut(tx);
     changed |= s.scroll_drag(now, tx);
     let before = s.timeline.playhead();
     let playing = s.playing;
@@ -2538,7 +2570,7 @@ impl Compositor<Editor> for CrocusCompositor {
                         .iter()
                         .map(|layer| {
                             let t = layer.transform.scaled_for_canvas(ratio);
-                            let st = layer.style.scaled_for_canvas(ratio);
+                            let st = layer.style.clone().scaled_for_canvas(ratio);
                             if let Some(pr) = &layer.psd {
                                 LayerInput::from_cached(
                                     pr.cache_slot,

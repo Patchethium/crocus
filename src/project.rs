@@ -348,7 +348,7 @@ impl Object {
             .is_none_or(|e| e.enabled)
     }
 
-    pub fn add_animation(&mut self, kind: &str) -> &mut Effect {
+    pub fn add_effect(&mut self, kind: &str) -> &mut Effect {
         if let Some(i) = self.effects.iter().position(|e| e.kind == kind) {
             return &mut self.effects[i];
         }
@@ -357,6 +357,7 @@ impl Object {
             id.push('_')
         }
         let mut effect = Effect {
+            cube: None,
             id,
             kind: kind.to_owned(),
             enabled: true,
@@ -505,7 +506,7 @@ impl Object {
         // Keep off-clip keys so extending a trim can recover the original motion.
         if let Some(mut b) = self.blink() {
             b.source_frame = b.source_frame.saturating_add(frames);
-            b.write(self.add_animation(BLINK));
+            b.write(self.add_effect(BLINK));
         }
         if let ObjectKind::Psd { layer_keys, .. } = &mut self.kind {
             for key in layer_keys {
@@ -608,6 +609,8 @@ pub fn frame_time(frames: i64, rate: (i32, i32)) -> Rational {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Effect {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cube: Option<crate::visual::Cube>,
     pub id: String,
     #[serde(rename = "type")]
     pub kind: String,

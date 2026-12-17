@@ -198,9 +198,10 @@ impl Mask {
     }
 }
 
-/// Per-layer compositing style stored in `crocus.blend` and `crocus.mask` effects.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+/// Enabled object effects for one compositing pass.
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct LayerStyle {
+    pub visual: crate::visual::Visual,
     pub blend: BlendMode,
     /// Clips this layer to the alpha of the nearest unclipped layer below it.
     pub clip_to_below: bool,
@@ -208,8 +209,11 @@ pub struct LayerStyle {
 }
 
 impl LayerStyle {
-    pub fn is_default(self) -> bool {
-        self.blend == BlendMode::Normal && !self.clip_to_below && !self.mask.is_active()
+    pub fn is_default(&self) -> bool {
+        self.visual == Default::default()
+            && self.blend == BlendMode::Normal
+            && !self.clip_to_below
+            && !self.mask.is_active()
     }
 
     pub fn scaled_for_canvas(mut self, ratio: f64) -> Self {
@@ -265,13 +269,13 @@ impl LayerStyle {
                         s.mask.invert = v;
                     }
                 }
-                _ => {}
+                _ => s.visual.apply(effect),
             }
         }
         s
     }
 
-    pub fn write_to_effects(self, effects: &mut Vec<Effect>) {
+    pub fn write_to_effects(&self, effects: &mut Vec<Effect>) {
         if self.blend == BlendMode::Normal && !self.clip_to_below {
             effects.retain(|e| e.kind != BLEND_EFFECT);
         } else {
@@ -285,6 +289,7 @@ impl LayerStyle {
                 existing.params = params;
             } else {
                 effects.push(Effect {
+                    cube: None,
                     id: "blend".into(),
                     kind: BLEND_EFFECT.into(),
                     enabled: true,
@@ -312,6 +317,7 @@ impl LayerStyle {
                 existing.params = params;
             } else {
                 effects.push(Effect {
+                    cube: None,
                     id: "mask".into(),
                     kind: MASK_EFFECT.into(),
                     enabled: true,
@@ -343,7 +349,7 @@ pub enum LayerSource<'a> {
 }
 
 /// Input layer submitted to [`GpuCompositor::render`] in back-to-front order.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct LayerInput<'a> {
     pub source: LayerSource<'a>,
     pub transform: Transform,
@@ -558,6 +564,7 @@ impl Transform {
             existing.params = params;
         } else {
             effects.push(Effect {
+                cube: None,
                 id: "transform".into(),
                 kind: TRANSFORM_EFFECT.into(),
                 enabled: true,
@@ -904,12 +911,17 @@ struct LayerParams {
     mask_rot: vec2<f32>,
     mask_feather: f32,
     _pad: f32,
+    color: vec4<f32>,
+    warp: vec4<f32>,
+    center_mix: vec4<f32>,
+    grade: vec4<f32>,
 }
 
 @group(0) @binding(0) var dst_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_smp: sampler;
 @group(0) @binding(3) var clip_tex: texture_2d<f32>;
+@group(0) @binding(4) var look_tex: texture_3d<f32>;
 @group(1) @binding(0) var<uniform> layer_u: LayerParams;
 
 fn eval_mask(pos: vec2<f32>) -> f32 {
@@ -974,11 +986,42 @@ fn apply_blend(b: vec3<f32>, s: vec3<f32>, mode: u32) -> vec3<f32> {
     }
 }
 
+fn apply_color(rgb:vec3<f32>)->vec3<f32>{
+    if layer_u.grade.y==0.0 {return rgb;}
+    // Rotate around the neutral axis, then adjust saturation around luma.
+    let axis=vec3<f32>(0.577350269);
+    let c=layer_u.color;
+    let rotated=rgb*c.y+cross(axis,rgb)*c.x+axis*dot(axis,rgb)*(1.0-c.y);
+    let luma=dot(rotated,vec3<f32>(0.2126,0.7152,0.0722));
+    let saturated=mix(vec3<f32>(luma),rotated,layer_u.grade.x);
+    return clamp((saturated-0.5)*c.w+0.5+c.z,vec3<f32>(0.),vec3<f32>(1.));
+}
+
+fn apply_lut(rgb:vec3<f32>)->vec3<f32>{
+    if layer_u.center_mix.z==0.0 {return rgb;}
+    let size=f32(textureDimensions(look_tex).x);
+    let uvw=(rgb*(size-1.0)+0.5)/size;
+    return mix(rgb,textureSampleLevel(look_tex,src_smp,uvw,0.).rgb,layer_u.center_mix.z);
+}
+
+fn deform(uv:vec2<f32>)->vec2<f32>{
+    let w=layer_u.warp;
+    if w.x==0.0 && w.y==0.0 {return uv;}
+    let center=layer_u.center_mix.xy;
+    let scale=vec2<f32>(max(w.w,1.),max(1./w.w,1.));
+    let d=(uv-center)*scale;
+    let falloff=max(1.-length(d)/w.z,0.);
+    if falloff<=0. {return uv;}
+    let a=-w.x*falloff*falloff;
+    let rotated=vec2<f32>(d.x*cos(a)-d.y*sin(a),d.x*sin(a)+d.y*cos(a));
+    return center+rotated*(1.-w.y*falloff*falloff)/scale;
+}
+
 fn sample_layer(pos: vec2<f32>) -> vec4<f32> {
     let d = pos - layer_u.center;
     let lx = d.x * layer_u.rot.x + d.y * layer_u.rot.y;
     let ly = -d.x * layer_u.rot.y + d.y * layer_u.rot.x;
-    let src_uv = vec2<f32>(lx, ly) * layer_u.inv_extent + vec2<f32>(0.5);
+    let src_uv = deform(vec2<f32>(lx, ly) * layer_u.inv_extent + vec2<f32>(0.5));
     if src_uv.x < 0.0 || src_uv.x >= 1.0 || src_uv.y < 0.0 || src_uv.y >= 1.0 {
         return vec4<f32>(0.0);
     }
@@ -1009,8 +1052,11 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     if out_a <= 0.0 {
         return vec4<f32>(0.0);
     }
-    let blended = apply_blend(dst.rgb, sampled.rgb, layer_u.blend_mode);
-    let out_rgb = (a * (1.0 - dst.a) * sampled.rgb
+    var rgb=sampled.rgb;
+    if layer_u.center_mix.w>0.0 {rgb=apply_color(apply_lut(rgb));}
+    else {rgb=apply_lut(apply_color(rgb));}
+    let blended = apply_blend(dst.rgb, rgb, layer_u.blend_mode);
+    let out_rgb = (a * (1.0 - dst.a) * rgb
         + a * dst.a * blended
         + (1.0 - a) * dst.a * dst.rgb)
         / out_a;
@@ -1076,7 +1122,7 @@ fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
 "#;
 
 const MIP_UNIFORM_SIZE: usize = 16;
-const LAYER_UNIFORM_SIZE: usize = 80;
+const LAYER_UNIFORM_SIZE: usize = 144;
 const BLIT_UNIFORM_SIZE: usize = 32;
 
 fn align_up(value: usize, align: usize) -> usize {
@@ -1317,6 +1363,7 @@ enum PendingOp {
         offset: u32,
         use_clip: bool,
         save_clip_base: bool,
+        layer_index: usize,
     },
 }
 
@@ -1336,10 +1383,29 @@ pub struct GpuCompositor {
     src_sampler: wgpu::Sampler,
     blit_sampler: wgpu::Sampler,
     dummy_clip: CanvasTex,
+    dummy_lut: wgpu::TextureView,
+    looks: HashMap<usize, (crate::visual::Cube, wgpu::TextureView)>,
     clip_tex: Option<CanvasTex>,
     ping_pong: Option<PingPong>,
     sources: HashMap<u64, CachedSource>,
     transient_gen: u64,
+}
+
+fn lut_texture(device: &wgpu::Device, n: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("crocus-3d-lut"),
+        size: wgpu::Extent3d {
+            width: n,
+            height: n,
+            depth_or_array_layers: n,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
 }
 
 impl GpuCompositor {
@@ -1429,6 +1495,16 @@ impl GpuCompositor {
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
                         multisampled: false,
                     },
                     count: None,
@@ -1568,6 +1644,8 @@ impl GpuCompositor {
             src_sampler,
             blit_sampler,
             dummy_clip,
+            dummy_lut: lut_texture(device, 1).create_view(&Default::default()),
+            looks: HashMap::new(),
             clip_tex: None,
             ping_pong: None,
             sources: HashMap::new(),
@@ -1760,7 +1838,7 @@ impl GpuCompositor {
                 LayerSource::Cached { width, height, .. } => (width, height),
             };
             let t = layer.transform;
-            let st = layer.style;
+            let st = &layer.style;
             let is_clip_base =
                 !st.clip_to_below && layers.get(idx + 1).is_some_and(|n| n.style.clip_to_below);
             if src_w == 0 || src_h == 0 || t.scale_x <= 0.0 || t.scale_y <= 0.0 || t.opacity <= 0.0
@@ -1927,12 +2005,38 @@ impl GpuCompositor {
                 bytes[cursor..cursor + 4].copy_from_slice(&v.to_le_bytes());
                 cursor += 4;
             }
+            for value in st.visual.uniforms((sw_f / sh_f) as f32) {
+                bytes[cursor..cursor + 4].copy_from_slice(&value.to_le_bytes());
+                cursor += 4;
+            }
+            if let Some(cube) = &st.visual.lut {
+                if self
+                    .looks
+                    .get(&idx)
+                    .is_none_or(|(cached, _)| cached != cube)
+                {
+                    let tex = lut_texture(device, cube.size);
+                    queue.write_texture(
+                        tex.as_image_copy(),
+                        &cube.rgba,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(4 * cube.size),
+                            rows_per_image: Some(cube.size),
+                        },
+                        tex.size(),
+                    );
+                    self.looks
+                        .insert(idx, (cube.clone(), tex.create_view(&Default::default())));
+                }
+            }
             let offset = self.layer_pool.push(&bytes);
             pending_ops.push(PendingOp::Draw {
                 slot,
                 offset,
                 use_clip,
                 save_clip_base: is_clip_base,
+                layer_index: idx,
             });
         }
 
@@ -2028,6 +2132,7 @@ impl GpuCompositor {
                     offset,
                     use_clip,
                     save_clip_base,
+                    layer_index,
                 } => {
                     let src_entry = &self.sources[&slot];
                     let clip_view = if use_clip {
@@ -2054,6 +2159,15 @@ impl GpuCompositor {
                             wgpu::BindGroupEntry {
                                 binding: 3,
                                 resource: wgpu::BindingResource::TextureView(clip_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(
+                                    self.looks
+                                        .get(&layer_index)
+                                        .map(|(_, view)| view)
+                                        .unwrap_or(&self.dummy_lut),
+                                ),
                             },
                         ],
                     });
@@ -2424,7 +2538,9 @@ pub fn composite_styled(
 ) -> Vec<u8> {
     let inputs: Vec<LayerInput<'_>> = layers
         .iter()
-        .map(|&(frame, transform, style)| LayerInput::from_frame(None, frame, transform, style))
+        .map(|(frame, transform, style)| {
+            LayerInput::from_frame(None, frame, *transform, style.clone())
+        })
         .collect();
     let mut dst = Vec::new();
     shared_headless()

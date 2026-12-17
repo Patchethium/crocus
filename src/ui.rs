@@ -4,7 +4,9 @@ use crate::{
     editing::Action,
     media::MediaKind,
     project::{BLINK, EASING},
-    psd, AnimationEdit, Editor, Panel, PendingIntent, Section, SliderParam,
+    psd,
+    visual::{self, COLOR, LUT, WARP},
+    Editor, EffectEdit, Panel, PendingIntent, Section, SliderParam,
 };
 use rune::{
     canvas, col, el, icon, row, text, Color, Cursor, Cx, El, LineCap, PointerPress, Shape,
@@ -220,7 +222,7 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
                     },
                     "",
                     info.unlocked,
-                    |s| s.context_animation(BLINK),
+                    |s| s.context_effect(BLINK),
                 ));
         }
         menu = menu
@@ -256,7 +258,7 @@ fn timeline_menu(s: &Editor, w: f32, h: f32) -> El {
                     .as_ref()
                     .and_then(|id| s.effect_target(id))
                     .is_some_and(|(_, ok)| ok),
-                |s| s.context_animation(EASING),
+                |s| s.context_effect(EASING),
             ))
             .child(menu_separator(228.));
     }
@@ -1048,6 +1050,115 @@ fn blink_panel(
     body
 }
 
+fn visual_panel(
+    s: &Editor,
+    kind: &'static str,
+    e: &crate::project::Effect,
+    editable: bool,
+    overlays: &mut Vec<El>,
+) -> El {
+    let mut body = col().key(format!("{kind}-panel")).w(244.).gap(8.);
+    if kind == LUT {
+        let mut looks: Vec<_> = visual::LOOKS
+            .iter()
+            .map(|&name| SelectOption::new(name, name))
+            .collect();
+        if let Some(cube) = &e.cube {
+            looks.push(SelectOption::new("Custom", cube.name.clone()))
+        }
+        let pending = s.lut_job.is_some();
+        let selector = Select::options("lut-look", looks)
+            .label("LUT preset")
+            .appearance(SelectAppearance::Field)
+            .width(148.)
+            .menu_width(228.)
+            .disabled(!editable || pending)
+            .current(
+                e.params
+                    .get("look")
+                    .and_then(|v| v.as_str())
+                    .or(Some("Warm")),
+            )
+            .open_state(&s.look_picker, |s: &mut Editor| &mut s.look_picker)
+            .on_toggle(Editor::pause)
+            .on_choose(|s: &mut Editor, id, tx| {
+                tx.instant();
+                let Some(name) = visual::LOOKS
+                    .into_iter()
+                    .chain(["Custom"])
+                    .find(|&name| name == id)
+                else {
+                    return;
+                };
+                let cube = s
+                    .active_inspector_id()
+                    .and_then(|id| s.effect_target(&id))
+                    .and_then(|(o, _)| o.effects.iter().find(|v| v.kind == LUT))
+                    .and_then(|e| e.cube.clone());
+                s.edit_effect(LUT, EffectEdit::Look(name, cube))
+            })
+            .build(&Kit::neutral(true), overlays);
+        body = body.child(
+            row().gap(6.).items_center().child(selector).child(
+                el().key("lut-import")
+                    .role("button")
+                    .label("Import 3D LUT")
+                    .disabled(!editable || pending)
+                    .size(90., 28.)
+                    .radius(5.)
+                    .fill(Color::srgb(0x49406c))
+                    .hover(Color::srgb(0x605484))
+                    .center()
+                    .on_press(|s: &mut Editor, tx: &mut Tx| s.choose_lut(tx))
+                    .child(label(
+                        if pending {
+                            "Loading…"
+                        } else {
+                            "Import .cube"
+                        },
+                        12.,
+                        500.,
+                        0xeeeeff,
+                    )),
+            ),
+        );
+    }
+    for &p in visual::controls(kind) {
+        let v = p.value(e);
+        let norm = f64::from(v - p.min) / f64::from(p.max - p.min);
+        body = body.child(
+            col()
+                .gap(3.)
+                .child(
+                    row()
+                        .items_center()
+                        .child(label(p.title, 12., 500., 0xe4e5f0))
+                        .child(el().grow(1.))
+                        .child(label(format!("{v}{}", p.unit), 12., 600., 0xcabaff)),
+                )
+                .child(
+                    param_slider(p.key, SliderParam::Visual(kind, p), norm, 244.)
+                        .disabled(!editable),
+                ),
+        );
+    }
+    body.child(
+        row().child(el().grow(1.)).child(
+            el().key(format!("{kind}-reset"))
+                .role("button")
+                .label("Reset effect")
+                .size(55., 24.)
+                .radius(5.)
+                .fill(Color::srgb(0x292936))
+                .hover(Color::srgb(0x484563))
+                .center()
+                .disabled(!editable || kind == LUT && s.lut_job.is_some())
+                .on_press(move |s: &mut Editor| s.edit_effect(kind, EffectEdit::Reset))
+                .child(label("Reset", 12., 500., 0xe4e5f0)),
+        ),
+    )
+}
+
 fn easing_panel(s: &Editor, overlays: &mut Vec<El>) -> El {
     use crate::{
         easing::{Easing, Y_MAX, Y_MIN, Y_RANGE},
@@ -1423,6 +1534,9 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
         match effect.kind.as_str() {
             BLINK => added.push(Section::Blink),
             EASING => added.push(Section::Easing),
+            COLOR => added.push(Section::Color),
+            LUT => added.push(Section::Lut),
+            WARP => added.push(Section::Warp),
             _ => {}
         }
     }
@@ -1437,6 +1551,15 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
     }
     if !added.contains(&Section::Easing) {
         options.push(SelectOption::new("easing", "Easing"));
+    }
+    for (section, key, title) in [
+        (Section::Color, "color", "Color adjustment"),
+        (Section::Lut, "lut", "LUT"),
+        (Section::Warp, "warp", "Warp"),
+    ] {
+        if !added.contains(&section) {
+            options.push(SelectOption::new(key, title));
+        }
     }
     let disabled = !editable || options.is_empty();
     let picker = rune_kit_core::headless::Select::new("add-effect")
@@ -1468,9 +1591,16 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
         .open_state(&s.effect_picker, |s: &mut Editor| &mut s.effect_picker)
         .on_choose(|s: &mut Editor, key, tx| {
             tx.instant();
-            s.edit_animation(
-                if key == "blink" { BLINK } else { EASING },
-                AnimationEdit::Add,
+            s.edit_effect(
+                match key {
+                    "blink" => BLINK,
+                    "easing" => EASING,
+                    "color" => COLOR,
+                    "lut" => LUT,
+                    "warp" => WARP,
+                    _ => return,
+                },
+                EffectEdit::Add,
             )
         })
         .build_overlay(&Kit::neutral(true), overlays);
@@ -1501,7 +1631,16 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
         .gap(6.)
         .scroll(ScrollSpec::default());
     let section_header = |section: Section| {
+        let status = |kind: &'static str| {
+            Some((
+                kind,
+                obj.effects.iter().any(|e| e.kind == kind && e.enabled),
+            ))
+        };
         let (key, name, extra) = match section {
+            Section::Color => ("color", "Color adjustment", status(COLOR)),
+            Section::Lut => ("lut", "LUT", status(LUT)),
+            Section::Warp => ("warp", "Warp", status(WARP)),
             Section::Transform => ("transform", "Transform", None),
             Section::Layers => ("layers", "Layers", None),
             Section::Blink => (
@@ -1520,6 +1659,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
         let open = expanded[section as usize];
         let owner = id.clone();
         let mut bar = row()
+            .key(format!("{key}-header"))
             .w(244.)
             .h(28.)
             .radius(5.)
@@ -1560,12 +1700,12 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                         .center()
                         .on_press(move |s: &mut Editor, tx: &mut Tx| {
                             tx.instant();
-                            s.edit_animation(
+                            s.edit_effect(
                                 kind,
                                 if remove {
-                                    AnimationEdit::Remove
+                                    EffectEdit::Remove
                                 } else {
-                                    AnimationEdit::Toggle
+                                    EffectEdit::Toggle
                                 },
                             );
                         })
@@ -2014,7 +2154,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                 ));
         }
 
-        stack = stack.child(body);
+        stack = stack.child(body.key("transform-panel"));
     }
 
     fn psd_layers_inspector(info: &crate::PsdInspector<'_>, body_h: f32) -> El {
@@ -2194,6 +2334,16 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
         stack = stack.child(section_header(section));
         if expanded[section as usize] {
             match section {
+                Section::Color | Section::Lut | Section::Warp => {
+                    let kind = match section {
+                        Section::Color => COLOR,
+                        Section::Lut => LUT,
+                        _ => WARP,
+                    };
+                    if let Some(e) = obj.effects.iter().find(|e| e.kind == kind) {
+                        stack = stack.child(visual_panel(s, kind, e, editable, overlays));
+                    }
+                }
                 Section::Easing => stack = stack.child(easing_panel(s, overlays)),
                 Section::Blink => {
                     if let Some(info) = &psd_info {

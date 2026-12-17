@@ -589,7 +589,7 @@ mod tests {
         use crate::{
             editing::Action,
             project::{BLINK, EASING},
-            AnimationEdit,
+            EffectEdit,
         };
         let mut rt = psd_runtime(crate::psd::tests::two_poses());
         rt.frame(0.);
@@ -616,7 +616,7 @@ mod tests {
         rt.frame(0.06);
         assert!(rt.find("blink-panel").is_some() && rt.find("easing-panel").is_some());
         let e = &mut rt.state;
-        e.edit_animation(BLINK, AnimationEdit::Add);
+        e.edit_effect(BLINK, EffectEdit::Add);
         let saved = serde_json::to_value(&e.project).unwrap();
         let reloaded = crate::storage::parse_project_value(saved.clone()).unwrap();
         let o = &reloaded.tracks[0].objects[0];

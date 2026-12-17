@@ -144,6 +144,21 @@ transform keys. When disabled, interpolation is linear and the curves
 remain intact. Removing Easing resets the curves and their subdivisions.
 Existing curved keys without an explicit effect expose the Easing section.
 
+A video, image or PSD object can have one enabled or disabled entry of each
+of the following types. Numeric parameters are integers.
+
+| Type | Parameters and defaults |
+| --- | --- |
+| `crocus.color` | `hue` 0 degrees (−180 to 180), `saturation` and `contrast` 100% (0 to 200), `brightness` 0% (−100 to 100) |
+| `crocus.lut` | `look` defaults to `Warm`, with `Cool`, `Mono` and `Custom` also available. `strength` defaults to 100% (0 to 100). |
+| `crocus.warp` | `twist` 0 degrees (−360 to 360), `bulge` 0% (−100 to 100), `radius` 75% (1 to 150), `centerX` and `centerY` 50% (0 to 100) |
+
+An imported LUT adds a `cube` field beside `params` on the effect. It holds
+`name`, `size` and a hex string `rgba` with four bytes per lattice point,
+red changing fastest. A custom look requires this field. Built-in looks
+can retain an imported cube for later selection. The import path is never
+needed for rendering.
+
 A static transform can use a uniform scale or independent axis scales.
 
 ```json

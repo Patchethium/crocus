@@ -426,11 +426,11 @@ impl Sources {
             .iter()
             .map(|((src_id, item), transform, style)| match item {
                 OwnedOrCached::Owned(image, gen) => {
-                    LayerInput::from_frame(Some((src_id.0, *gen)), image, *transform, *style)
+                    LayerInput::from_frame(Some((src_id.0, *gen)), image, *transform, style.clone())
                 }
                 OwnedOrCached::Cached(id) => {
                     let (image, gen) = &self.images[id];
-                    LayerInput::from_frame(Some((id.0, *gen)), image, *transform, *style)
+                    LayerInput::from_frame(Some((id.0, *gen)), image, *transform, style.clone())
                 }
                 OwnedOrCached::Psd {
                     source,
@@ -445,10 +445,10 @@ impl Sources {
                             Some((source.0, *gen)),
                             doc.merged.as_ref(),
                             *transform,
-                            *style,
+                            style.clone(),
                         )
                     } else {
-                        LayerInput::from_cached(*slot, *width, *height, *transform, *style)
+                        LayerInput::from_cached(*slot, *width, *height, *transform, style.clone())
                     }
                 }
             })

@@ -89,6 +89,7 @@ fn save_and_reopen_preserves_document_uses_relative_paths_and_excludes_runtime_s
             speed: Rational::new(1, 1),
         }),
         effects: vec![Effect {
+            cube: None,
             id: "e1".into(),
             kind: "crocus.opacity".into(),
             enabled: true,
@@ -96,6 +97,7 @@ fn save_and_reopen_preserves_document_uses_relative_paths_and_excludes_runtime_s
         }],
     });
     project.effects.push(Effect {
+        cube: None,
         id: "master".into(),
         kind: "crocus.grade".into(),
         enabled: true,
