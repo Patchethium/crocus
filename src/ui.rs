@@ -3,8 +3,8 @@ use crate::{
     PendingIntent, SliderParam,
 };
 use rune::{
-    canvas, col, el, icon, row, text, Color, Cx, El, LineCap, PointerPress, Shape, SurfaceFit,
-    TextStyle,
+    canvas, col, el, icon, row, text, Color, Cursor, Cx, El, LineCap, PointerPress, Shape,
+    SurfaceFit, TextStyle,
 };
 use rune::{text_input, FileDialogOptions, ScrollSpec, TextEdit, Tx};
 use rune_kit_core::{format_timecode, glyphs, Kit, Timeline};
@@ -243,7 +243,7 @@ fn track_name_editor(s: &Editor, id: &str) -> Option<El> {
         field("inline-track-name", &s.inline_name, |s| &mut s.inline_name)
             .label("Track name")
             .w(174.)
-            .h(30.)
+            .h(26.)
             .border(1., Color::srgb(0xbca9ff))
             .select_all_on_focus(true)
             .on_submit(|s: &mut Editor, tx| {
@@ -262,20 +262,22 @@ fn track_name_editor(s: &Editor, id: &str) -> Option<El> {
     )
 }
 
-fn track_rows(s: &Editor, w: f32) -> El {
+fn track_rows(s: &Editor, w: f32, lanes_h: f32) -> El {
     let height = crate::LANE_HEIGHT;
+    let ruler_h = crate::RULER_HEIGHT;
     let offset = s.timeline.scroll_y();
     let start = (offset / height).floor() as usize;
+    let visible = (lanes_h / height).ceil() as usize + 1;
     let mut headers = el()
         .key("track-scroll")
-        .absolute(0., 32.)
-        .size(190., 116.)
+        .absolute(0., ruler_h)
+        .size(190., lanes_h)
         .clip_soft(0.)
         .on_wheel(Editor::lane_wheel);
     let mut lines = Shape::new();
-    for index in start..start + 3 {
+    for index in start..start + visible {
         let top = index as f32 * height - offset;
-        if top >= 116. {
+        if top >= lanes_h {
             break;
         }
         if let Some(track) = s.project.tracks.get(index) {
@@ -304,14 +306,15 @@ fn track_rows(s: &Editor, w: f32) -> El {
                             .color(Color::srgb(0xa9aab9)),
                     );
                 }
-                row()
+                let active = s.track == id;
+                let mut hdr = row()
                     .key(format!("rename-header-{id}"))
                     .label(format!("Rename {}", track.name))
                     .size(189., height)
                     .px(10.)
                     .gap(6.)
                     .items_center()
-                    .fill(Color::srgb(0x191a21))
+                    .fill(Color::srgb(if active { 0x22232f } else { 0x191a21 }))
                     .on_double_press(move |s: &mut Editor, tx: &mut Tx| {
                         s.begin_rename(&rename_id, tx)
                     })
@@ -325,13 +328,26 @@ fn track_rows(s: &Editor, w: f32) -> El {
                     })
                     .child(
                         text(track.name.clone())
-                            .font(TextStyle::new(12., 500.).features("'tnum' 1"))
-                            .color(Color::srgb(if track.locked { 0x8f91a3 } else { 0xe6e6ef }))
+                            .font(
+                                TextStyle::new(12., if active { 600. } else { 500. })
+                                    .features("'tnum' 1"),
+                            )
+                            .color(Color::srgb(if track.locked {
+                                0x8f91a3
+                            } else if active {
+                                0xf0edff
+                            } else {
+                                0xe6e6ef
+                            }))
                             .grow(1.)
                             .min_w(0.)
                             .truncate(),
                     )
-                    .child(status)
+                    .child(status);
+                if active {
+                    hdr = hdr.border_sides([0., 0., 0., 3.], Color::srgb(0xbaa8ff));
+                }
+                hdr
             };
             headers = headers.child(header.absolute(0., top).size(189., height));
             continue;
@@ -358,23 +374,68 @@ fn track_rows(s: &Editor, w: f32) -> El {
         );
         lines = lines.rect([0., top, w - 190., 1.], Color::srgb(0x30303d));
     }
-    el().absolute(0., 0.).size(w, 148.).child(headers).child(
-        el().absolute(190., 32.)
-            .size(w - 190., 116.)
-            .clip_soft(0.)
-            .child(canvas(lines).size(w - 190., 116.)),
-    )
+    el().absolute(0., 0.)
+        .size(w, ruler_h + lanes_h)
+        .child(headers)
+        .child(
+            el().absolute(190., ruler_h)
+                .size(w - 190., lanes_h)
+                .clip_soft(0.)
+                .child(canvas(lines).size(w - 190., lanes_h)),
+        )
 }
-fn lanes(s: &Editor, w: f32) -> El {
-    el().absolute(190., 32.)
-        .size(w - 190., 116.)
+fn corner_btn(key: &'static str, title: &'static str, active: bool, action: fn(&mut Editor)) -> El {
+    el().key(key)
+        .label(title)
+        .role("button")
+        .focusable(true)
+        .h(22.)
+        .px(7.)
+        .radius(4.)
+        .fill(Color::srgb(if active { 0x3b3454 } else { 0x242530 }))
+        .hover(Color::srgb(if active { 0x4b426b } else { 0x363848 }))
+        .center()
+        .on_press(move |s: &mut Editor, tx: &mut Tx| {
+            tx.instant();
+            action(s)
+        })
+        .child(label(
+            title,
+            11.,
+            500.,
+            if active { 0xeee9ff } else { 0xd0d1de },
+        ))
+}
+fn timeline_corner(s: &Editor) -> El {
+    let snap = s.timeline.snap_config().enabled;
+    row()
+        .key("timeline-corner")
+        .absolute(0., 0.)
+        .size(190., crate::RULER_HEIGHT)
+        .px(6.)
+        .gap(4.)
+        .items_center()
+        .fill(Color::srgb(0x16171f))
+        .border_sides([0., 1., 1., 0.], Color::srgb(0x30303d))
+        .child(corner_btn("snap", "Snap", snap, |s| {
+            s.timeline
+                .set_snap_enabled(!s.timeline.snap_config().enabled)
+        }))
+        .child(el().grow(1.))
+        .child(corner_btn("zoom-out", "−", false, |s| s.zoom(0.5)))
+        .child(corner_btn("fit", "Fit", false, |s| s.fit_sequence()))
+        .child(corner_btn("zoom-in", "+", false, |s| s.zoom(2.)))
+}
+fn lanes(s: &Editor, w: f32, lanes_h: f32) -> El {
+    el().absolute(190., crate::RULER_HEIGHT)
+        .size(w - 190., lanes_h)
         .key("edit-lanes")
         .focusable(true)
         .clip_soft(0.)
         .on_drag(Editor::lane_drag)
         .on_wheel(Editor::lane_wheel)
         .on_magnify(|s: &mut Editor, ev, tx| s.timeline.handle_magnify(ev, tx))
-        .child(canvas(s.overlay()).size(w - 190., 116.))
+        .child(canvas(s.overlay()).size(w - 190., lanes_h))
 }
 
 fn label(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
@@ -1174,8 +1235,10 @@ fn track_menu_row(
         .child(label(hint, 11., 500., 0x989aae))
 }
 fn track_menu_header_at(s: &Editor, x: f32, y: f32, h: f32) -> Option<String> {
-    let top = h - 30. - 148. + 32.;
-    if x < 0. || x >= 190. || y < top || y >= top + 116. {
+    let timeline_h = s.clamped_timeline_height(h);
+    let lanes_h = timeline_h - crate::RULER_HEIGHT;
+    let top = h - 30. - timeline_h + crate::RULER_HEIGHT;
+    if x < 0. || x >= 190. || y < top || y >= top + lanes_h {
         return None;
     }
     let local = y - top + s.timeline.scroll_y();
@@ -1857,7 +1920,10 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
             muted,
         ));
     }
-    let preview_h = h - 48. - 54. - 44. - 148. - 30.;
+    let review_h = if s.edit.pending.is_some() { 32. } else { 0. };
+    let timeline_h = s.clamped_timeline_height(h);
+    let lanes_h = timeline_h - crate::RULER_HEIGHT;
+    let preview_h = h - 48. - 54. - crate::DIVIDER_HEIGHT - review_h - timeline_h - 30.;
     let viewer = if let Some(intent) = &s.unsaved_prompt {
         el().key("unsaved-panel")
             .size(w, preview_h)
@@ -2003,40 +2069,17 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
     } else {
         transport.key("timeline-controls")
     };
-    let tools = row()
+    let divider = el()
+        .key("timeline-divider")
+        .label("Resize timeline")
         .w_full()
-        .h(44.)
-        .px(16.)
-        .gap(7.)
-        .items_center()
+        .h(crate::DIVIDER_HEIGHT)
+        .cursor(Cursor::ResizeRow)
         .fill(Color::srgb(0x13141a))
-        .child(label(
-            short(
-                &s.project.track(&s.track).name,
-                if w < 960. { 6 } else { 16 },
-            ),
-            12.,
-            500.,
-            0xbaa8ff,
-        ))
-        .child(button(
-            "snap",
-            if s.timeline.snap_config().enabled {
-                "Snap on"
-            } else {
-                "Snap off"
-            },
-            |s| {
-                s.timeline
-                    .set_snap_enabled(!s.timeline.snap_config().enabled)
-            },
-        ))
-        .child(el().grow(1.))
-        .child(button("zoom-out", "−", |s| s.zoom(0.5)))
-        .child(button("fit", "Fit", |s| {
-            s.fit_sequence();
-        }))
-        .child(button("zoom-in", "+", |s| s.zoom(2.)));
+        .hover(Color::srgb(0x3a3454))
+        .center()
+        .on_drag(move |s: &mut Editor, d, tx| s.timeline_divider_drag(h, d, tx))
+        .child(el().w_full().h(1.).fill(Color::srgb(0x2a2c38)));
     let mut kit = Kit::neutral(true);
     kit.c.bg_base = Color::srgb(0x16171f);
     kit.c.layer_01 = dark;
@@ -2046,11 +2089,11 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         .key("sequence")
         .label("Sequence")
         .header_width(190.)
-        .ruler_height(32.)
+        .ruler_height(crate::RULER_HEIGHT)
         .on_playhead(|s, _, tx| s.edited(tx))
         .read_only(true)
         .track_header(|_, _, _| el())
-        .build(&s.timeline, [w, 148.], &kit);
+        .build(&s.timeline, [w, timeline_h], &kit);
     let footer=row().h(30.).w_full().px(16.).items_center().fill(dark)
         .child(if s.notice.is_empty(){label("Space   Play / pause      ←  →   Step      X   Split      Right-click   Edit / Track menu      Ctrl + wheel   Zoom      0   Fit",11.,500.,muted)}else{label(short(&s.notice,92),12.,500.,0xff9999)})
         .child(el().grow(1.)).child(label(format!("{} selected   •   {}",s.timeline.selected_clips().len(),if s.edit.independent{"Independent"}else{"Linked"}),11.,500.,muted));
@@ -2075,18 +2118,22 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
         })
         .child(viewer)
         .child(transport)
+        .child(divider)
         .child(if s.edit.pending.is_some() {
-            el().h(44.).center().child(label(
-                "Only changed objects are listed. Frame ranges include both endpoints.",
-                13.,
-                500.,
-                muted,
-            ))
+            el().h(review_h)
+                .center()
+                .fill(Color::srgb(0x13141a))
+                .child(label(
+                    "Only changed objects are listed. Frame ranges include both endpoints.",
+                    12.,
+                    500.,
+                    muted,
+                ))
         } else {
-            tools
+            el().h(0.)
         })
         .child(
-            el().size(w, 148.)
+            el().size(w, timeline_h)
                 .on_secondary_press(|s: &mut Editor, press: PointerPress, tx: &mut Tx| {
                     tx.instant();
                     s.pause();
@@ -2095,8 +2142,9 @@ pub fn view(s: &Editor, cx: &mut Cx<Editor>) -> El {
                     s.context_menu = Some((press.x, press.y));
                 })
                 .child(timeline)
-                .child(track_rows(s, w))
-                .child(lanes(s, w)),
+                .child(track_rows(s, w, lanes_h))
+                .child(timeline_corner(s))
+                .child(lanes(s, w, lanes_h)),
         )
         .child(footer);
     if s.project_menu && s.edit.pending.is_none() {

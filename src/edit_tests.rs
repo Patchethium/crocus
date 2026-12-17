@@ -146,9 +146,11 @@ fn drag_selection_cancel_move_trim_and_undo() {
     rt.cancel_pointer();
     rt.frame(0.02);
     assert_eq!(rt.state.project, start);
-    rt.pointer_down(x + 80., y + 27.);
-    rt.pointer_move(x + 140., y + 85.);
-    rt.pointer_up(x + 140., y + 85.);
+    let row0 = y + crate::LANE_HEIGHT * 0.5;
+    let row1 = y + crate::LANE_HEIGHT * 1.5;
+    rt.pointer_down(x + 80., row0);
+    rt.pointer_move(x + 140., row1);
+    rt.pointer_up(x + 140., row1);
     rt.frame(0.04);
     assert!(rt.state.project.tracks[0].objects.is_empty());
     for i in 1..=2 {
@@ -423,7 +425,7 @@ fn collision_preview_recovers_before_release_and_rejected_drops_never_commit() {
     let mut rt = runtime(editor);
     let [x, y, ..] = rt.presented("edit-lanes").unwrap().0;
     let before = rt.state.project.clone();
-    let y = y + 85.;
+    let y = y + crate::LANE_HEIGHT * 1.5;
     for recover in [false, true] {
         rt.pointer_down(x + 360., y);
         rt.pointer_move(x + 260., y);
@@ -571,30 +573,32 @@ fn bin_drop_past_end_keeps_the_scrolled_view() {
 #[test]
 fn empty_rows_scroll_without_edits_and_create_through_header() {
     let mut rt = runtime(Editor::new());
+    let lh = crate::LANE_HEIGHT;
     let (x, y) = rt.find("edit-lanes").unwrap();
     for i in 1..=10 {
-        rt.wheel_event(rune::WheelEvent::new(0., -5800.).at(x, y));
+        rt.wheel_event(rune::WheelEvent::new(0., -100. * lh).at(x, y));
         rt.frame(i as f64 * 0.02);
     }
-    assert_eq!(rt.state.timeline.scroll_y(), 58000.);
+    assert_eq!(rt.state.timeline.scroll_y(), 1000. * lh);
     assert_eq!(rt.state.project.tracks.len(), 2);
     assert_eq!(rt.state.timeline.tracks().len(), 3);
     assert!(!rt.state.is_dirty());
     assert!(rt.find("new-lane-1001").is_some());
-    rt.wheel_event(rune::WheelEvent::new(0., 58000. - 232.).at(85., y));
+    let target_scroll = 4. * lh;
+    rt.wheel_event(rune::WheelEvent::new(0., 1000. * lh - target_scroll).at(85., y));
     rt.frame(0.25);
-    assert_eq!(rt.state.timeline.scroll_y(), 232.);
-    rt.click("new-lane-5");
+    assert_eq!(rt.state.timeline.scroll_y(), target_scroll);
+    rt.click("new-lane-8");
     rt.frame(0.3);
-    assert_eq!(rt.state.project.tracks.len(), 6);
-    assert_eq!(rt.state.track, rt.state.project.tracks[5].id);
-    assert_eq!(rt.state.timeline.scroll_y(), 232.);
-    assert_eq!(rt.state.timeline.tracks().len(), 6);
+    assert_eq!(rt.state.project.tracks.len(), 9);
+    assert_eq!(rt.state.track, rt.state.project.tracks[8].id);
+    assert_eq!(rt.state.timeline.scroll_y(), target_scroll);
+    assert_eq!(rt.state.timeline.tracks().len(), 9);
     rt.state.command(Undo);
     assert!(!rt.state.is_dirty());
     assert_eq!(rt.state.project.tracks.len(), 2);
     rt.state.command(Redo);
-    assert_eq!(rt.state.project.tracks.len(), 6);
+    assert_eq!(rt.state.project.tracks.len(), 9);
     rt.state.fit_sequence();
     assert_eq!(rt.state.timeline.scroll_y(), 0.);
 }
@@ -654,7 +658,7 @@ fn bin_drop_creates_linked_tracks_in_one_edit_and_survives_reopen() {
         id,
         crate::AudioBuffer::from_stereo(48000, 1, "wav".into(), vec![0.; 96000]),
     );
-    editor.scroll_tracks(58. * 7.);
+    editor.scroll_tracks(crate::LANE_HEIGHT * 7.);
     let mut rt = runtime(editor);
     let before = rt.state.project.clone();
     let [x, y, ..] = rt.presented("edit-lanes").unwrap().0;
@@ -885,20 +889,44 @@ fn locked_and_hidden_tracks_show_status_icons_with_tooltips() {
 #[test]
 fn partially_visible_track_name_scrolls_into_view_for_editing() {
     let mut s = Editor::new();
-    s.add_track();
+    for _ in 0..3 {
+        s.add_track();
+    }
     let id = s.track.clone();
-    s.scroll_tracks(12.);
+    s.scroll_tracks(8.);
     let mut rt = runtime(s);
-    let [x, y, _, _] = rt.presented("track-scroll").unwrap().0;
+    let [x, y, _, h] = rt.presented("track-scroll").unwrap().0;
     for _ in 0..2 {
-        rt.pointer_down(x + 40., y + 110.);
-        rt.pointer_up(x + 40., y + 110.);
+        rt.pointer_down(x + 40., y + h - 4.);
+        rt.pointer_up(x + 40., y + h - 4.);
     }
     rt.frame(0.02);
-    assert_eq!(rt.state.timeline.scroll_y(), 58.);
+    let expected = 5. * crate::LANE_HEIGHT - h;
+    assert!((rt.state.timeline.scroll_y() - expected).abs() < 1e-3);
     assert!(rt.find("inline-track-name").is_some());
     name_key(&mut rt, Key::Text("音声".into()));
     name_key(&mut rt, Key::Enter);
     assert_eq!(rt.state.project.track(&id).name, "音声");
     assert_eq!(rt.state.rename.text, "音声");
+}
+
+#[test]
+fn timeline_divider_drag_resizes_timeline_and_clamps() {
+    let mut rt = runtime(Editor::new());
+    rt.frame(0.);
+    let initial = rt.state.timeline_height;
+    let (dx, dy) = rt.find("timeline-divider").unwrap();
+    // Drag upward by 80 pt to expand the timeline.
+    rt.pointer_down(dx, dy);
+    rt.pointer_move(dx, dy - 80.);
+    rt.pointer_up(dx, dy - 80.);
+    rt.frame(0.02);
+    assert!((rt.state.timeline_height - (initial + 80.)).abs() < 1.);
+    // Drag far downward to verify lower clamp.
+    let (dx, dy) = rt.find("timeline-divider").unwrap();
+    rt.pointer_down(dx, dy);
+    rt.pointer_move(dx, dy + 600.);
+    rt.pointer_up(dx, dy + 600.);
+    rt.frame(0.04);
+    assert_eq!(rt.state.timeline_height, crate::MIN_TIMELINE_HEIGHT);
 }

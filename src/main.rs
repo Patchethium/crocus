@@ -121,7 +121,12 @@ struct Import {
     place: bool,
     target: Option<SourceId>,
 }
-const LANE_HEIGHT: f32 = 58.;
+const LANE_HEIGHT: f32 = 36.;
+pub const RULER_HEIGHT: f32 = 32.;
+pub const DIVIDER_HEIGHT: f32 = 6.;
+pub const DEFAULT_TIMELINE_HEIGHT: f32 = 186.;
+const MIN_TIMELINE_HEIGHT: f32 = RULER_HEIGHT + LANE_HEIGHT * 2.;
+const MIN_PREVIEW_HEIGHT: f32 = 180.;
 fn lane(track: &Track) -> TimelineTrack {
     let mut lane = TimelineTrack::new(track.id.clone(), track.name.clone())
         .height(LANE_HEIGHT)
@@ -156,6 +161,8 @@ struct Editor {
     inspector_fields: [TextEdit; 6],
     param_drag: Option<ParamDrag>,
     viewer_drag: Option<ViewerDrag>,
+    timeline_height: f32,
+    divider_anchor: Option<(f32, f32)>,
     composite_layers: Vec<CompositeLayer>,
     composite_revision: u64,
     composite_key: Option<CompositeKey>,
@@ -188,7 +195,7 @@ impl Editor {
     fn new() -> Self {
         let mut timeline = TimelineState::new();
         timeline.set_zoom_limits(0.0001, 80.);
-        timeline.set_viewport_size([930., 116.]);
+        timeline.set_viewport_size([930., DEFAULT_TIMELINE_HEIGHT - RULER_HEIGHT]);
         let project = Project::default();
         timeline.set_fps(project.settings.fps());
         for t in &project.tracks {
@@ -220,6 +227,8 @@ impl Editor {
             inspector_fields: Transform::default().fields(1920.0, 1080.0),
             param_drag: None,
             viewer_drag: None,
+            timeline_height: DEFAULT_TIMELINE_HEIGHT,
+            divider_anchor: None,
             composite_layers: Vec::new(),
             composite_revision: 0,
             composite_key: None,
@@ -1109,6 +1118,42 @@ impl Editor {
             self.inspector_fields = t.fields(pw, ph);
         } else {
             self.inspector_target = None;
+        }
+    }
+    pub fn clamped_timeline_height(&self, window_h: f32) -> f32 {
+        let review_h = if self.edit.pending.is_some() { 32. } else { 0. };
+        let chrome = 48. + 54. + DIVIDER_HEIGHT + review_h + 30. + MIN_PREVIEW_HEIGHT;
+        let max_h = (window_h - chrome).max(MIN_TIMELINE_HEIGHT);
+        self.timeline_height.clamp(MIN_TIMELINE_HEIGHT, max_h)
+    }
+    pub fn timeline_divider_drag(&mut self, window_h: f32, d: &mut Drag, tx: &mut Tx) {
+        tx.instant();
+        let wy = d.window_point()[1];
+        match d.phase {
+            Phase::Down => {
+                self.divider_anchor = Some((self.clamped_timeline_height(window_h), wy));
+            }
+            Phase::Move => {
+                if let Some((start_h, start_y)) = self.divider_anchor {
+                    let review_h = if self.edit.pending.is_some() { 32. } else { 0. };
+                    let chrome = 48. + 54. + DIVIDER_HEIGHT + review_h + 30. + MIN_PREVIEW_HEIGHT;
+                    let max_h = (window_h - chrome).max(MIN_TIMELINE_HEIGHT);
+                    self.timeline_height =
+                        (start_h - (wy - start_y)).clamp(MIN_TIMELINE_HEIGHT, max_h);
+                }
+            }
+            Phase::Up => {
+                if let Some((start_h, start_y)) = self.divider_anchor.take() {
+                    if !d.cancelled() {
+                        let review_h = if self.edit.pending.is_some() { 32. } else { 0. };
+                        let chrome =
+                            48. + 54. + DIVIDER_HEIGHT + review_h + 30. + MIN_PREVIEW_HEIGHT;
+                        let max_h = (window_h - chrome).max(MIN_TIMELINE_HEIGHT);
+                        self.timeline_height =
+                            (start_h - (wy - start_y)).clamp(MIN_TIMELINE_HEIGHT, max_h);
+                    }
+                }
+            }
         }
     }
     pub fn open_inspector(&mut self) {
@@ -2500,11 +2545,14 @@ mod tests {
         rt.frame(0.06);
         assert_eq!(rt.state.timeline.clips().len(), 2);
         assert_eq!(rt.state.source(), Some(at + 1));
-        let (x, y) = rt.find("sequence:lanes").unwrap();
-        rt.pointer_down(x + 100., y + 29.);
-        rt.pointer_move(x + 150., y - 29.);
-        rt.pointer_up(x + 150., y - 29.);
-        rt.frame(0.02);
+        let [lane_left, lane_top, lane_w, _] = rt.presented("sequence:lanes").unwrap().0;
+        let x = lane_left + lane_w * 0.5;
+        let upper_y = lane_top + LANE_HEIGHT * 0.5;
+        let base_y = lane_top + LANE_HEIGHT * 1.5;
+        rt.pointer_down(x + 100., base_y);
+        rt.pointer_move(x + 150., upper_y);
+        rt.pointer_up(x + 150., upper_y);
+        rt.frame(0.08);
         let moved = &rt.state.timeline.clips()[1];
         assert_eq!(moved.track_id.as_str(), "upper");
         assert!(moved.start > at + 1);
@@ -2514,12 +2562,11 @@ mod tests {
         let start = moved.start;
         let end = moved.end();
         let offset = moved.source_in;
-        let lane_left = rt.presented("sequence:lanes").unwrap().0[0];
         let trim_x = lane_left + rt.state.timeline.frame_to_x(start as f64) + 2.;
-        rt.pointer_down(trim_x, y - 29.);
-        rt.pointer_move(trim_x + 40., y - 29.);
-        rt.pointer_up(trim_x + 40., y - 29.);
-        rt.frame(0.02);
+        rt.pointer_down(trim_x, upper_y);
+        rt.pointer_move(trim_x + 40., upper_y);
+        rt.pointer_up(trim_x + 40., upper_y);
+        rt.frame(0.10);
         let trimmed = &rt.state.timeline.clips()[1];
         assert!(trimmed.start > start);
         assert_eq!(trimmed.end(), end);

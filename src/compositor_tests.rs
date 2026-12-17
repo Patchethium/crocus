@@ -360,7 +360,7 @@ fn roadmap_verify_transparent_logo_over_video_cut_and_photo_in_gap_survives_save
     let [lane_left, lane_top, _, _] = rt.presented("edit-lanes").unwrap().0;
     // Double-clicking empty lane space does not open the inspector.
     let empty_x = lane_left + rt.state.timeline.frame_to_x(35.);
-    let upper_y = lane_top + 29.;
+    let upper_y = lane_top + crate::LANE_HEIGHT * 0.5;
     rt.pointer_down(empty_x, upper_y);
     rt.pointer_up(empty_x, upper_y);
     rt.frame(0.02);

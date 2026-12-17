@@ -158,7 +158,8 @@ cannot run on the current selection.
 | Select a range | Drag a box from empty space, Ctrl-drag to add |
 | Select all or clear | Ctrl+A or Esc |
 | Move or trim selected objects together | Drag a body or edge. Esc cancels |
-| Snap to cuts, markers and playhead | Snap button. Hold Alt to bypass |
+| Resize preview and timeline | Drag the horizontal divider above the timeline |
+| Snap to cuts, markers and playhead | Snap button in the timeline corner. Hold Alt to bypass |
 | Toggle a marker at the playhead | M |
 | Open Object Parameters | Double-click an object on the timeline, or press T |
 | Split at playhead | X or Split in the Edit menu (on selected objects, or the top visible object with no selection) |
