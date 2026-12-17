@@ -1637,3 +1637,79 @@ fn implicit_endpoints_are_editable_pinned_and_coincide_on_one_frame() {
     assert_eq!(o.keyframes.len(), 1);
     assert_eq!(o.selected_key_at(4), Some(4));
 }
+
+#[test]
+fn blend_selector_and_optional_mask_preserve_each_other() {
+    use crate::compositor::{BlendMode, MaskShape, MASK_EFFECT};
+    let mut s = pair();
+    let id = s.project.tracks[0].objects[0].id.clone();
+    s.select([id].into());
+    s.timeline.set_playhead(1);
+    s.open_inspector();
+    let mut rt = runtime(s);
+    assert!(rt.find("section-mask").is_none());
+    let (x, y) = rt.find("slider-width").unwrap();
+    rt.wheel_event(rune::WheelEvent::new(0., -120.).at(x, y));
+    rt.frame(0.005);
+    rt.click("blend-mode-trigger");
+    rt.frame(0.01);
+    for mode in BlendMode::ALL {
+        assert!(rt
+            .find(&format!("blend-mode-option-{}", mode.as_str()))
+            .is_some());
+    }
+    rt.click("blend-mode-option-multiply");
+    rt.frame(0.02);
+    assert_eq!(rt.state.inspector_layer_style().blend, BlendMode::Multiply);
+    rt.click("add-effect-trigger");
+    rt.frame(0.03);
+    rt.click("add-effect-option-mask");
+    rt.frame(0.04);
+    assert!(rt.find("mask-panel").is_some());
+    assert_eq!(
+        rt.state.inspector_layer_style().mask.shape,
+        MaskShape::Rectangle
+    );
+    rt.click("mask-ellipse");
+    rt.frame(0.05);
+    rt.click("mask-invert");
+    rt.frame(0.06);
+    let [x, y, w, ..] = rt.presented("slider-mask-feather").unwrap().0;
+    rt.pointer_down(x + 1., y + 8.);
+    rt.pointer_move(x + w * 0.5, y + 8.);
+    rt.pointer_up(x + w * 0.5, y + 8.);
+    rt.frame(0.065);
+    let mask = rt.state.inspector_layer_style().mask;
+    assert_eq!(mask.feather, 100.);
+    assert_eq!(mask.shape, MaskShape::Ellipse);
+    assert!(mask.invert);
+    rt.click("mask-toggle");
+    rt.frame(0.07);
+    assert!(!rt.state.inspector_layer_style().mask.is_active());
+    let stored = |s: &Editor| {
+        s.project.tracks[0].objects[0]
+            .effects
+            .iter()
+            .find(|e| e.kind == MASK_EFFECT)
+            .cloned()
+    };
+    let off = stored(&rt.state).unwrap();
+    assert!(!off.enabled);
+    let saved = serde_json::to_value(&rt.state.project).unwrap();
+    let loaded = crate::storage::parse_project_value(saved).unwrap();
+    assert!(loaded.tracks[0].objects[0].effects.contains(&off));
+    rt.state.mutate_blend(|s| s.blend = BlendMode::Screen);
+    assert_eq!(stored(&rt.state).as_ref(), Some(&off));
+    rt.state.reset_inspector();
+    assert_eq!(stored(&rt.state).as_ref(), Some(&off));
+    rt.click("mask-toggle");
+    rt.frame(0.08);
+    assert_eq!(rt.state.inspector_layer_style().mask, mask);
+    rt.click("mask-remove");
+    rt.frame(0.09);
+    assert!(stored(&rt.state).is_none());
+    rt.state.command(Undo);
+    assert_eq!(rt.state.inspector_layer_style().mask, mask);
+    rt.state.command(Redo);
+    assert!(stored(&rt.state).is_none());
+}

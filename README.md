@@ -148,16 +148,22 @@ do not download the movie. Release builds exclude the sample loader.
 
 Double-click a visual clip or press **T** to open **Effects**. Each section
 has its own disclosure arrow. Expand several sections together and scroll to
-compare their settings. **Transform** is built in. PSD clips also include
+compare their settings. **Transform** is built in. In its **Compositing** section,
+choose a **Blend** mode from the dropdown or enable **Clip to below**.
+PSD clips also include
 **Layers**, initially expanded so you can see the isolated preview.
 
-Choose **+** (Add effect) to append **Color adjustment**, **LUT**, **Warp**
+Choose **+** (Add effect) to append **Mask**, **Color adjustment**, **LUT**, **Warp**
 or **Easing**. Layered PSD clips also support **Blink**.
 The new section opens with the other sections collapsed. The stack lists
 optional effects in insertion order, once each. Right-clicking the clip also
 offers shortcuts for Easing and Blink. Use **On** or **Off** to bypass an
 effect while retaining its settings. Click **×** on an effect to remove it.
 These edits support undo and redo. Folding a section only changes the view.
+
+**Mask** starts with a centered rectangle. Choose **Rect** or **Ellipse**,
+then adjust the position, size, feathering and inversion. Disabling the mask
+keeps its settings. Resetting Transform leaves the mask intact.
 
 ### Color and warp effects
 

@@ -26,7 +26,7 @@ mod visual;
 
 use audio::{AudioBuffer, AudioEngine, AudioMix};
 use compositor::{
-    FitMode, GpuCompositor, ImageFrame, LayerInput, LayerStyle, MaskShape, Transform,
+    FitMode, GpuCompositor, ImageFrame, LayerInput, LayerStyle, Mask, MaskShape, Transform,
 };
 use preview::{Input, Preview};
 use rune::{
@@ -110,7 +110,9 @@ enum Section {
     Color,
     Lut,
     Warp,
+    Mask,
 }
+const SECTION_COUNT: usize = Section::Mask as usize + 1;
 
 struct PsdInspector<'a> {
     id: &'a str,
@@ -223,8 +225,9 @@ struct Editor {
     context_menu: Option<(f32, f32, Option<String>)>,
     track_menu: Option<(f32, f32)>,
     inspector_open: bool,
-    sections: Option<(String, [bool; 7])>,
+    sections: Option<(String, [bool; SECTION_COUNT])>,
     effect_picker: rune_kit_core::SelectState,
+    blend_picker: rune_kit_core::SelectState,
     look_picker: rune_kit_core::SelectState,
     lut_job: Option<visual::Import>,
     blink_pickers: [rune_kit_core::SelectState; 5],
@@ -297,6 +300,7 @@ impl Editor {
             inspector_open: false,
             sections: None,
             effect_picker: Default::default(),
+            blend_picker: Default::default(),
             look_picker: Default::default(),
             lut_job: None,
             blink_pickers: Default::default(),
@@ -1356,12 +1360,17 @@ impl Editor {
         }
         self.sync_inspector_fields();
     }
-    fn expanded(&self, id: &str, psd: bool) -> [bool; 7] {
+    fn expanded(&self, id: &str, psd: bool) -> [bool; SECTION_COUNT] {
         self.sections
             .as_ref()
             .filter(|(owner, _)| owner == id)
             .map(|(_, sections)| *sections)
-            .unwrap_or([!psd, psd, false, false, false, false, false])
+            .unwrap_or_else(|| {
+                let mut open = [false; SECTION_COUNT];
+                open[Section::Transform as usize] = !psd;
+                open[Section::Layers as usize] = psd;
+                open
+            })
     }
 
     fn psd_info(&self, id: &str) -> Option<PsdInspector<'_>> {
@@ -1513,39 +1522,50 @@ impl Editor {
             .map(|o| LayerStyle::from_effects(&o.effects))
             .unwrap_or_default()
     }
-    fn mutate_layer_style(&mut self, record_undo: bool, f: impl FnOnce(&mut LayerStyle)) {
-        let Some((target_id, ..)) = self.inspector_info() else {
+    fn mutate_compositing(&mut self, record_undo: bool, edit: impl FnOnce(&mut Object)) {
+        let Some(id) = self.active_inspector_id() else {
             return;
         };
+        if !matches!(self.effect_target(&id), Some((_, true))) {
+            return;
+        }
         let before = record_undo.then(|| self.snapshot());
-        let mut style = self.inspector_layer_style();
-        f(&mut style);
-        if let Some(obj) = self
+        let obj = self
             .project
             .tracks
             .iter_mut()
             .flat_map(|tr| &mut tr.objects)
-            .find(|o| o.id == target_id)
-        {
-            style.write_to_effects(&mut obj.effects);
-        }
+            .find(|o| o.id == id)
+            .unwrap();
+        edit(obj);
         self.composite_key = None;
         self.edited = true;
         if let Some(before) = before {
             self.remember(before);
         }
     }
-    fn step_layer_blend(&mut self, delta: isize) {
-        self.mutate_layer_style(true, |s| s.blend = s.blend.step(delta));
+    fn mutate_blend(&mut self, edit: impl FnOnce(&mut LayerStyle)) {
+        self.mutate_compositing(true, |o| {
+            let mut style = LayerStyle::from_effects(&o.effects);
+            edit(&mut style);
+            style.write_blend(&mut o.effects);
+        });
     }
     fn toggle_layer_clip(&mut self) {
-        self.mutate_layer_style(true, |s| s.clip_to_below = !s.clip_to_below);
+        self.mutate_blend(|s| s.clip_to_below = !s.clip_to_below);
     }
-    fn set_layer_mask_shape(&mut self, shape: MaskShape) {
-        self.mutate_layer_style(true, |s| s.mask.shape = shape);
-    }
-    fn toggle_layer_mask_invert(&mut self) {
-        self.mutate_layer_style(true, |s| s.mask.invert = !s.mask.invert);
+    fn mutate_mask(&mut self, record_undo: bool, edit: impl FnOnce(&mut Mask)) {
+        self.mutate_compositing(record_undo, |o| {
+            if let Some(effect) = o
+                .effects
+                .iter_mut()
+                .find(|e| e.kind == compositor::MASK_EFFECT)
+            {
+                let mut mask = Mask::from_effect(effect);
+                edit(&mut mask);
+                mask.write(effect);
+            }
+        });
     }
     fn toggle_aspect_lock(&mut self) {
         self.mutate_layer_transform(true, |t, _| {
@@ -1651,7 +1671,7 @@ impl Editor {
             .find(|o| o.id == target_id)
         {
             obj.edit_transform(self.timeline.playhead(), Transform::default());
-            LayerStyle::default().write_to_effects(&mut obj.effects);
+            LayerStyle::default().write_blend(&mut obj.effects);
         }
         self.composite_key = None;
         self.edited = true;
@@ -1715,12 +1735,12 @@ impl Editor {
                 | SliderParam::MaskHeight
                 | SliderParam::MaskFeather
         ) {
-            self.mutate_layer_style(false, |s| match param {
-                SliderParam::MaskX => s.mask.x = (-pw * 0.5 + u * pw).round(),
-                SliderParam::MaskY => s.mask.y = (-ph * 0.5 + u * ph).round(),
-                SliderParam::MaskWidth => s.mask.width = (0.02 + u * 1.48).clamp(0.01, 2.0),
-                SliderParam::MaskHeight => s.mask.height = (0.02 + u * 1.48).clamp(0.01, 2.0),
-                SliderParam::MaskFeather => s.mask.feather = (u * 200.0).round(),
+            self.mutate_mask(false, |mask| match param {
+                SliderParam::MaskX => mask.x = (-pw * 0.5 + u * pw).round(),
+                SliderParam::MaskY => mask.y = (-ph * 0.5 + u * ph).round(),
+                SliderParam::MaskWidth => mask.width = (0.02 + u * 1.48).clamp(0.01, 2.0),
+                SliderParam::MaskHeight => mask.height = (0.02 + u * 1.48).clamp(0.01, 2.0),
+                SliderParam::MaskFeather => mask.feather = (u * 200.0).round(),
                 _ => {}
             });
             if matches!(d.phase, Phase::Up) {

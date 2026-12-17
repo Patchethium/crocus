@@ -1,6 +1,6 @@
 use crate::{
     audio::AudioMix,
-    compositor::{FitMode, MaskShape},
+    compositor::{BlendMode, FitMode, Mask, MaskShape, MASK_EFFECT},
     editing::Action,
     media::MediaKind,
     project::{BLINK, EASING},
@@ -144,7 +144,7 @@ fn command_row(
             if enabled { 0x989aae } else { 0x5a5c6c },
         ));
     if enabled {
-        item.hover(Color::srgb(0x3a3654))
+        item.hover(Color::srgb(0x484363))
             .on_press(move |s: &mut Editor, tx: &mut Tx| {
                 tx.instant();
                 run(s);
@@ -582,7 +582,7 @@ fn menu_row(
         .radius(5.)
         .items_center()
         .fill(Color::srgb(0x232430))
-        .hover(Color::srgb(0x3a3654))
+        .hover(Color::srgb(0x484363))
         .on_press(move |s: &mut Editor, tx: &mut Tx| {
             tx.instant();
             action(s, tx);
@@ -890,6 +890,12 @@ fn psd_canvas(info: &crate::PsdInspector<'_>, width: f32, height: f32) -> El {
         )
 }
 
+fn selector_kit() -> Kit {
+    let mut kit = Kit::neutral(true);
+    kit.c.hover = Color::srgb(0xffffff).alpha(0.14);
+    kit
+}
+
 fn blink_panel(
     s: &Editor,
     info: &crate::PsdInspector<'_>,
@@ -1036,7 +1042,7 @@ fn blink_panel(
                 tx.instant();
                 s.update_blink(|b| b.poses[i] = (!id.is_empty()).then(|| id.to_owned()))
             })
-            .build(&Kit::neutral(true), overlays);
+            .build(&selector_kit(), overlays);
         body = body.child(
             row()
                 .w(244.)
@@ -1061,6 +1067,141 @@ fn blink_panel(
                 .child(selector),
         );
     }
+    body
+}
+
+fn mask_panel(s: &Editor, m: Mask, editable: bool) -> El {
+    let pw = s.project.settings.width.max(1) as f64;
+    let ph = s.project.settings.height.max(1) as f64;
+    let slider_w = 244.;
+    let half_slider_w = 118.;
+    let mask_btn = |key: &'static str, title: &'static str, shape: MaskShape| {
+        let active = m.shape == shape;
+        el().key(key)
+            .label(title)
+            .role("button")
+            .focusable(true)
+            .h(24.)
+            .px(9.)
+            .radius(5.)
+            .fill(Color::srgb(if active { 0x49406c } else { 0x262834 }))
+            .hover(Color::srgb(0x5a4f84))
+            .center()
+            .on_press(move |s: &mut Editor, tx: &mut Tx| {
+                tx.instant();
+                s.mutate_mask(true, |m| m.shape = shape);
+            })
+            .child(label(title, 11., 500., 0xf0effa))
+    };
+    let mut body = col()
+        .key("mask-panel")
+        .w(slider_w)
+        .gap(8.)
+        .disabled(!editable)
+        .child(
+            row()
+                .items_center()
+                .gap(5.)
+                .child(label("Shape", 12., 600., 0xe4e5f0))
+                .child(el().grow(1.))
+                .child(mask_btn("mask-rect", "Rect", MaskShape::Rectangle))
+                .child(mask_btn("mask-ellipse", "Ellipse", MaskShape::Ellipse)),
+        );
+    if m.is_active() {
+        let mx_norm = (m.x + pw * 0.5) / pw;
+        let my_norm = (m.y + ph * 0.5) / ph;
+        let mw_norm = (m.width - 0.02) / 1.48;
+        let mh_norm = (m.height - 0.02) / 1.48;
+        let mf_norm = m.feather / 200.0;
+        body = body
+            .child(
+                row()
+                    .gap(8.)
+                    .child(
+                        col()
+                            .gap(1.)
+                            .child(label("Mask X", 10., 500., 0x9ea0b2))
+                            .child(param_slider(
+                                "slider-mask-x",
+                                SliderParam::MaskX,
+                                mx_norm,
+                                half_slider_w,
+                            )),
+                    )
+                    .child(
+                        col()
+                            .gap(1.)
+                            .child(label("Mask Y", 10., 500., 0x9ea0b2))
+                            .child(param_slider(
+                                "slider-mask-y",
+                                SliderParam::MaskY,
+                                my_norm,
+                                half_slider_w,
+                            )),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(8.)
+                    .child(
+                        col()
+                            .gap(1.)
+                            .child(label("Mask W", 10., 500., 0x9ea0b2))
+                            .child(param_slider(
+                                "slider-mask-w",
+                                SliderParam::MaskWidth,
+                                mw_norm,
+                                half_slider_w,
+                            )),
+                    )
+                    .child(
+                        col()
+                            .gap(1.)
+                            .child(label("Mask H", 10., 500., 0x9ea0b2))
+                            .child(param_slider(
+                                "slider-mask-h",
+                                SliderParam::MaskHeight,
+                                mh_norm,
+                                half_slider_w,
+                            )),
+                    ),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .child(label(
+                        format!("Feather  {} px", m.feather.round() as i64),
+                        11.,
+                        500.,
+                        0xbfc1ce,
+                    ))
+                    .child(el().grow(1.))
+                    .child(
+                        el().key("mask-invert")
+                            .label("Invert mask")
+                            .role("button")
+                            .focusable(true)
+                            .h(22.)
+                            .px(8.)
+                            .radius(4.)
+                            .fill(Color::srgb(if m.invert { 0x49406c } else { 0x262834 }))
+                            .hover(Color::srgb(0x5a4f84))
+                            .center()
+                            .on_press(|s: &mut Editor, tx: &mut Tx| {
+                                tx.instant();
+                                s.mutate_mask(true, |m| m.invert = !m.invert);
+                            })
+                            .child(label("Invert", 10., 500., 0xf0effa)),
+                    ),
+            )
+            .child(param_slider(
+                "slider-mask-feather",
+                SliderParam::MaskFeather,
+                mf_norm,
+                slider_w,
+            ));
+    }
+
     body
 }
 
@@ -1111,7 +1252,7 @@ fn visual_panel(
                     .and_then(|e| e.cube.clone());
                 s.edit_effect(LUT, EffectEdit::Look(name, cube))
             })
-            .build(&Kit::neutral(true), overlays);
+            .build(&selector_kit(), overlays);
         body = body.child(
             row().gap(6.).items_center().child(selector).child(
                 el().key("lut-import")
@@ -1232,7 +1373,7 @@ fn easing_panel(s: &Editor, overlays: &mut Vec<El>) -> El {
             s.set_easing(*value);
         }
     })
-    .build(&Kit::neutral(true), overlays);
+    .build(&selector_kit(), overlays);
     body = body
         .child(label(
             format!("Clip frames {} → {}", seg.first, seg.last),
@@ -1551,6 +1692,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
             COLOR => added.push(Section::Color),
             LUT => added.push(Section::Lut),
             WARP => added.push(Section::Warp),
+            MASK_EFFECT => added.push(Section::Mask),
             _ => {}
         }
     }
@@ -1567,6 +1709,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
         options.push(SelectOption::new("easing", "Easing"));
     }
     for (section, key, title) in [
+        (Section::Mask, "mask", "Mask"),
         (Section::Color, "color", "Color adjustment"),
         (Section::Lut, "lut", "LUT"),
         (Section::Warp, "warp", "Warp"),
@@ -1612,12 +1755,13 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                     "color" => COLOR,
                     "lut" => LUT,
                     "warp" => WARP,
+                    "mask" => MASK_EFFECT,
                     _ => return,
                 },
                 EffectEdit::Add,
             )
         })
-        .build_overlay(&Kit::neutral(true), overlays);
+        .build_overlay(&selector_kit(), overlays);
     let panel = col()
         .key("inspector-panel")
         .w(276.)
@@ -1655,6 +1799,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
             Section::Color => ("color", "Color adjustment", status(COLOR)),
             Section::Lut => ("lut", "LUT", status(LUT)),
             Section::Warp => ("warp", "Warp", status(WARP)),
+            Section::Mask => ("mask", "Mask", status(MASK_EFFECT)),
             Section::Transform => ("transform", "Transform", None),
             Section::Layers => ("layers", "Layers", None),
             Section::Blink => (
@@ -1976,25 +2121,30 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
             );
 
         let style = s.inspector_layer_style();
-        let mask_btn = |key: &'static str, title: &'static str, shape: MaskShape| {
-            let active = style.mask.shape == shape;
-            el().key(key)
-                .label(title)
-                .role("button")
-                .focusable(true)
-                .h(24.)
-                .px(9.)
-                .radius(5.)
-                .fill(Color::srgb(if active { 0x49406c } else { 0x262834 }))
-                .hover(Color::srgb(0x5a4f84))
-                .center()
-                .on_press(move |s: &mut Editor, tx: &mut Tx| {
-                    tx.instant();
-                    s.set_layer_mask_shape(shape);
-                })
-                .child(label(title, 11., 500., 0xf0effa))
-        };
-        let mut body = body
+        let blend = Select::options(
+            "blend-mode",
+            BlendMode::ALL
+                .iter()
+                .map(|m| SelectOption::new(m.as_str(), m.title()))
+                .collect::<Vec<_>>(),
+        )
+        .label("Blend mode")
+        .appearance(SelectAppearance::Field)
+        .width(168.)
+        .match_trigger_width()
+        .max_height(284.)
+        .disabled(!editable)
+        .current(Some(style.blend.as_str()))
+        .open_state(&s.blend_picker, |s: &mut Editor| &mut s.blend_picker)
+        .on_toggle(Editor::pause)
+        .on_choose(|s: &mut Editor, id, tx| {
+            tx.instant();
+            if let Some(mode) = BlendMode::parse(id) {
+                s.mutate_blend(|style| style.blend = mode);
+            }
+        })
+        .build(&selector_kit(), overlays);
+        let body = body
             .child(el().w(slider_w).h(1.).my(4.).fill(Color::srgb(0x2a2c38)))
             .child(label("Compositing", 12., 600., 0xe4e5f0))
             .child(
@@ -2003,31 +2153,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                     .gap(4.)
                     .child(label("Blend", 11., 500., 0xbfc1ce))
                     .child(el().grow(1.))
-                    .child(step_btn("blend-prev", "‹", |s| s.step_layer_blend(-1)).h(24.))
-                    .child(
-                        el().key("blend-mode")
-                            .label("Cycle blend mode")
-                            .role("button")
-                            .focusable(true)
-                            .w(88.)
-                            .h(24.)
-                            .radius(4.)
-                            .fill(Color::srgb(
-                                if style.blend == crate::compositor::BlendMode::Normal {
-                                    0x262834
-                                } else {
-                                    0x49406c
-                                },
-                            ))
-                            .hover(Color::srgb(0x5a4f84))
-                            .center()
-                            .on_press(|s: &mut Editor, tx: &mut Tx| {
-                                tx.instant();
-                                s.step_layer_blend(1);
-                            })
-                            .child(label(style.blend.title(), 11., 500., 0xf0effa)),
-                    )
-                    .child(step_btn("blend-next", "›", |s| s.step_layer_blend(1)).h(24.)),
+                    .child(blend),
             )
             .child(
                 row()
@@ -2036,6 +2162,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                     .child(el().grow(1.))
                     .child(
                         el().key("clip-toggle")
+                            .disabled(!editable)
                             .label("Toggle clipping mask")
                             .role("button")
                             .focusable(true)
@@ -2060,114 +2187,7 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
                                 0xf0effa,
                             )),
                     ),
-            )
-            .child(el().w(slider_w).h(1.).my(4.).fill(Color::srgb(0x2a2c38)))
-            .child(
-                row()
-                    .items_center()
-                    .gap(5.)
-                    .child(label("Mask", 12., 600., 0xe4e5f0))
-                    .child(el().grow(1.))
-                    .child(mask_btn("mask-none", "None", MaskShape::None))
-                    .child(mask_btn("mask-rect", "Rect", MaskShape::Rectangle))
-                    .child(mask_btn("mask-ellipse", "Ellipse", MaskShape::Ellipse)),
             );
-        if style.mask.is_active() {
-            let m = style.mask;
-            let mx_norm = (m.x + pw * 0.5) / pw;
-            let my_norm = (m.y + ph * 0.5) / ph;
-            let mw_norm = (m.width - 0.02) / 1.48;
-            let mh_norm = (m.height - 0.02) / 1.48;
-            let mf_norm = m.feather / 200.0;
-            body = body
-                .child(
-                    row()
-                        .gap(8.)
-                        .child(
-                            col()
-                                .gap(1.)
-                                .child(label("Mask X", 10., 500., 0x9ea0b2))
-                                .child(param_slider(
-                                    "slider-mask-x",
-                                    SliderParam::MaskX,
-                                    mx_norm,
-                                    half_slider_w,
-                                )),
-                        )
-                        .child(
-                            col()
-                                .gap(1.)
-                                .child(label("Mask Y", 10., 500., 0x9ea0b2))
-                                .child(param_slider(
-                                    "slider-mask-y",
-                                    SliderParam::MaskY,
-                                    my_norm,
-                                    half_slider_w,
-                                )),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap(8.)
-                        .child(
-                            col()
-                                .gap(1.)
-                                .child(label("Mask W", 10., 500., 0x9ea0b2))
-                                .child(param_slider(
-                                    "slider-mask-w",
-                                    SliderParam::MaskWidth,
-                                    mw_norm,
-                                    half_slider_w,
-                                )),
-                        )
-                        .child(
-                            col()
-                                .gap(1.)
-                                .child(label("Mask H", 10., 500., 0x9ea0b2))
-                                .child(param_slider(
-                                    "slider-mask-h",
-                                    SliderParam::MaskHeight,
-                                    mh_norm,
-                                    half_slider_w,
-                                )),
-                        ),
-                )
-                .child(
-                    row()
-                        .items_center()
-                        .child(label(
-                            format!("Feather  {} px", m.feather.round() as i64),
-                            11.,
-                            500.,
-                            0xbfc1ce,
-                        ))
-                        .child(el().grow(1.))
-                        .child(
-                            el().key("mask-invert")
-                                .label("Invert mask")
-                                .role("button")
-                                .focusable(true)
-                                .h(22.)
-                                .px(8.)
-                                .radius(4.)
-                                .fill(Color::srgb(if m.invert { 0x49406c } else { 0x262834 }))
-                                .hover(Color::srgb(0x5a4f84))
-                                .center()
-                                .on_press(|s: &mut Editor, tx: &mut Tx| {
-                                    tx.instant();
-                                    s.toggle_layer_mask_invert();
-                                })
-                                .child(label("Invert", 10., 500., 0xf0effa)),
-                        ),
-                )
-                .child(param_slider(
-                    "slider-mask-feather",
-                    SliderParam::MaskFeather,
-                    mf_norm,
-                    slider_w,
-                ));
-        }
-
         stack = stack.child(body.key("transform-panel"));
     }
 
@@ -2348,6 +2368,11 @@ fn inspector_sidebar(s: &Editor, h: f32, overlays: &mut Vec<El>) -> El {
         stack = stack.child(section_header(section));
         if expanded[section as usize] {
             match section {
+                Section::Mask => {
+                    if let Some(e) = obj.effects.iter().find(|e| e.kind == MASK_EFFECT) {
+                        stack = stack.child(mask_panel(s, Mask::from_effect(e), editable));
+                    }
+                }
                 Section::Color | Section::Lut | Section::Warp => {
                     let kind = match section {
                         Section::Color => COLOR,
@@ -2438,7 +2463,7 @@ fn track_menu_row(
         .radius(5.)
         .items_center()
         .fill(Color::srgb(0x232430))
-        .hover(Color::srgb(0x3a3654))
+        .hover(Color::srgb(0x484363))
         .on_press(move |s: &mut Editor, tx: &mut Tx| {
             tx.instant();
             action(s, tx);

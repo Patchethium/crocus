@@ -109,12 +109,6 @@ impl BlendMode {
             Self::SoftLight => 8,
         }
     }
-
-    pub fn step(self, delta: isize) -> Self {
-        let idx = Self::ALL.iter().position(|&m| m == self).unwrap_or(0) as isize;
-        let len = Self::ALL.len() as isize;
-        Self::ALL[((idx + delta).rem_euclid(len)) as usize]
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -186,6 +180,57 @@ impl Default for Mask {
 }
 
 impl Mask {
+    pub fn from_effect(effect: &Effect) -> Self {
+        let mut mask = Self::default();
+
+        if let Some(sh) = effect
+            .params
+            .get("shape")
+            .and_then(|v| v.as_str())
+            .and_then(MaskShape::parse)
+        {
+            mask.shape = sh;
+        }
+        if let Some(v) = effect.params.get("x").and_then(|v| v.as_f64()) {
+            mask.x = v;
+        }
+        if let Some(v) = effect.params.get("y").and_then(|v| v.as_f64()) {
+            mask.y = v;
+        }
+        if let Some(v) = effect.params.get("width").and_then(|v| v.as_f64()) {
+            mask.width = v.clamp(0.01, 2.0);
+        }
+        if let Some(v) = effect.params.get("height").and_then(|v| v.as_f64()) {
+            mask.height = v.clamp(0.01, 2.0);
+        }
+        if let Some(v) = effect.params.get("rotation").and_then(|v| v.as_f64()) {
+            mask.rotation = v;
+        }
+        if let Some(v) = effect.params.get("feather").and_then(|v| v.as_f64()) {
+            mask.feather = v.max(0.0);
+        }
+        if let Some(v) = effect.params.get("invert").and_then(|v| v.as_bool()) {
+            mask.invert = v;
+        }
+
+        mask
+    }
+    pub fn write(self, effect: &mut Effect) {
+        let mut params = BTreeMap::new();
+        params.insert("shape".into(), json!(self.shape.as_str()));
+        params.insert("x".into(), json!(self.x));
+        params.insert("y".into(), json!(self.y));
+        params.insert("width".into(), json!(self.width));
+        params.insert("height".into(), json!(self.height));
+        params.insert("rotation".into(), json!(self.rotation));
+        params.insert("feather".into(), json!(self.feather));
+        if self.invert {
+            params.insert("invert".into(), json!(true));
+        }
+
+        effect.params = params;
+    }
+
     pub fn is_active(self) -> bool {
         self.shape != MaskShape::None
     }
@@ -238,44 +283,14 @@ impl LayerStyle {
                         s.clip_to_below = c;
                     }
                 }
-                MASK_EFFECT => {
-                    if let Some(sh) = effect
-                        .params
-                        .get("shape")
-                        .and_then(|v| v.as_str())
-                        .and_then(MaskShape::parse)
-                    {
-                        s.mask.shape = sh;
-                    }
-                    if let Some(v) = effect.params.get("x").and_then(|v| v.as_f64()) {
-                        s.mask.x = v;
-                    }
-                    if let Some(v) = effect.params.get("y").and_then(|v| v.as_f64()) {
-                        s.mask.y = v;
-                    }
-                    if let Some(v) = effect.params.get("width").and_then(|v| v.as_f64()) {
-                        s.mask.width = v.clamp(0.01, 2.0);
-                    }
-                    if let Some(v) = effect.params.get("height").and_then(|v| v.as_f64()) {
-                        s.mask.height = v.clamp(0.01, 2.0);
-                    }
-                    if let Some(v) = effect.params.get("rotation").and_then(|v| v.as_f64()) {
-                        s.mask.rotation = v;
-                    }
-                    if let Some(v) = effect.params.get("feather").and_then(|v| v.as_f64()) {
-                        s.mask.feather = v.max(0.0);
-                    }
-                    if let Some(v) = effect.params.get("invert").and_then(|v| v.as_bool()) {
-                        s.mask.invert = v;
-                    }
-                }
+                MASK_EFFECT => s.mask = Mask::from_effect(effect),
                 _ => s.visual.apply(effect),
             }
         }
         s
     }
 
-    pub fn write_to_effects(&self, effects: &mut Vec<Effect>) {
+    pub fn write_blend(&self, effects: &mut Vec<Effect>) {
         if self.blend == BlendMode::Normal && !self.clip_to_below {
             effects.retain(|e| e.kind != BLEND_EFFECT);
         } else {
@@ -292,34 +307,6 @@ impl LayerStyle {
                     cube: None,
                     id: "blend".into(),
                     kind: BLEND_EFFECT.into(),
-                    enabled: true,
-                    params,
-                });
-            }
-        }
-
-        if !self.mask.is_active() {
-            effects.retain(|e| e.kind != MASK_EFFECT);
-        } else {
-            let mut params = BTreeMap::new();
-            params.insert("shape".into(), json!(self.mask.shape.as_str()));
-            params.insert("x".into(), json!(self.mask.x));
-            params.insert("y".into(), json!(self.mask.y));
-            params.insert("width".into(), json!(self.mask.width));
-            params.insert("height".into(), json!(self.mask.height));
-            params.insert("rotation".into(), json!(self.mask.rotation));
-            params.insert("feather".into(), json!(self.mask.feather));
-            if self.mask.invert {
-                params.insert("invert".into(), json!(true));
-            }
-            if let Some(existing) = effects.iter_mut().find(|e| e.kind == MASK_EFFECT) {
-                existing.enabled = true;
-                existing.params = params;
-            } else {
-                effects.push(Effect {
-                    cube: None,
-                    id: "mask".into(),
-                    kind: MASK_EFFECT.into(),
                     enabled: true,
                     params,
                 });

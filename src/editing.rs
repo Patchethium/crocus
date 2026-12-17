@@ -152,18 +152,20 @@ impl Editor {
             crate::visual::COLOR => Section::Color,
             crate::visual::LUT => Section::Lut,
             crate::visual::WARP => Section::Warp,
+            crate::compositor::MASK_EFFECT => Section::Mask,
             _ => return,
         };
         let exists =
             obj.effects.iter().any(|e| e.kind == kind) || kind == EASING && obj.has_curves();
         if matches!(action, Add) {
             self.pause();
-            let mut expanded = [false; 7];
+            let mut expanded = [false; crate::SECTION_COUNT];
             expanded[section as usize] = true;
             self.sections = Some((id.clone(), expanded));
             self.blink_pickers = Default::default();
             self.easing_picker = Default::default();
             self.look_picker = Default::default();
+            self.blend_picker = Default::default();
             if exists {
                 return;
             }
@@ -184,7 +186,14 @@ impl Editor {
                 if kind == EASING {
                     obj.ensure_endpoints();
                 }
-                obj.add_effect(kind);
+                let effect = obj.add_effect(kind);
+                if kind == crate::compositor::MASK_EFFECT {
+                    crate::compositor::Mask {
+                        shape: crate::MaskShape::Rectangle,
+                        ..Default::default()
+                    }
+                    .write(effect);
+                }
             }
             Remove => {
                 if kind == crate::visual::LUT {

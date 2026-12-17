@@ -799,10 +799,19 @@ fn blend_modes_masks_and_clipping_masks() {
             invert: true,
         },
     };
-    sample.write_to_effects(&mut effects);
+    sample.write_blend(&mut effects);
+    let mut mask = crate::project::Effect {
+        id: "mask".into(),
+        kind: compositor::MASK_EFFECT.into(),
+        enabled: true,
+        params: Default::default(),
+        cube: None,
+    };
+    sample.mask.write(&mut mask);
+    effects.push(mask.clone());
     assert_eq!(LayerStyle::from_effects(&effects), sample);
-    LayerStyle::default().write_to_effects(&mut effects);
-    assert!(effects.is_empty());
+    LayerStyle::default().write_blend(&mut effects);
+    assert_eq!(effects, [mask]);
 }
 
 #[test]
